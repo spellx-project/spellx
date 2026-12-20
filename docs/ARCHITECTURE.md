@@ -1,6 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+
 # Architecture
 
-This document describes the design of SpellX. The framework and driver layer and the first milestone 2 pieces are implemented; most kernel services are not yet. When the code and this document disagree, the code is right and this document must be fixed.
+This document describes the design of SpellX. The framework and driver layer are implemented, including checked MMIO, boot context, driver metadata, physical and virtual memory, traps, interrupt controllers, timers and the interrupt-driven executor. Kernel services such as scheduling, handles, IPC and system call ABIs are not yet implemented. When the code and this document disagree, the code is right and this document must be fixed.
 
 ## Overview
 
@@ -11,22 +13,22 @@ SpellX is a framekernel written in Rust for AArch64 and RV64 systems.
 A framekernel runs the kernel in a single address space, as in a monolithic kernel. Unlike a monolithic kernel, only the framework may contain `unsafe` code:
 
 - There is one address space. All kernel components run together with no context switch between subsystems.
-- `framework/` is the only place that may use `unsafe`. It wraps every hardware and memory primitive in typed objects, such as `MmioRegion`, `Irq`, `BootContext` and the executor.
+- `framework/` is the only place that may use `unsafe`. It wraps every hardware and memory primitive in typed objects, such as `MmioRegion`, `Irq`, `BootContext`, `Frame` and the executor.
 - Every other crate, drivers included, is safe Rust compiled with `#![forbid(unsafe_code)]`. It can only use the typed objects it is given at boot or probe time.
 - Components talk to each other through typed interfaces only. They do not reach into each other's memory or hardware state.
 
 This keeps the cost of a monolithic kernel while limiting the code that has to be trusted to a small, reviewable core.
 
-The framework's `unsafe` code may be split into several crates under `framework/`. Each such crate must be explicitly allowlisted in `ci/unsafe-allowlist` as a directory prefix. `scripts/check-unsafe.sh` scans tracked Rust sources for the standalone `unsafe` token and `allow(unsafe_code)` attributes, and tracked `Cargo.toml` files for `unsafe_code = "allow"`. Every match must live under an allowlisted prefix. CI fails on unsafe code anywhere else.
+The framework's `unsafe` code may be split into several crates under `framework/`. Each such crate must be explicitly allowlisted in `ci/unsafe-allowlist` as a directory prefix. `scripts/check-unsafe.sh` scans tracked Rust sources for the standalone `unsafe` token and `allow(unsafe_code)` attributes, and tracked `Cargo.toml` files for `unsafe_code = "allow"`. Every match must live under an allowlisted prefix. CI fails on unsafe code anywhere else. Every unsafe block carries a SAFETY comment.
 
 ## Layers
 
 | Layer | Crate or directory | Responsibility |
 |---|---|---|
-| Framework | `framework/` | Boot, MMIO and interrupt resources, FDT parsing, executor, probe, logging, test fakes, the only `unsafe` code |
-| Kernel | `kernel/` | Scheduler, memory manager, handles, IPC, syscall ABIs |
-| Driver classes | `class/<class>/` | Traits every driver of a kind implements, for example `class/serial/` |
-| Drivers | `drivers/<class>/<name>/` | One crate per driver, for example `drivers/serial/pl011/` and `drivers/serial/ns16550/` |
+| Framework | `framework/` | Boot, physical and virtual memory, traps, interrupt dispatch, timers, MMIO and interrupt resources, FDT parsing, executor, probe, logging, test fakes; the only `unsafe` code |
+| Kernel | `kernel/` | Board policy, memory and driver bring-up and selftest scenarios; scheduler, handles, IPC and system call ABIs later |
+| Driver classes | `class/<class>/` | Traits every driver of a kind implements, `class/serial/` and `class/irq/` |
+| Drivers | `drivers/<class>/<name>/` | One crate per driver, for example serial and interrupt controller drivers |
 | Buses | `bus/` | Future bus cores such as `usb-core` and `pci-core`, one crate each |
 | Chips | `chips/` | Drivers and support shared by all boards with a given SoC |
 | Devices | `devices/<name>/` | One board: its `device.toml`, devicetree and board-specific glue |
@@ -58,7 +60,7 @@ The schema is defined and validated now by `tools/metadata`. Validation rules:
 - A bus match requires `bus` equal to `"usb"` or `"pci"`, plus `vendor` at most `0xffff`, `product` at most `0xffff` and `class` at most `0xffffff`.
 - A match is either a compatible match or a bus match, never both or neither.
 
-The match table is generated at build time. Compatible matches are emitted into the static probe table. Bus matches are validated and recorded, but they are not generated into the runtime probe table until the bus cores exist. This milestone contains no USB or PCIe code.
+The match table is generated at build time. Compatible matches are emitted into the static probe table. Bus matches are validated and recorded, but they are not generated into the runtime probe table until the bus cores exist. There is no USB or PCIe code yet.
 
 For devicetree matches, the build combines the board description with every driver description into a static table. Probe order follows the devicetree dependency graph, and a dependency cycle is a build error rather than a runtime discovery.
 
@@ -66,11 +68,11 @@ For devicetree matches, the build combines the board description with every driv
 
 ### Classes and drivers
 
-A driver class defines the interface a device kind exposes to the kernel. `class/serial/` defines the `Serial` trait: an asynchronous `write` method returning a `Future` with a `Result`. The trait is currently written by hand in the same shape the IDL will generate.
+A driver class defines the interface a device kind exposes to the kernel. `class/serial/` defines the `Serial` trait with asynchronous `write` and `read` methods returning futures with a `Result` and byte count. `class/irq/` defines the `IrqController` trait for interrupt controllers: mapping a devicetree interrupt specifier, enabling, disabling, setting priority, claiming and acknowledging an interrupt and signalling end of interrupt. `InterruptSpecifier` carries the raw devicetree interrupt cells. The traits are currently written by hand in the same shape the IDL will generate.
 
-A driver lives in its own crate under `drivers/<class>/<name>/`. Each driver has a `driver.toml` that records its name, class, `[[match]]` entries, the resources it needs (`mmio`, `irq`), its quirks and the hardware documents it was written from. The PL011 and NS16550 serial drivers implement `Serial` for `arm,pl011`/`arm,primecell` and `ns16550a`/`ns16550` respectively. Per-driver documentation lives in `docs/drivers/`.
+A driver lives in its own crate under `drivers/<class>/<name>/`. Each driver has a `driver.toml` that records its name, class, `[[match]]` entries, the resources it needs (`mmio`, `mmio2`, `irq`), its quirks and the hardware documents it was written from. Serial drivers implement `Serial`: PL011 for `arm,pl011`/`arm,primecell`, NS16550 for `ns16550a`/`ns16550`. Interrupt controller drivers implement `IrqController`: GICv2 for `arm,cortex-a15-gic`/`arm,gic-400`, GICv3 for `arm,gic-v3` and PLIC for `riscv,plic0`/`sifive,plic-1.0.0`. Per-driver documentation lives in `docs/drivers/`.
 
-Drivers are safe Rust. They do not use `unsafe`, `panic!`, `unwrap`, `expect` or slice indexing. Every failure is returned as an error. Hardware is accessed only through the framework's safe `MmioRegion` and `Irq` handles, which are passed to the driver at probe time.
+Drivers are safe Rust. They do not use `unsafe`, `panic!`, `unwrap`, `expect` or slice indexing. Every failure is returned as an error. Hardware is accessed only through the framework's safe `MmioRegion`, `Irq` and controller interfaces, which are passed to the driver at probe time or installed by generated board code. No driver touches an interrupt controller directly; drivers await their own `Irq` object and the framework dispatches the controller.
 
 ### Driver quirks
 
@@ -84,7 +86,7 @@ test = "fifo_stuck_is_worked_around"
 family = "ns16550"
 ```
 
-The schema requires every quirk to have a nonempty `name`, `documentation` and `test`, and exactly one selector: `ids` as a nonempty array of strings, or `family` as a nonempty string. Validation rejects missing documentation or test fields and rejects entries with both selectors or neither. Quirks apply only to the explicit IDs or the named family they select. The PL011 and NS16550 drivers declare no quirks today. Quirk metadata is parsed and validated by the metadata crate and consumed during the kernel build.
+The schema requires every quirk to have a nonempty `name`, `documentation` and `test`, and exactly one selector: `ids` as a nonempty array of strings, or `family` as a nonempty string. Validation rejects missing documentation or test fields and rejects entries with both selectors or neither. Quirks apply only to the explicit IDs or the named family they select. The PL011, NS16550, GICv2, GICv3 and PLIC drivers declare no quirks today. Quirk metadata is parsed and validated by the metadata crate and consumed during the kernel build. `scripts/check-quirks.sh` runs `cargo test --list` for every driver with quirks and fails in CI when a quirk names a test that does not exist.
 
 ## Buses
 
@@ -92,11 +94,11 @@ Buses are their own layer. Future bus cores such as `usb-core` and `pci-core` li
 
 DMA buffers used by bus drivers are owned through framework types, so drivers never construct raw DMA addresses or manage memory mappings directly.
 
-This layer is documentation only for this milestone. There are no USB or PCIe crates or runtime enumeration yet.
+This layer is currently documentation only. There are no USB or PCIe crates or runtime enumeration yet.
 
 ## GPU
 
-GPU support is documented only at this stage. `class/gpu/` is the interface between the kernel and GPU drivers. Kernel GPU drivers live in `drivers/gpu/<name>/` and cover GPU memory, DMA ownership, submission, scheduling and synchronization.
+GPU support is currently documentation only. `class/gpu/` is the interface between the kernel and GPU drivers. Kernel GPU drivers live in `drivers/gpu/<name>/` and cover GPU memory, DMA ownership, submission, scheduling and synchronization.
 
 Userspace GPU drivers such as a Vulkan driver, shader compiler or command generation library receive GPU buffers only as handles from the kernel. They never get MMIO access or DMA control. The GPU MMU confines device access to the buffers a process was given. Whether the user space side follows Mesa or a native implementation is deferred.
 
@@ -104,7 +106,80 @@ Userspace GPU drivers such as a Vulkan driver, shader compiler or command genera
 
 The IDL lives in `idl/` and generates kernel traits, client libraries and documentation from interface definitions. Internal interfaces and the IDL are unstable before 1.0.
 
-A breaking change to an internal interface or the IDL requires a short RFC in `docs/rfc/` using `docs/rfc/0000-template.md`. The commit that introduces the breaking change must mark it in the commit message with the RFC number, for example `RFC 0001`. `docs/rfc/0001-milestone-2-interfaces.md` records the interface changes introduced with milestone 2.
+A breaking change to an internal interface or the IDL requires a short RFC in `docs/rfc/` using `docs/rfc/0000-template.md`. The commit that introduces the breaking change must mark it in the commit message with the RFC number, for example `RFC 0001`. `docs/rfc/0001-driver-metadata-and-boot-context.md` records the interface changes that introduced checked MMIO, boot context and driver metadata.
+
+## Privilege modes and boot flow
+
+### AArch64
+
+The kernel runs at EL1. QEMU and physical bootloaders may enter at EL1 or EL2. On an EL2 entry, the boot assembly sets `HCR_EL2.RW` so EL1 executes in AArch64 state, enables EL1 access to the physical counter and timer with `CNTHCTL_EL2`, clears `CNTVOFF_EL2` and `CPTR_EL2`, sets `ELR_EL2` to the EL1 entry point and `SPSR_EL2` to EL1h with interrupts masked, then returns with `eret`. At EL1 it enables FP and SIMD access through `CPACR_EL1`, installs the boot stack, clears BSS and builds minimal boot page tables containing a 1 GiB identity block in TTBR0 and a 1 GiB high kernel block in TTBR1. After enabling the MMU it branches to the high-half entry point. The framework then installs final section-granular page tables in TTBR1 and clears TTBR0, removing the identity map. The boot output logs `boot: mode=EL1`.
+
+### RISC-V
+
+The kernel runs in S-mode under OpenSBI, which starts in M-mode and enters the kernel at physical `0x80200000` with the devicetree pointer in `a1`. The boot assembly keeps that pointer, builds a minimal Sv39 root with a 1 GiB identity gigapage for `0x80000000` and a 1 GiB high mapping for the kernel window, writes `satp`, flushes the TLB and jumps to the high-half entry point. The framework then installs final section-granular Sv39 page tables, clears `sstatus.SUM` and `sstatus.MXR` and activates the new root with `sfence.vma`. SBI calls provide early console output for faults that occur before the serial driver probes and provide the timer fallback when Sstc is absent. The QEMU RISC-V firmware passes a devicetree pointer in `a1`, so that boot path uses the firmware tree. The boot output logs `boot: mode=S`.
+
+### Devicetree source
+
+The boot entry takes the pointer the firmware passes (`x0` on AArch64, `a1` on RISC-V). If it is non-zero and has the FDT magic `0xd00dfeed`, the source is `DtbSource::Firmware(addr)` and the firmware blob is copied into a stable buffer. Otherwise the source is `DtbSource::Embedded`, using the board devicetree compiled by `kernel/build.rs`. QEMU AArch64 with an ELF kernel passes no pointer and uses the embedded tree; QEMU RISC-V passes `a1` and uses the firmware tree; physical bootloaders pass `x0` and use the firmware tree.
+
+## Memory layout and protection
+
+### Physical memory
+
+The frame allocator manages 4 KiB frames over `BootContext.memory_map`. It normalises unsorted and overlapping regions and maintains counters for total, free, reserved and used frames. It never hands out the kernel image (derived from linker symbols), the firmware devicetree, the initramfs (`linux,initrd-start` and `linux,initrd-end` in `/chosen`), every reserved-memory child region, the board description reserved regions or the ramoops region. Allocated frames are zeroed before being handed out. `Frame` and `FrameRange` are owned values that return frames to the allocator on drop, so double free cannot be constructed. The allocator bitmap covers up to 131072 frames (512 MiB of 4 KiB frames) across at most 32 memory regions.
+
+The kernel heap is a global allocator on top of the frame allocator: an allocation requests contiguous frames, returns a pointer through the direct map and frees the same range on deallocation. Out-of-memory formats a message into a stack buffer, writes it to the console and ramoops and then panics.
+
+### Virtual memory
+
+Both architectures use 4 KiB pages and place the kernel in the upper half of the address space:
+
+| Item | AArch64 | RISC-V |
+|---|---|---|
+| Translation | 4-level, 48-bit VA | Sv39, 39-bit VA |
+| Kernel virtual base | `0xffff800040000000` | `0xffffffc080200000` |
+| Kernel physical base | `0x40000000` | `0x80200000` |
+| Direct map base | `0xffff800080000000` | `0xffffffc100000000` |
+| Device window base | `0xffff801000000000` | `0xffffffc200000000` |
+
+The fixed kernel bases are used for now while keeping the linker sections relocatable-ready; KASLR is not implemented. The direct map covers RAM as read-write non-executable. MMIO regions from the devicetree are mapped in the device window and `MmioRegion` routes device accesses through that window. Ramoops writes go through the direct map because the fault and panic paths cannot depend on device-window setup.
+
+Per-section mappings are:
+
+- `.text`: read and execute.
+- `.rodata` and `.got`: read-only, non-executable.
+- `.data` and `.bss`: read-write, non-executable.
+- Kernel stack: 256 KiB read-write, non-executable, with an unmapped 4 KiB guard page below it.
+- Exception stack: 32 KiB read-write, non-executable, with an unmapped 4 KiB guard page below it.
+- Device regions: AArch64 uses MAIR Attr1 `Device-nGnRE`; RISC-V uses Svpbmt `PBMT=2` (I/O) when the devicetree advertises `svpbmt`, otherwise normal read-write non-executable mappings.
+
+`Mapping` has only `ReadOnly`, `ReadWrite`, `ReadExecute` and `Device` variants, so a writable and executable mapping cannot be constructed. On AArch64 `SCTLR_EL1.WXN` is set. Kernel mappings set `UXN`; user mappings are given `PXN`. `FEAT_PAN` is detected at boot; when present `SCTLR_EL1.SPAN` and `PSTATE.PAN` are enabled, and on ARMv8.0 CPUs without PAN the kernel continues with `pan=off` instead of failing. RISC-V keeps `sstatus.SUM` and `sstatus.MXR` clear. The kernel logs the active protections as `protections: wxn=... uxn=... pxn=... pan=...` on AArch64 or `protections: wx=... sum=... mxr=... svpbmt=...` on RISC-V.
+
+## Exceptions and faults
+
+### AArch64
+
+The framework installs a 2 KiB aligned `VBAR_EL1` vector table. Every synchronous, IRQ and SError entry saves the full integer register file, the interrupted stack pointer, `ELR_EL1` and `SPSR_EL1` on the dedicated exception stack, then calls the Rust exception entry. IRQ entries dispatch the interrupt controller and return. Synchronous entries decode `ESR_EL1` exception class and `FAR_EL1`: data abort, instruction abort, alignment, SError and undefined instruction are distinguished, and the abort reason is decoded as translation, access flag, permission, external or alignment.
+
+### RISC-V
+
+The `stvec` handler saves the full integer register file, the interrupted stack pointer, `sepc` and `sstatus` on the dedicated exception stack and calls the Rust exception entry. `scause` distinguishes interrupts from exceptions and `stval` supplies the fault address or instruction bits. Supervisor timer interrupts are routed to the timer module and supervisor external interrupts to the interrupt controller; exceptions report instruction address misaligned, instruction access fault, illegal instruction, breakpoint, load/address misaligned, load access fault, store/address misaligned, store access fault, environment call from S-mode, instruction page fault, load page fault and store page fault.
+
+### Fault reporting
+
+Every kernel fault produces one readable line such as `fault: data abort (permission) at 0xffff800040005000 pc=0xffff800040016b08 mode=EL1`, followed by a register dump. The report is written to the console and to the ramoops record, and then the kernel halts like a panic. If no console writer is registered, RISC-V falls back to the SBI console.
+
+## Interrupts
+
+Interrupt controllers implement `class_irq::IrqController`. `InterruptSpecifier` carries the devicetree interrupt cells; `map_interrupt` translates them into controller interrupt numbers, and `enable`, `disable`, `set_priority`, `claim` and `eoi` control delivery. `framework::irq` installs the controller selected by the generated board probe code. `Irq` is the driver-facing handle: `Irq::wait` returns a future that registers a waker in a slot table, enables the line through the controller and completes when the trap handler wakes that slot. `Irq::enable`, `disable` and `set_priority` forward to the controller.
+
+On an IRQ trap, the framework claims interrupts from the controller in a bounded loop. The timer's interrupt is handed to the timer module. Other claimed interrupts disable the line at the controller, wake the waiting `Irq` slot and signal end of interrupt, so drivers never touch controller registers. The PL011 and NS16550 serial drivers await their `Irq` for transmit and receive readiness; the GICv2, GICv3 and PLIC drivers provide the controller implementations documented in `docs/drivers/irq/`.
+
+## Time and executor
+
+`Timer` provides a monotonic `now()` and an asynchronous `sleep(duration)`. On AArch64 the counter and frequency come from `CNTPCT_EL0` and `CNTFRQ_EL0`; the EL1 physical timer interrupt is taken from the devicetree timer node (PPI 14, INTID 30 on QEMU virt) and programmed through `CNTP_CVAL_EL0` and `CNTP_CTL_EL0`. On RISC-V the timebase frequency comes from the devicetree `/cpus` node and the counter from `rdtime`; Sstc `stimecmp` is used when the devicetree advertises `sstc`, otherwise the SBI `TIME` extension sets the timer. The timer is tickless: the framework keeps up to eight sleep waiters and programs only the earliest future deadline, disables the timer when no waiter remains and skips already-expired active waiters so the interrupt cannot fire in a tight loop.
+
+The executor has a 64-entry run queue and real wakers. Waking a task pushes its id into the run queue; `block_on` polls the future and waits for a wake. When no task is ready, it masks interrupts, rechecks the wake flag and run queue, executes `wfi` and unmasks interrupts, so an interrupt between the check and sleep cannot be lost. There is no periodic tick and no busy polling in the executor. The 100 ms sleep selftest measures about 102.9 ms on AArch64 and 102.7 ms on RISC-V QEMU.
 
 ## Framework, boot and devices
 
@@ -117,31 +192,34 @@ A board is described by `devices/<name>/device.toml` and a devicetree source fil
 console = "/pl011@9000000"
 ```
 
-At build time the board description and driver descriptions are combined through `tools/metadata` into a static driver table. Compatible matches bind devicetree nodes to drivers, and probe order is derived from the devicetree dependency graph. If a required device fails to probe, the failure is logged and the kernel halts. Optional device failures are logged and probing continues.
+At build time the board description and driver descriptions are combined through `tools/metadata` into a static driver table. Compatible matches bind devicetree nodes to drivers, and probe order is derived from the devicetree dependency graph. If a required device fails to probe, the failure is logged and the kernel writes the probe error directly into the ramoops record before halting. Optional device failures are logged and probing continues.
+
+The generated board description also carries the board's reserved-memory regions and ramoops fallback. At runtime the firmware devicetree is preferred for ramoops, and the board description is used when the firmware devicetree has no ramoops node. This lets a RISC-V QEMU run under OpenSBI, which supplies a firmware devicetree without the board reserved-memory node, still persist a valid ramoops record.
 
 ### Framework support
 
 The framework provides the parts drivers and tests rely on:
 
-- **FDT:** parses the board devicetree into device nodes with compatible strings, MMIO regions and interrupts.
-- **Resources:** `MmioRegion` for typed register access and `Irq` for interrupt lines. Drivers receive them from `probe`; missing resources are reported as driver errors.
+- **FDT:** parses the board devicetree into device nodes with compatible strings, MMIO regions, interrupt specifiers and reserved-memory children.
+- **Resources:** `MmioRegion` for typed register access, `Irq` for interrupt lines and `mmio2` for a second MMIO frame such as a CPU interface or redistributor. Drivers receive them from `probe`; missing resources are reported as driver errors.
 - **Checked MMIO:** `MmioRegion` accessors return `Result` values with `MmioError::OutOfBounds` and `MmioError::Misaligned`. `Register8` and `Register32` carry their register offset as a const generic, so register alignment is checked at compile time. An MMIO error disables only the offending device; other devices continue to probe.
 - **Probe:** matches devices to drivers and creates each driver with its resources. `probe::run` returns the first required device failure so the kernel can decide whether to halt.
-- **Boot context:** the boot backend for both boards constructs a `BootContext` and passes it to the kernel entry point. It carries `dtb: DtbSource`, `memory_map`, `command_line` and `boot_source`. The entry takes the pointer the firmware passes (`x0` on AArch64, `a1` on RISC-V); if it is non-zero and has the FDT magic `0xd00dfeed`, the source is `DtbSource::Firmware(addr)`, otherwise it is `DtbSource::Embedded` using the board devicetree embedded by `kernel/build.rs`. QEMU AArch64 with an ELF kernel passes no pointer and uses the embedded tree; RISC-V QEMU passes `a1` and uses the firmware tree. Physical bootloaders pass `x0` and use the firmware tree.
-- **Executor:** runs the futures returned by asynchronous driver methods.
+- **Boot context:** the boot backend for both boards constructs a `BootContext` and passes it to the kernel entry point. It carries `dtb: DtbSource`, `memory_map`, `command_line`, `boot_source`, `board: BoardDescription`, `reserved_memory`, `initramfs` and `ramoops`.
+- **Interrupts and timers:** controller installation, `Irq` waiters, trap dispatch, timer counter and tickless sleep are described above.
+- **Executor:** runs the futures returned by asynchronous driver methods with real wakers and WFI idle sleep.
 - **Log and console:** a fixed error buffer for probe failures, flushed to the serial console once a console driver probes.
-- **Panic records:** the panic handler formats the panic message and the global error log to the registered console. It also writes a Linux pstore ramoops record into the reserved-memory region: a `persistent_ram_buffer` header with signature `0x43474244`, start and size fields, and data beginning with the `====0.000000-D\n` prefix. Both QEMU boards reserve 64 KiB of ramoops memory with `record-size = 0x4000`.
+- **Panic records:** the panic handler and fault handler format their message and the global error log to the registered console and write a Linux pstore ramoops record: a `persistent_ram_buffer` header with signature `0x43474244`, start and size fields, and data beginning with the `====0.000000-D\n` prefix. Firmware ramoops is preferred over the board description fallback. Both QEMU boards reserve 64 KiB of ramoops memory with `record-size = 0x4000`.
 - **Fakes:** in-memory MMIO and interrupt stand-ins enabled with the `test-support` feature, so drivers can be tested on the host without hardware.
 
 ### Kernel board features
 
-The kernel's driver crates are optional and selected by board feature. `qemu-virt-aarch64` enables `driver-pl011`, and `qemu-virt-riscv64` enables `driver-ns16550`. The default feature set is empty, so build, clippy and boot commands must pass a board feature, for example `--features spellx-kernel/qemu-virt-aarch64`.
+The kernel's driver crates are optional and selected by board feature. `qemu-virt-aarch64` enables `driver-pl011` and `driver-gic-v3`; `qemu-virt-riscv64` enables `driver-ns16550` and `driver-plic`. The default feature set is empty, so build, clippy and boot commands must pass a board feature, for example `--features spellx-kernel/qemu-virt-aarch64`. `driver-gic-v2` is available for GIC-400 boards. Test images use extra features instead of boot arguments: `selftest` runs timer, serial echo and allocation checks, and `selftest-wx` writes to kernel text to verify the permission fault. The embedded devicetree path has no kernel command line for test flags.
 
 ### Testing
 
-Driver and framework logic is tested on the host with `cargo test --workspace --exclude spellx-kernel`. Host clippy covers all host targets including tests with `cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support`. These tests run against the framework fakes and never touch real hardware.
+Driver and framework logic is tested on the host with `cargo test --workspace --exclude spellx-kernel`. Host clippy covers all host targets including tests with `cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support`. These tests run against the framework fakes and never touch real hardware. `scripts/check-wording.sh` checks tracked files for forbidden planning wording, and `scripts/check-quirks.sh` verifies that every quirk names an existing driver test.
 
-Boot tests build the kernel for each architecture with its board feature and run it in QEMU: `scripts/run-qemu-aarch64.sh` and `scripts/run-qemu-riscv64.sh` pass the generated board devicetree and check that the kernel reaches the serial console and prints `SpellX`.
+Boot tests build the kernel for each architecture with its board feature and run it in QEMU: `scripts/run-qemu-aarch64.sh` and `scripts/run-qemu-riscv64.sh` check that the kernel reaches the serial console and prints `SpellX`. `scripts/run-qemu-selftest.sh <arch>` sends a byte over the serial port and checks the sleep timing, echo, allocation counters and `SELFTEST PASS`. `scripts/run-qemu-selftest-wx.sh <arch>` checks the permission fault report line. CI runs host tests, host and target clippy, both boot scripts, both selftest scripts and the text-write selftest for both architectures.
 
 ### Toolchain
 
@@ -189,12 +267,6 @@ Device states: On, Idle, Retention, Off.
 2. Create `devices/<name>/` with a `device.toml` and the board's devicetree.
 3. Implement only what is specific to the board. Everything else comes from `chips/`, `drivers/` and `class/`.
 
-## Milestone 2 implementation
+## Current framework and boot support
 
-Milestone 2 adds checked MMIO and boot context to the framework, required-device handling and crash records to boot, metadata validation for matches and quirks, and optional drivers selected per board. In this document these are covered by the checked MMIO, boot context, probe, panic record, metadata and board feature sections above. The interface changes are recorded in `docs/rfc/0001-milestone-2-interfaces.md`.
-
-## Testing
-
-- Every change is built and tested on the host and booted in QEMU in CI for both architectures.
-- Only builds that pass CI are tested on physical hardware.
-- Power regressions are tracked through idle residency and wakeup counts.
+The framework boots both architectures in their privileged kernel mode, parses the devicetree, probes board drivers, initialises physical frames and final high-half page tables with W^X enforcement, reports active protections, handles faults, dispatches interrupt controllers, runs a tickless timer and an interrupt-driven executor, and provides a global heap. Both QEMU boards boot with interrupt-driven serial, a spinlock-protected controller dispatch path, ramoops records from firmware or board descriptions and selftest images for timer, echo, allocation and text-write protection. The system still lacks userspace, scheduling, handles, IPC, system call ABIs, buses, GPU support and physical-hardware validation.

@@ -2,7 +2,7 @@
 
 SpellX is an operating system kernel for ARM and RISC-V devices, written in Rust.
 
-> **Status:** early development. The kernel boots on QEMU `virt` for AArch64 and RISC-V and prints to a serial console. Interfaces, layout and plans in this repository will change.
+> **Status:** early development. The kernel boots on QEMU `virt` for AArch64 and RISC-V at EL1 and S-mode, initialises frame and page-table memory, runs an interrupt-driven executor with tickless timers and serial, reports faults to the console and ramoops, and passes timer, echo, allocation and text-write selftests. Interfaces, layout and plans in this repository will change.
 
 ## Goals
 
@@ -78,6 +78,8 @@ cargo clippy --workspace --lib --bins --target aarch64-unknown-none --features s
 cargo clippy --workspace --lib --bins --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
 cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support
 scripts/check-unsafe.sh
+scripts/check-wording.sh
+scripts/check-quirks.sh
 ```
 
 Boot tests build the kernel and run it in QEMU, checking the serial output:
@@ -85,6 +87,10 @@ Boot tests build the kernel and run it in QEMU, checking the serial output:
 ```sh
 scripts/run-qemu-aarch64.sh
 scripts/run-qemu-riscv64.sh
+scripts/run-qemu-selftest.sh aarch64
+scripts/run-qemu-selftest.sh riscv64
+scripts/run-qemu-selftest-wx.sh aarch64
+scripts/run-qemu-selftest-wx.sh riscv64
 ```
 
 ## Roadmap
@@ -98,7 +104,7 @@ scripts/run-qemu-riscv64.sh
 7. Power management and public benchmarks against Linux.
 8. First physical boards.
 
-Milestone 1 added the driver framework: device and driver descriptions, build-time driver tables and probe ordering, framework MMIO and interrupt abstractions, host fakes, and serial drivers for PL011 and NS16550.
+The driver framework provides device and driver descriptions, build-time driver tables and probe ordering, framework MMIO and interrupt abstractions, host fakes, and serial drivers for PL011 and NS16550.
 
 ## Contributing
 

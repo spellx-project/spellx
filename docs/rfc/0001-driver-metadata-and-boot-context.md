@@ -1,14 +1,14 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 
-# RFC 0001: Milestone 2 interface changes
+# RFC 0001: Driver metadata and boot context interfaces
 
 ## Summary
 
-Milestone 2 changes several internal interfaces and build commands. This RFC records the breaking changes to the framework MMIO API, kernel entry and boot context, probe API, `driver.toml` match schema and kernel board features.
+This RFC records the interface changes that introduced checked MMIO access, driver metadata validation and the boot context. It covers breaking changes to the framework MMIO API, kernel entry and boot context, probe API, `driver.toml` match schema and kernel board features.
 
 ## Motivation
 
-The first milestone proved boot and serial output with a minimal framework. Milestone 2 needs checked MMIO access, typed register offsets, boot information from the boot backend, required-device failure handling, validated driver metadata and per-board driver selection. These changes cannot be made without updating the interfaces between the framework, kernel, drivers and build.
+Boot and serial output started with a minimal framework. Checked MMIO access, typed register offsets, boot information from the boot backend, required-device failure handling, validated driver metadata and per-board driver selection need updated interfaces between the framework, kernel, drivers and build.
 
 ## Breaking changes
 
@@ -48,4 +48,4 @@ Host tests cover the checked MMIO errors, typed registers, metadata validation a
 ## Open questions
 
 - How runtime bus matches will be generated once the USB and PCIe bus cores exist.
-- Whether `BootContext` should own parsed devicetree data or keep a pointer to the boot-provided or embedded blob for later milestones.
+- Whether `BootContext` should own parsed devicetree data or keep a pointer to the boot-provided or embedded blob in future changes.

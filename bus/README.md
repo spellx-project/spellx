@@ -6,4 +6,4 @@ This directory is reserved for bus cores such as `usb-core` and `pci-core`. Each
 
 DMA buffers used by bus drivers will be owned through framework types, so drivers do not manage raw DMA addresses or mappings themselves.
 
-This milestone contains no bus code. The bus layer is documented here and in `docs/ARCHITECTURE.md`, and USB and PCIe devices will enumerate at runtime once the bus cores exist.
+This directory currently contains no bus code. The bus layer is documented here and in `docs/ARCHITECTURE.md`, and USB and PCIe devices will enumerate at runtime once the bus cores exist.

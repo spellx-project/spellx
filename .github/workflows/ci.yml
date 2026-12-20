@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [aarch64-unknown-none, riscv64gc-unknown-none-elf]
+    steps:
+      - uses: actions/checkout@v4
+      # Bare-metal targets ship no libtest and Cargo still builds the library
+      # test target under --all-targets (rust-lang/cargo#14571).
+      - run: cargo clippy --workspace --lib --bins --target ${{ matrix.target }}
+
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [aarch64-unknown-none, riscv64gc-unknown-none-elf]
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --workspace --target ${{ matrix.target }}
+
+  boot-aarch64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
+      - run: scripts/run-qemu-aarch64.sh

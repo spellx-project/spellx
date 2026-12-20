@@ -4,8 +4,31 @@
 version = 4
 
 [[package]]
+name = "class-irq"
+version = "0.1.0"
+
+[[package]]
 name = "framework"
 version = "0.1.0"
+dependencies = [
+ "class-irq",
+]
+
+[[package]]
+name = "gic-v2"
+version = "0.1.0"
+dependencies = [
+ "class-irq",
+ "framework",
+]
+
+[[package]]
+name = "gic-v3"
+version = "0.1.0"
+dependencies = [
+ "class-irq",
+ "framework",
+]
 
 [[package]]
 name = "metadata"
@@ -28,6 +51,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "plic"
+version = "0.1.0"
+dependencies = [
+ "class-irq",
+ "framework",
+]
+
+[[package]]
 name = "serial"
 version = "0.1.0"
 dependencies = [
@@ -39,8 +70,11 @@ name = "spellx-kernel"
 version = "0.1.0"
 dependencies = [
  "framework",
+ "gic-v2",
+ "gic-v3",
  "metadata",
  "ns16550",
  "pl011",
+ "plic",
  "serial",
 ]

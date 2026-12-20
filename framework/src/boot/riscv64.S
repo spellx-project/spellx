@@ -1,23 +1,53 @@
-# SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 
 .section .text.boot, "ax"
+.option push
+.option norelax
 .global _start
 
 _start:
     mv s0, a1
 
-    la sp, __stack_top
-    la t0, __bss_start
-    la t1, __bss_end
+    lla sp, __boot_stack_top
+    lla t0, __bss_start
+    lla t1, __bss_end
 1:
     bgeu t0, t1, 2f
     sd zero, 0(t0)
     addi t0, t0, 8
     j 1b
 2:
-    mv a0, s0
-    call spellx_entry
+    // Build a minimal Sv39 root with a 1 GiB identity gigapage at 0x80000000
+    // and a 1 GiB high mapping for the kernel window.
+    lla t0, __boot_root
+    li t1, 0x200000cf
+    sd t1, 16(t0)
+    li t2, 0x810
+    add t3, t0, t2
+    sd t1, 0(t3)
+    li t2, 8
+    slli t2, t2, 60
+    srli t3, t0, 12
+    or t2, t2, t3
+    csrw satp, t2
+    sfence.vma zero, zero
 
-3:
-    wfi
-    j 3b
+    lla t0, high_stack_top_literal
+    ld t0, 0(t0)
+    mv sp, t0
+    lla t0, high_entry_literal
+    ld t0, 0(t0)
+    mv a0, s0
+    jr t0
+
+high_entry_literal:
+    .dword spellx_entry
+high_stack_top_literal:
+    .dword __stack_top
+
+.option pop
+
+.section .bss.boot, "aw", @nobits
+.balign 4096
+__boot_root:
+    .skip 4096

@@ -6,16 +6,24 @@ members = [
     "framework",
     "kernel",
     "class/serial",
+    "class/irq",
     "drivers/serial/pl011",
     "drivers/serial/ns16550",
+    "drivers/irq/gic-v2",
+    "drivers/irq/gic-v3",
+    "drivers/irq/plic",
     "tools/metadata",
 ]
 # Host-testable crates; the kernel binary only builds for bare-metal targets.
 default-members = [
     "framework",
     "class/serial",
+    "class/irq",
     "drivers/serial/pl011",
     "drivers/serial/ns16550",
+    "drivers/irq/gic-v2",
+    "drivers/irq/gic-v3",
+    "drivers/irq/plic",
     "tools/metadata",
 ]
 

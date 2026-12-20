@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::spin::SpinLock;
 
 use crate::fdt::{Fdt, Node};
 use crate::mmio::{MmioError, MmioRegion};
@@ -40,6 +43,14 @@ pub struct RamoopsRegion {
 }
 
 impl RamoopsRegion {
+    pub const fn new(base: usize, len: usize, record_size: usize) -> Self {
+        Self {
+            base,
+            len,
+            record_size,
+        }
+    }
+
     pub fn from_fdt(fdt: &Fdt<'_>) -> Option<Self> {
         let node = fdt.nodes().iter().copied().find(|node| {
             node.compatibles().any(|compatible| compatible == "ramoops")
@@ -76,7 +87,7 @@ impl RamoopsRegion {
         let start = payload_len % buffer_size;
         let size = payload_len;
 
-        let region = MmioRegion::new(self.base, self.len);
+        let region = MmioRegion::memory(self.base, self.len);
         write_u32_mmio(&region, 0, PERSISTENT_RAM_SIG)?;
         write_u32_mmio(
             &region,
@@ -111,6 +122,43 @@ impl RamoopsRegion {
 
         Ok(())
     }
+}
+
+pub fn select_ramoops(
+    firmware_dtb: Option<&[u8]>,
+    board: Option<RamoopsRegion>,
+) -> Option<RamoopsRegion> {
+    if let Some(dtb) = firmware_dtb {
+        if let Ok(fdt) = Fdt::parse(dtb) {
+            if let Some(region) = RamoopsRegion::from_fdt(&fdt) {
+                return Some(region);
+            }
+        }
+    }
+    board
+}
+
+static CACHED_RAMOOPS: SpinLock<Option<RamoopsRegion>> = SpinLock::new(None);
+static CACHED_RAMOOPS_SET: AtomicBool = AtomicBool::new(false);
+
+pub fn install_current_ramoops(region: Option<RamoopsRegion>) {
+    *CACHED_RAMOOPS.lock() = region;
+    CACHED_RAMOOPS_SET.store(true, Ordering::Release);
+}
+
+pub fn current_ramoops() -> Option<RamoopsRegion> {
+    if CACHED_RAMOOPS_SET.load(Ordering::Acquire) {
+        return *CACHED_RAMOOPS.lock();
+    }
+    select_ramoops(
+        crate::boot::current_dtb(),
+        crate::boot::current_board().ramoops,
+    )
+}
+
+pub fn write_error_record(message: &[u8]) -> Result<(), PstoreError> {
+    let region = current_ramoops().ok_or(PstoreError::InvalidRegion)?;
+    region.write_panic_record(message, &[])
 }
 
 pub fn encode_record(
@@ -392,6 +440,69 @@ mod tests {
             encode_record(&mut dest, 32, b"panic", b"log"),
             Err(PstoreError::BufferTooSmall)
         );
+    }
+
+    fn ramoops_dtb_without_ramoops() -> Vec<u8> {
+        let mut builder = DtbBuilder::new();
+        builder.begin_node("");
+        builder.prop("#address-cells", &cells(&[2]));
+        builder.prop("#size-cells", &cells(&[2]));
+        builder.begin_node("reserved-memory");
+        builder.prop("#address-cells", &cells(&[2]));
+        builder.prop("#size-cells", &cells(&[2]));
+        builder.begin_node("region@b0000");
+        builder.prop("reg", &cells(&[0, 0x000b_0000, 0, 0x1000]));
+        builder.end_node();
+        builder.end_node();
+        builder.end_node();
+        builder.end();
+        builder.finish()
+    }
+
+    #[test]
+    fn select_ramoops_prefers_firmware_dtb_over_board() {
+        let firmware = ramoops_dtb(0x1000, 0x10000);
+        let board = RamoopsRegion::new(0x8400_0000, 0x1_0000, 0x4000);
+        let selected = select_ramoops(Some(&firmware), Some(board)).unwrap();
+        assert_eq!(
+            selected,
+            RamoopsRegion {
+                base: 0x000a_0000,
+                len: 0x10000,
+                record_size: 0x1000,
+            }
+        );
+    }
+
+    #[test]
+    fn select_ramoops_uses_board_when_firmware_has_no_ramoops() {
+        let firmware = ramoops_dtb_without_ramoops();
+        let board = RamoopsRegion::new(0x8400_0000, 0x1_0000, 0x4000);
+        assert_eq!(select_ramoops(Some(&firmware), Some(board)), Some(board));
+        assert_eq!(select_ramoops(Some(&firmware), None), None);
+        assert_eq!(select_ramoops(None, Some(board)), Some(board));
+    }
+
+    #[test]
+    fn selected_ramoops_regions_encode_probe_error_record() {
+        let error = b"probe error: required device missing";
+        let firmware = ramoops_dtb(0x1000, 0x10000);
+        let board = RamoopsRegion::new(0x8400_0000, 0x1_0000, 0x4000);
+
+        let firmware_region = select_ramoops(Some(&firmware), Some(board)).unwrap();
+        let fallback_region =
+            select_ramoops(Some(&ramoops_dtb_without_ramoops()), Some(board)).unwrap();
+
+        for region in [firmware_region, fallback_region] {
+            assert!(region.record_size > BUFFER_HEADER_LEN);
+            let mut dest = vec![0u8; region.record_size];
+            let payload_len = encode_record(&mut dest, region.record_size, error, &[]).unwrap();
+            assert_eq!(u32_at(&dest, 0), PERSISTENT_RAM_SIG);
+            assert_eq!(u32_at(&dest, 8), payload_len as u32);
+            let text_start = BUFFER_HEADER_LEN + RECORD_HEADER.len();
+            let text_end = text_start + error.len();
+            assert_eq!(&dest[text_start..text_end], error);
+        }
     }
 
     #[test]

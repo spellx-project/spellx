@@ -11,16 +11,6 @@ use core::fmt::{self, Write};
     any(target_arch = "aarch64", target_arch = "riscv64")
 ))]
 use crate::arch;
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
-use crate::fdt::Fdt;
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
-use crate::pstore::RamoopsRegion;
 
 #[cfg(all(
     target_os = "none",
@@ -94,12 +84,8 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     crate::console::write(panic_text);
     crate::console::write(log_bytes);
 
-    if let Some(dtb) = crate::boot::current_dtb() {
-        if let Ok(fdt) = Fdt::parse(dtb) {
-            if let Some(region) = RamoopsRegion::from_fdt(&fdt) {
-                let _ = region.write_panic_record(panic_text, log_bytes);
-            }
-        }
+    if let Some(region) = crate::pstore::current_ramoops() {
+        let _ = region.write_panic_record(panic_text, log_bytes);
     }
 
     arch::halt()

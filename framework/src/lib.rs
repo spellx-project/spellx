@@ -11,7 +11,6 @@
 ))]
 compile_error!("framework supports only aarch64 and riscv64 on bare metal");
 
-#[cfg(any(test, feature = "test-support"))]
 extern crate alloc;
 
 pub mod arch;
@@ -19,24 +18,29 @@ pub mod boot;
 pub mod console;
 pub mod executor;
 pub mod fdt;
+pub mod gicv3;
 pub mod irq;
 pub mod log;
+pub mod mm;
 pub mod mmio;
 #[cfg(target_os = "none")]
 mod panic;
 pub mod probe;
 pub mod pstore;
 pub mod resources;
+pub mod sbi;
 pub mod spin;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
+pub mod timer;
+pub mod trap;
 
 #[cfg(test)]
 mod tests;
 
 #[doc(hidden)]
 pub use boot::start as __entry_start;
-pub use boot::{BootContext, BootSource, DtbSource, MemoryMap, MemoryRegion};
+pub use boot::{BoardDescription, BootContext, BootSource, DtbSource, MemoryMap, MemoryRegion};
 pub use irq::Irq;
 pub use log::Buffer;
 pub use mmio::{MmioError, MmioRegion, Register32, Register8};

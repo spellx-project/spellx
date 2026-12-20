@@ -8,6 +8,10 @@ pub fn set_writer(writer: fn(&[u8])) {
     WRITER.store(writer as usize, Ordering::Release);
 }
 
+pub fn has_writer() -> bool {
+    WRITER.load(Ordering::Acquire) != 0
+}
+
 pub fn write(bytes: &[u8]) {
     let raw = WRITER.load(Ordering::Acquire);
     if raw == 0 {

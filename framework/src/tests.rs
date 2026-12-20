@@ -513,6 +513,66 @@ fn probe_required_probe_error_returns_path() {
 }
 
 #[test]
+fn required_console_failure_writes_probe_error_to_ramoops_record() {
+    let dtb = test_dtb();
+    let table = [DriverEntry {
+        compatible: "arm,pl011",
+        probe: probe_fail,
+    }];
+    let log = Buffer::new();
+    let order = [ProbeOrder {
+        path: "/uart@9000000",
+        required: true,
+    }];
+    let failure = probe::run(&dtb, &order, &table, &log, |_| {});
+    assert_eq!(
+        failure,
+        Some(probe::RequiredDeviceFailure {
+            path: "/uart@9000000"
+        })
+    );
+
+    let text = core::str::from_utf8(log.as_bytes()).expect("utf8 log");
+    assert!(text.contains("probe /uart@9000000: missing IRQ resource"));
+
+    let board = crate::pstore::RamoopsRegion::new(0x8400_0000, 0x1_0000, 0x4000);
+    let region =
+        crate::pstore::select_ramoops(Some(&dtb), Some(board)).expect("board fallback ramoops");
+    assert_eq!(region, board);
+
+    let mut record = vec![0u8; region.record_size];
+    let payload_len =
+        crate::pstore::encode_record(&mut record, region.record_size, log.as_bytes(), &[])
+            .expect("encoded probe failure");
+
+    let header = record.get(..12).expect("record header");
+    assert_eq!(
+        u32::from_le_bytes(
+            header
+                .get(..4)
+                .expect("signature")
+                .try_into()
+                .expect("four bytes")
+        ),
+        crate::pstore::PERSISTENT_RAM_SIG
+    );
+    assert_eq!(
+        u32::from_le_bytes(
+            header
+                .get(8..12)
+                .expect("size")
+                .try_into()
+                .expect("four bytes")
+        ),
+        u32::try_from(payload_len).expect("payload length fits")
+    );
+    let payload = record.get(12..12 + payload_len).expect("record payload");
+    let (prefix, stored) = payload.split_at(crate::pstore::RECORD_HEADER.len());
+    assert_eq!(prefix, crate::pstore::RECORD_HEADER);
+    assert_eq!(stored, log.as_bytes());
+}
+
+#[test]
 fn probe_optional_failures_return_none() {
     let dtb = test_dtb();
     let table = [DriverEntry {

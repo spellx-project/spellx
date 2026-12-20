@@ -7,6 +7,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+class-irq = { path = "../class/irq" }
+
 [features]
 test-support = []
 

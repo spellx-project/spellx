@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! RISC-V S-mode CSR and SBI helpers.
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static TIMER_FREQUENCY: AtomicU64 = AtomicU64::new(0);
+static SSTC_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static SVPBMT_PRESENT: AtomicBool = AtomicBool::new(false);
+
+pub fn wait_for_interrupt() {
+    // SAFETY: `wfi` is permitted in S-mode and has no operands.
+    unsafe {
+        asm!("wfi", options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn read_sstatus() -> u64 {
+    let value: u64;
+    // SAFETY: reading sstatus has no side effects.
+    unsafe {
+        asm!("csrr {}, sstatus", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn interrupts_enabled() -> bool {
+    read_sstatus() & (1 << 1) != 0
+}
+
+pub fn disable_interrupts() -> usize {
+    let state: usize;
+    // SAFETY: clearing SIE masks supervisor interrupts and returns old state.
+    unsafe {
+        asm!(
+            "csrrc {}, sstatus, {}",
+            out(reg) state,
+            in(reg) 1usize << 1,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    state
+}
+
+pub fn restore_interrupts(state: usize) {
+    if state & (1 << 1) != 0 {
+        // SAFETY: restore SIE to the saved enabled state.
+        unsafe {
+            asm!("csrs sstatus, {}", in(reg) 1usize << 1, options(nomem, nostack, preserves_flags));
+        }
+    } else {
+        // SAFETY: restore SIE to the saved disabled state.
+        unsafe {
+            asm!("csrc sstatus, {}", in(reg) 1usize << 1, options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+pub fn enable_interrupts() {
+    // SAFETY: enabling SIE is the intended effect.
+    unsafe {
+        asm!("csrs sstatus, {}", in(reg) 1usize << 1, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_early_console(bytes: &[u8]) {
+    for &byte in bytes {
+        crate::sbi::console_putchar(byte);
+    }
+}
+
+pub fn timer_set_frequency(frequency: u64) {
+    TIMER_FREQUENCY.store(frequency, Ordering::Release);
+}
+
+pub fn timer_frequency() -> u64 {
+    TIMER_FREQUENCY.load(Ordering::Acquire)
+}
+
+pub fn timer_counter() -> u64 {
+    let value: u64;
+    // SAFETY: `time` is readable in S-mode when mcounteren.TM is delegated by
+    // the M-mode firmware, which OpenSBI does.
+    unsafe {
+        asm!("rdtime {}", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn timer_mark_sstc(available: bool) {
+    SSTC_AVAILABLE.store(available, Ordering::Release);
+}
+
+pub fn sstc_detected() -> bool {
+    SSTC_AVAILABLE.load(Ordering::Acquire)
+}
+
+pub fn timer_program(deadline: u64) {
+    if sstc_detected() {
+        // SAFETY: stimecmp exists only when the devicetree advertises sstc;
+        // the timer module records that during boot.
+        unsafe {
+            asm!("csrw 0x14d, {}", in(reg) deadline, options(nomem, nostack, preserves_flags));
+        }
+    } else {
+        crate::sbi::set_timer(deadline);
+    }
+}
+
+pub fn timer_disable() {
+    if sstc_detected() {
+        // SAFETY: writing all ones to stimecmp suppresses the timer interrupt.
+        unsafe {
+            asm!("csrw 0x14d, {}", in(reg) u64::MAX, options(nomem, nostack, preserves_flags));
+        }
+    } else {
+        crate::sbi::set_timer(u64::MAX);
+    }
+}
+
+pub fn timer_use_sbi() -> bool {
+    !sstc_detected()
+}
+
+pub fn read_scause() -> u64 {
+    let value: u64;
+    // SAFETY: reading scause has no side effects.
+    unsafe {
+        asm!("csrr {}, scause", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn read_sepc() -> u64 {
+    let value: u64;
+    // SAFETY: reading sepc has no side effects.
+    unsafe {
+        asm!("csrr {}, sepc", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn read_stval() -> u64 {
+    let value: u64;
+    // SAFETY: reading stval has no side effects.
+    unsafe {
+        asm!("csrr {}, stval", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn write_sstatus(value: u64) {
+    // SAFETY: restoring an exception frame's saved sstatus.
+    unsafe {
+        asm!("csrw sstatus, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_stvec(value: u64) {
+    // SAFETY: installing the trap vector table address.
+    unsafe {
+        asm!("csrw stvec, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("fence.i", options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_sscratch(value: u64) {
+    // SAFETY: installing the trap stack pointer.
+    unsafe {
+        asm!("csrw sscratch, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_sepc(value: u64) {
+    // SAFETY: writing the exception return address is part of trap setup.
+    unsafe {
+        asm!("csrw sepc, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_satp(value: u64) {
+    // SAFETY: switching the address space root; caller flushes with SFENCE.VMA.
+    unsafe {
+        asm!("csrw satp, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn flush_tlb() {
+    // SAFETY: invalidating all supervisor translations after switching roots.
+    unsafe {
+        asm!(
+            "sfence.vma zero, zero",
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+pub fn clear_sum_mxr() {
+    // SAFETY: clearing SUM and MXR keeps kernel access checked; bits 18 and 19
+    // of sstatus.
+    let clear = (1usize << 18) | (1usize << 19);
+    unsafe {
+        asm!("csrc sstatus, {}", in(reg) clear, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn enable_external_and_timer_interrupts() {
+    // sie: supervisor timer enable is bit 5 (STIE); supervisor external
+    // interrupt enable is bit 9 (SEIE).
+    let mask = (1usize << 5) | (1usize << 9);
+    // SAFETY: enabling S-mode timer and external interrupt sources.
+    unsafe {
+        asm!("csrs sie, {}", in(reg) mask, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn has_svpbmt() -> bool {
+    SVPBMT_PRESENT.load(Ordering::Acquire)
+}
+
+pub fn set_svpbmt(present: bool) {
+    SVPBMT_PRESENT.store(present, Ordering::Release);
+}
+
+pub fn write_stimecmp(deadline: u64) {
+    // SAFETY: only called when Sstc was detected.
+    unsafe {
+        asm!("csrw 0x14d, {}", in(reg) deadline, options(nomem, nostack, preserves_flags));
+    }
+}

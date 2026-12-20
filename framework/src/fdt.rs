@@ -70,6 +70,8 @@ pub struct Node<'a> {
     mmio_base: Option<usize>,
     mmio_len: Option<usize>,
     irq_number: Option<u32>,
+    interrupt_cells: [u32; 4],
+    interrupt_cell_count: u8,
 }
 
 impl<'a> Node<'a> {
@@ -139,7 +141,7 @@ impl<'a> Node<'a> {
     pub fn mmio(&self) -> Option<MmioRegion> {
         let base = self.mmio_base?;
         let len = self.mmio_len?;
-        Some(MmioRegion::new(base, len))
+        Some(MmioRegion::device(base, len))
     }
 
     pub fn regions(&self) -> Regions<'a> {
@@ -151,13 +153,25 @@ impl<'a> Node<'a> {
         }
     }
 
+    pub fn interrupt_specifier(&self) -> Option<class_irq::InterruptSpecifier> {
+        class_irq::InterruptSpecifier::new(
+            self.interrupt_cells
+                .get(..usize::from(self.interrupt_cell_count))?,
+        )
+        .ok()
+    }
+
     pub fn irq(&self) -> Option<Irq> {
-        self.irq_number.map(Irq::new)
+        crate::irq::from_specifier(self.interrupt_specifier(), self.irq_number)
     }
 
     pub fn resources(&self) -> Resources {
+        let mut regions = self.regions();
+        let first = regions.next();
+        let second = regions.next();
         Resources {
-            mmio: self.mmio(),
+            mmio: first.map(|region| MmioRegion::device(region.base, region.len)),
+            mmio2: second.map(|region| MmioRegion::device(region.base, region.len)),
             irq: self.irq(),
         }
     }
@@ -294,6 +308,8 @@ impl<'a> Fdt<'a> {
             mmio_base: None,
             mmio_len: None,
             irq_number: None,
+            interrupt_cells: [0; 4],
+            interrupt_cell_count: 0,
         };
         let mut nodes = [empty; MAX_NODES];
         let mut node_count = 0usize;
@@ -351,6 +367,8 @@ impl<'a> Fdt<'a> {
                         mmio_base: None,
                         mmio_len: None,
                         irq_number: None,
+                        interrupt_cells: [0; 4],
+                        interrupt_cell_count: 0,
                     };
                     node_count += 1;
                     stack[depth] = index;
@@ -509,6 +527,23 @@ fn compute_irq(nodes: &mut [Node<'_>], index: usize) {
     let cells = controller.u32_property("#interrupt-cells").unwrap_or(1);
     if let Some(number) = parse_interrupt(interrupts, cells) {
         nodes[index].irq_number = Some(number);
+    }
+    let cell_count = usize::try_from(cells).unwrap_or(0).min(4);
+    let byte_len = cell_count.saturating_mul(4);
+    if let Some(value) = interrupts.get(..byte_len) {
+        let mut parsed = [0u32; 4];
+        let mut valid = true;
+        for (slot, chunk) in parsed.iter_mut().zip(value.as_chunks::<4>().0) {
+            if chunk.len() != 4 {
+                valid = false;
+                break;
+            }
+            *slot = u32::from_be_bytes(*chunk);
+        }
+        if valid {
+            nodes[index].interrupt_cells = parsed;
+            nodes[index].interrupt_cell_count = u8::try_from(cell_count).unwrap_or(0);
+        }
     }
 }
 

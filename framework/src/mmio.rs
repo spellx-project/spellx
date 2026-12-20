@@ -25,28 +25,97 @@ impl fmt::Display for MmioError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionKind {
+    Device,
+    Memory,
+}
+
 pub struct MmioRegion {
     base: usize,
     len: usize,
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+    kind: RegionKind,
     #[cfg(any(test, feature = "test-support"))]
     memory: Rc<RefCell<Vec<u8>>>,
 }
 
 impl MmioRegion {
-    pub(crate) fn new(base: usize, len: usize) -> Self {
+    pub(crate) fn device(base: usize, len: usize) -> Self {
         #[cfg(any(test, feature = "test-support"))]
         {
-            Self::from_memory(base, len, Rc::new(RefCell::new(vec![0u8; len])))
+            Self::from_memory_kind(
+                base,
+                len,
+                RegionKind::Device,
+                Rc::new(RefCell::new(vec![0u8; len])),
+            )
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
-            Self { base, len }
+            Self {
+                base,
+                len,
+                kind: RegionKind::Device,
+            }
+        }
+    }
+
+    pub(crate) fn memory(base: usize, len: usize) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            Self::from_memory_kind(
+                base,
+                len,
+                RegionKind::Memory,
+                Rc::new(RefCell::new(vec![0u8; len])),
+            )
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            Self {
+                base,
+                len,
+                kind: RegionKind::Memory,
+            }
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn from_memory(base: usize, len: usize, memory: Rc<RefCell<Vec<u8>>>) -> Self {
-        Self { base, len, memory }
+        Self::from_memory_kind(base, len, RegionKind::Device, memory)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn from_memory_kind(
+        base: usize,
+        len: usize,
+        kind: RegionKind,
+        memory: Rc<RefCell<Vec<u8>>>,
+    ) -> Self {
+        Self {
+            base,
+            len,
+            kind,
+            memory,
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn address(&self, offset: usize) -> usize {
+        let physical = self.base.wrapping_add(offset);
+        #[cfg(target_os = "none")]
+        {
+            match self.kind {
+                RegionKind::Device => crate::mm::kernel::device_address(physical),
+                RegionKind::Memory => crate::mm::kernel::memory_address(physical),
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = self.kind;
+            physical
+        }
     }
 
     pub fn read8(&self, offset: usize) -> Result<u8, MmioError> {
@@ -58,7 +127,7 @@ impl MmioRegion {
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
-            let address = self.base.wrapping_add(offset) as *const u8;
+            let address = self.address(offset) as *const u8;
             // SAFETY: the region was constructed from a validated device tree
             // register range and check_access verified the offset is in bounds.
             Ok(unsafe { core::ptr::read_volatile(address) })
@@ -76,7 +145,7 @@ impl MmioRegion {
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
-            let address = self.base.wrapping_add(offset) as *mut u8;
+            let address = self.address(offset) as *mut u8;
             // SAFETY: the region was constructed from a validated device tree
             // register range and check_access verified the offset is in bounds.
             unsafe { core::ptr::write_volatile(address, value) };
@@ -96,7 +165,7 @@ impl MmioRegion {
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
-            let address = self.base.wrapping_add(offset) as *const u32;
+            let address = self.address(offset) as *const u32;
             // SAFETY: the region was constructed from a validated device tree
             // register range and check_access verified the offset is aligned
             // and in bounds.
@@ -116,7 +185,7 @@ impl MmioRegion {
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
-            let address = self.base.wrapping_add(offset) as *mut u32;
+            let address = self.address(offset) as *mut u32;
             // SAFETY: the region was constructed from a validated device tree
             // register range and check_access verified the offset is aligned
             // and in bounds.

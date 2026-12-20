@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fdt::{Fdt, Node};
+use crate::pstore;
 
 pub const MAX_MEMORY_REGIONS: usize = 8;
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_HEADER_LEN: usize = 40;
 const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
+const MAX_DTB_COPY: usize = 64 * 1024;
 
 static CURRENT_DTB_POINTER: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_DTB_LEN: AtomicUsize = AtomicUsize::new(0);
+
+struct FirmwareDtbCopy(UnsafeCell<[u8; MAX_DTB_COPY]>);
+
+// SAFETY: the firmware blob is copied once during single-threaded boot before
+// the copy is read by the kernel.
+unsafe impl Sync for FirmwareDtbCopy {}
+
+static FIRMWARE_DTB_COPY: FirmwareDtbCopy = FirmwareDtbCopy(UnsafeCell::new([0; MAX_DTB_COPY]));
 
 /// Lets the kernel provide its entry point without writing an unsafe symbol
 /// attribute itself.
@@ -20,10 +31,10 @@ static CURRENT_DTB_LEN: AtomicUsize = AtomicUsize::new(0);
 /// unsafe code.
 #[macro_export]
 macro_rules! entry {
-    ($handler:path, $embedded_dtb:path) => {
+    ($handler:path, $embedded_dtb:path, $board:path) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn spellx_entry(dtb_pointer: usize) -> ! {
-            $crate::__entry_start(dtb_pointer, $embedded_dtb, $handler)
+            $crate::__entry_start(dtb_pointer, $embedded_dtb, $board, $handler)
         }
     };
 }
@@ -32,6 +43,29 @@ macro_rules! entry {
 pub struct MemoryRegion {
     pub base: usize,
     pub len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardDescription {
+    pub reserved_memory: &'static [MemoryRegion],
+    pub ramoops: Option<pstore::RamoopsRegion>,
+}
+
+impl BoardDescription {
+    pub const EMPTY: Self = Self {
+        reserved_memory: &[],
+        ramoops: None,
+    };
+
+    pub const fn new(
+        reserved_memory: &'static [MemoryRegion],
+        ramoops: Option<pstore::RamoopsRegion>,
+    ) -> Self {
+        Self {
+            reserved_memory,
+            ramoops,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +134,10 @@ pub struct BootContext {
     pub memory_map: MemoryMap,
     pub command_line: Option<&'static str>,
     pub boot_source: BootSource,
+    pub board: BoardDescription,
+    pub reserved_memory: MemoryMap,
+    pub initramfs: Option<MemoryRegion>,
+    pub ramoops: Option<pstore::RamoopsRegion>,
     dtb_bytes: &'static [u8],
 }
 
@@ -108,12 +146,25 @@ impl BootContext {
         self.dtb_bytes
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_dtb_slice(dtb: DtbSource, dtb_bytes: &'static [u8]) -> Self {
+        Self::from_dtb_slice_with_board(dtb, dtb_bytes, BoardDescription::EMPTY)
+    }
+
+    pub(crate) fn from_dtb_slice_with_board(
+        dtb: DtbSource,
+        dtb_bytes: &'static [u8],
+        board: BoardDescription,
+    ) -> Self {
         let mut context = Self {
             dtb,
             memory_map: MemoryMap::new(),
             command_line: None,
             boot_source: BootSource::Unknown,
+            board,
+            reserved_memory: MemoryMap::new(),
+            initramfs: None,
+            ramoops: board.ramoops,
             dtb_bytes,
         };
 
@@ -121,6 +172,9 @@ impl BootContext {
             Ok(fdt) => fdt,
             Err(_) => return context,
         };
+        if let Some(region) = pstore::RamoopsRegion::from_fdt(&fdt) {
+            context.ramoops = Some(region);
+        }
 
         for node in fdt.nodes() {
             if !is_memory_node(node) {
@@ -134,6 +188,22 @@ impl BootContext {
             }
         }
 
+        for node in fdt.nodes() {
+            let parent = match node.parent_index().and_then(|index| fdt.node(index)) {
+                Some(parent) => parent,
+                None => continue,
+            };
+            if !parent.name().starts_with("reserved-memory") {
+                continue;
+            }
+            for region in node.regions() {
+                let _ = context.reserved_memory.push(MemoryRegion {
+                    base: region.base,
+                    len: region.len,
+                });
+            }
+        }
+
         if let Some(chosen) = fdt.find_by_path("/chosen") {
             context.command_line = chosen.property("bootargs").and_then(property_str);
             if let Some(source) = chosen.property("spellx,boot-source").and_then(property_str) {
@@ -141,9 +211,35 @@ impl BootContext {
                     context.boot_source = BootSource::Qemu;
                 }
             }
+            let start = chosen
+                .property("linux,initrd-start")
+                .and_then(property_address);
+            let end = chosen
+                .property("linux,initrd-end")
+                .and_then(property_address);
+            if let (Some(start), Some(end)) = (start, end) {
+                if end > start {
+                    context.initramfs = Some(MemoryRegion {
+                        base: start,
+                        len: end.saturating_sub(start),
+                    });
+                }
+            }
         }
 
         context
+    }
+
+    /// Physical range of a firmware devicetree that the frame allocator must
+    /// reserve. Embedded devicetrees live inside the kernel image.
+    pub fn dtb_physical_region(&self) -> Option<MemoryRegion> {
+        match self.dtb {
+            DtbSource::Firmware(pointer) => Some(MemoryRegion {
+                base: pointer,
+                len: self.dtb_bytes.len(),
+            }),
+            DtbSource::Embedded => None,
+        }
     }
 }
 
@@ -151,10 +247,21 @@ impl BootContext {
 ///
 /// This is safe to call from the macro because the only unsafe work, turning
 /// the firmware-provided pointer into a slice, stays in the framework.
-pub fn start(dtb_pointer: usize, embedded_dtb: &'static [u8], handler: fn(BootContext) -> !) -> ! {
-    let (dtb, dtb_bytes) = select_dtb(dtb_pointer, embedded_dtb);
+pub fn start(
+    dtb_pointer: usize,
+    embedded_dtb: &'static [u8],
+    board: BoardDescription,
+    handler: fn(BootContext) -> !,
+) -> ! {
+    crate::trap::init();
+    let (dtb, mut dtb_bytes) = select_dtb(dtb_pointer, embedded_dtb);
+    if matches!(dtb, DtbSource::Firmware(_)) {
+        dtb_bytes = copy_firmware_dtb(dtb_bytes);
+    }
     store_current_dtb(dtb_bytes);
-    let context = BootContext::from_dtb_slice(dtb, dtb_bytes);
+    store_current_board(board);
+    let context = BootContext::from_dtb_slice_with_board(dtb, dtb_bytes, board);
+    pstore::install_current_ramoops(context.ramoops);
     handler(context)
 }
 
@@ -184,6 +291,61 @@ fn firmware_dtb(pointer: usize) -> Option<&'static [u8]> {
         pointer.checked_add(totalsize)?;
         Some(core::slice::from_raw_parts(pointer as *const u8, totalsize))
     }
+}
+
+struct CurrentBoard(UnsafeCell<BoardDescription>);
+
+// SAFETY: the board description is written once during boot before the entry
+// handler runs, and is only copied out afterwards.
+unsafe impl Sync for CurrentBoard {}
+
+static CURRENT_BOARD: CurrentBoard = CurrentBoard(UnsafeCell::new(BoardDescription::EMPTY));
+
+fn store_current_board(board: BoardDescription) {
+    // SAFETY: boot is single-threaded and no reader runs concurrently with the
+    // initial store.
+    unsafe {
+        *CURRENT_BOARD.0.get() = board;
+    }
+}
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+pub(crate) fn current_board() -> BoardDescription {
+    // SAFETY: the value is initialized statically and only written once during
+    // single-threaded boot.
+    unsafe { *CURRENT_BOARD.0.get() }
+}
+
+pub fn current_board_description() -> BoardDescription {
+    current_board()
+}
+
+fn copy_firmware_dtb(bytes: &'static [u8]) -> &'static [u8] {
+    if bytes.is_empty() || bytes.len() > MAX_DTB_COPY {
+        return bytes;
+    }
+    // SAFETY: boot is single-threaded, the destination is statically allocated,
+    // and the copy is published only after it is complete.
+    unsafe {
+        let destination = &mut *FIRMWARE_DTB_COPY.0.get();
+        if let Some(slot) = destination.get_mut(..bytes.len()) {
+            slot.copy_from_slice(bytes);
+        }
+        let pointer = destination.as_ptr();
+        core::slice::from_raw_parts(pointer, bytes.len())
+    }
+}
+
+fn property_address(value: &[u8]) -> Option<usize> {
+    if value.len() >= 8 {
+        let bytes: [u8; 8] = value.get(..8)?.try_into().ok()?;
+        return usize::try_from(u64::from_be_bytes(bytes)).ok();
+    }
+    if value.len() >= 4 {
+        let bytes: [u8; 4] = value.get(..4)?.try_into().ok()?;
+        return Some(u32::from_be_bytes(bytes) as usize);
+    }
+    None
 }
 
 fn store_current_dtb(dtb: &'static [u8]) {
@@ -489,6 +651,32 @@ mod tests {
         assert_eq!(firmware_context.memory_map, embedded_context.memory_map);
         assert_eq!(firmware_context.command_line, embedded_context.command_line);
         assert_eq!(firmware_context.boot_source, embedded_context.boot_source);
+    }
+
+    #[test]
+    fn boot_context_carries_board_description() {
+        let dtb = leaked(test_dtb());
+        let board = crate::boot::BoardDescription {
+            reserved_memory: &[crate::boot::MemoryRegion {
+                base: 0x8400_0000,
+                len: 0x1_0000,
+            }],
+            ramoops: Some(crate::pstore::RamoopsRegion {
+                base: 0x8400_0000,
+                len: 0x1_0000,
+                record_size: 0x4000,
+            }),
+        };
+        let context = crate::boot::BootContext::from_dtb_slice_with_board(
+            crate::boot::DtbSource::Embedded,
+            dtb,
+            board,
+        );
+        assert_eq!(context.board, board);
+        assert_eq!(
+            crate::boot::BootContext::from_dtb_slice(crate::boot::DtbSource::Embedded, dtb).board,
+            crate::boot::BoardDescription::EMPTY
+        );
     }
 
     #[test]

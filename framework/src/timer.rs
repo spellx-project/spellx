@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
+
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::task::{Context, Poll, Waker};
+use core::time::Duration;
+
+use crate::fdt::Fdt;
+use crate::spin::SpinLock;
+
+const MAX_TIMER_WAITERS: usize = 8;
+const INVALID_IRQ: u32 = u32::MAX;
+
+static TIMER_IRQ: AtomicU32 = AtomicU32::new(INVALID_IRQ);
+static PROGRAMMED: AtomicU64 = AtomicU64::new(u64::MAX);
+static FREQUENCY: AtomicU64 = AtomicU64::new(0);
+
+struct Waiter {
+    active: AtomicBool,
+    deadline: AtomicU64,
+    waker: SpinLock<Option<Waker>>,
+}
+
+impl Waiter {
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            deadline: AtomicU64::new(0),
+            waker: SpinLock::new(None),
+        }
+    }
+}
+
+static WAITERS: [Waiter; MAX_TIMER_WAITERS] = [const { Waiter::new() }; MAX_TIMER_WAITERS];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerError {
+    MissingDevicetree,
+    MissingInterrupt,
+    InvalidFrequency,
+    MapFailed,
+}
+
+impl core::fmt::Display for TimerError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::MissingDevicetree => "missing devicetree",
+            Self::MissingInterrupt => "missing timer interrupt",
+            Self::InvalidFrequency => "invalid timer frequency",
+            Self::MapFailed => "failed to map timer interrupt",
+        })
+    }
+}
+
+/// Monotonic timer facade.
+pub struct Timer;
+
+impl Timer {
+    pub fn now() -> Duration {
+        ticks_to_duration(counter(), frequency())
+    }
+
+    pub fn sleep(duration: Duration) -> Sleep {
+        let ticks = duration_to_ticks(frequency(), duration).max(1);
+        Sleep {
+            deadline: counter().saturating_add(ticks),
+            slot: None,
+        }
+    }
+}
+
+pub fn init(dtb: &[u8]) -> Result<(), TimerError> {
+    let fdt = Fdt::parse(dtb).map_err(|_| TimerError::MissingDevicetree)?;
+    #[cfg(all(target_os = "none", target_arch = "riscv64"))]
+    {
+        init_riscv(&fdt)?;
+    }
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        init_aarch64(&fdt)?;
+    }
+    #[cfg(not(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    )))]
+    {
+        let _ = fdt;
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+fn init_aarch64(fdt: &Fdt<'_>) -> Result<(), TimerError> {
+    let frequency = crate::arch::timer_frequency();
+    if frequency == 0 {
+        return Err(TimerError::InvalidFrequency);
+    }
+    FREQUENCY.store(frequency, Ordering::Release);
+
+    let mut timer_node = None;
+    for node in fdt.nodes() {
+        if node
+            .compatibles()
+            .any(|compatible| compatible == "arm,armv8-timer")
+        {
+            timer_node = Some(*node);
+            break;
+        }
+    }
+    let node = timer_node.ok_or(TimerError::MissingInterrupt)?;
+    let interrupts = node
+        .property("interrupts")
+        .ok_or(TimerError::MissingInterrupt)?;
+    let cells = parse_u32_cells(interrupts);
+    let group = if cells.len() >= 6 {
+        cells.get(3..6).ok_or(TimerError::MissingInterrupt)?
+    } else {
+        cells.get(..3).ok_or(TimerError::MissingInterrupt)?
+    };
+    let kind = *group.first().ok_or(TimerError::MissingInterrupt)?;
+    let number = *group.get(1).ok_or(TimerError::MissingInterrupt)?;
+    let fallback = match kind {
+        0 => number.checked_add(32).ok_or(TimerError::MissingInterrupt)?,
+        1 => number.checked_add(16).ok_or(TimerError::MissingInterrupt)?,
+        _ => return Err(TimerError::MissingInterrupt),
+    };
+    let specifier = class_irq::InterruptSpecifier::new(group).map_err(|_| TimerError::MapFailed)?;
+    let irq =
+        crate::irq::from_specifier(Some(specifier), Some(fallback)).ok_or(TimerError::MapFailed)?;
+    TIMER_IRQ.store(irq.number(), Ordering::Release);
+    crate::irq::activate_number(irq.number()).map_err(|_| TimerError::MapFailed)?;
+    crate::arch::timer_disable();
+    Ok(())
+}
+
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+fn init_riscv(fdt: &Fdt<'_>) -> Result<(), TimerError> {
+    let cpus = fdt
+        .find_by_path("/cpus")
+        .ok_or(TimerError::MissingDevicetree)?;
+    let frequency = u64::from(
+        cpus.u32_property("timebase-frequency")
+            .ok_or(TimerError::InvalidFrequency)?,
+    );
+    if frequency == 0 {
+        return Err(TimerError::InvalidFrequency);
+    }
+    FREQUENCY.store(frequency, Ordering::Release);
+    crate::arch::riscv64::timer_set_frequency(frequency);
+
+    let mut sstc = false;
+    let mut svpbmt = false;
+    for node in fdt.nodes() {
+        for property in ["riscv,isa-extensions", "riscv,isa"] {
+            if let Some(value) = node.property(property) {
+                let text = property_text(value);
+                sstc |= contains_token(text, b"sstc");
+                svpbmt |= contains_token(text, b"svpbmt");
+            }
+        }
+    }
+    crate::arch::riscv64::timer_mark_sstc(sstc);
+    crate::arch::riscv64::set_svpbmt(svpbmt);
+    crate::arch::riscv64::clear_sum_mxr();
+    crate::arch::riscv64::enable_external_and_timer_interrupts();
+    crate::arch::timer_disable();
+    Ok(())
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+fn parse_u32_cells(bytes: &[u8]) -> alloc::vec::Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_be_bytes(*chunk))
+        .collect()
+}
+
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+fn property_text(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    bytes.get(..end).unwrap_or(&[])
+}
+
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+fn contains_token(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn frequency() -> u64 {
+    FREQUENCY.load(Ordering::Acquire)
+}
+
+fn counter() -> u64 {
+    crate::arch::timer_counter()
+}
+
+pub fn duration_to_ticks(frequency: u64, duration: Duration) -> u64 {
+    if frequency == 0 {
+        return 0;
+    }
+    let nanos = u128::from(duration.as_secs())
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u128::from(duration.subsec_nanos()));
+    let ticks = nanos
+        .saturating_mul(u128::from(frequency))
+        .saturating_add(999_999_999)
+        .div_euclid(1_000_000_000);
+    u64::try_from(ticks).unwrap_or(u64::MAX)
+}
+
+pub fn ticks_to_duration(ticks: u64, frequency: u64) -> Duration {
+    if frequency == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = u128::from(ticks)
+        .saturating_mul(1_000_000_000)
+        .div_euclid(u128::from(frequency));
+    let seconds = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let subsec = u32::try_from(nanos % 1_000_000_000).unwrap_or(999_999_999);
+    Duration::new(seconds, subsec)
+}
+
+pub struct Sleep {
+    deadline: u64,
+    slot: Option<usize>,
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if counter() >= self.deadline {
+            release_slot(self.slot.take());
+            reprogram_next();
+            return Poll::Ready(());
+        }
+        if self.slot.is_none() {
+            self.slot = claim_slot(self.deadline);
+        }
+        let slot_index = match self.slot {
+            Some(index) => index,
+            None => return Poll::Pending,
+        };
+        if let Some(slot) = WAITERS.get(slot_index) {
+            *slot.waker.lock() = Some(cx.waker().clone());
+            if counter() >= self.deadline {
+                *slot.waker.lock() = None;
+                release_slot(Some(slot_index));
+                self.slot = None;
+                reprogram_next();
+                return Poll::Ready(());
+            }
+        }
+        reprogram_next();
+        Poll::Pending
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        if let Some(index) = self.slot.take() {
+            release_slot(Some(index));
+            reprogram_next();
+        }
+    }
+}
+
+fn claim_slot(deadline: u64) -> Option<usize> {
+    for (index, waiter) in WAITERS.iter().enumerate() {
+        if waiter
+            .active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            waiter.deadline.store(deadline, Ordering::Release);
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn release_slot(slot: Option<usize>) {
+    if let Some(index) = slot {
+        if let Some(waiter) = WAITERS.get(index) {
+            *waiter.waker.lock() = None;
+            waiter.active.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn reprogram_next() {
+    let now = counter();
+    let mut earliest: Option<u64> = None;
+    for waiter in &WAITERS {
+        if waiter.active.load(Ordering::Acquire) {
+            let deadline = waiter.deadline.load(Ordering::Acquire);
+            // Already-expired waiters are woken and released by their task
+            // poll. Programming a deadline in the past would keep the timer
+            // interrupt asserted in a tight loop and starve the executor.
+            if deadline <= now {
+                continue;
+            }
+            earliest = Some(match earliest {
+                Some(current) => current.min(deadline),
+                None => deadline,
+            });
+        }
+    }
+    match earliest {
+        Some(deadline) => {
+            let previous = PROGRAMMED.swap(deadline, Ordering::AcqRel);
+            if previous != deadline {
+                crate::arch::timer_program(deadline);
+            }
+        }
+        None => {
+            if PROGRAMMED.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
+                crate::arch::timer_disable();
+            }
+        }
+    }
+}
+
+pub(crate) fn handle_interrupt(number: u32) -> bool {
+    let expected = TIMER_IRQ.load(Ordering::Acquire);
+    if expected != INVALID_IRQ && number == expected {
+        timer_expired();
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+pub(crate) fn handle_timer_trap() {
+    timer_expired();
+}
+
+pub(crate) fn timer_expired() {
+    let now = counter();
+    for waiter in &WAITERS {
+        if waiter.active.load(Ordering::Acquire) && now >= waiter.deadline.load(Ordering::Acquire) {
+            let waker = waiter.waker.lock().take();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+    // Keep PROGRAMMED in sync so reprogram_next either disarms the expired
+    // timer or points it at the next future waiter.
+    reprogram_next();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{duration_to_ticks, ticks_to_duration};
+    use core::time::Duration;
+
+    #[test]
+    fn duration_ticks_round_up_and_convert_back() {
+        assert_eq!(
+            duration_to_ticks(1_000_000, Duration::from_millis(100)),
+            100_000
+        );
+        assert_eq!(duration_to_ticks(1_000_000, Duration::from_nanos(1)), 1);
+        assert_eq!(
+            ticks_to_duration(100_000, 1_000_000),
+            Duration::from_millis(100)
+        );
+        assert_eq!(duration_to_ticks(0, Duration::from_millis(1)), 0);
+        assert_eq!(ticks_to_duration(5, 0), Duration::ZERO);
+    }
+}

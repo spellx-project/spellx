@@ -1,15 +1,236 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+//! Architecture-specific operations wrapped in safe interfaces.
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+pub mod aarch64;
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+pub mod riscv64;
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+use self::aarch64 as platform;
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+use self::riscv64 as platform;
+
+/// Suspends the core until an interrupt arrives.
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub fn wait_for_interrupt() {
+    platform::wait_for_interrupt();
+}
+
+#[cfg(not(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+)))]
+pub fn wait_for_interrupt() {
+    core::hint::spin_loop();
+}
+
+/// Halts the core forever.
 #[cfg(all(
     target_os = "none",
     any(target_arch = "aarch64", target_arch = "riscv64")
 ))]
 pub fn halt() -> ! {
     loop {
-        // SAFETY: `wfi` suspends the core until an interrupt and takes no
-        // memory or register operands.
-        unsafe {
-            core::arch::asm!("wfi", options(nomem, nostack));
+        platform::wait_for_interrupt();
+    }
+}
+
+#[cfg(not(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+)))]
+pub fn halt() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Reports the privilege mode the kernel runs in.
+pub fn mode_name() -> &'static str {
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        match platform::read_current_el() {
+            1 => "EL1",
+            2 => "EL2",
+            3 => "EL3",
+            _ => "EL?",
         }
+    }
+    #[cfg(all(target_os = "none", target_arch = "riscv64"))]
+    {
+        "S"
+    }
+    #[cfg(not(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    )))]
+    {
+        "host"
+    }
+}
+
+/// Returns whether IRQs are currently enabled for the current context.
+pub fn interrupts_enabled() -> bool {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::interrupts_enabled()
+    }
+    #[cfg(not(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    )))]
+    {
+        false
+    }
+}
+
+/// Disables IRQs and returns an opaque state value for `restore_interrupts`.
+pub fn disable_interrupts() -> usize {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::disable_interrupts()
+    }
+    #[cfg(not(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    )))]
+    {
+        0
+    }
+}
+
+/// Restores the interrupt state returned by `disable_interrupts`.
+pub fn restore_interrupts(state: usize) {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::restore_interrupts(state);
+    }
+    #[cfg(not(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    )))]
+    {
+        let _ = state;
+    }
+}
+
+/// Enables IRQs.
+pub fn enable_interrupts() {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::enable_interrupts();
+    }
+}
+
+/// Runs a closure with IRQs disabled, restoring the prior state afterwards.
+pub fn without_interrupts<T>(body: impl FnOnce() -> T) -> T {
+    let state = disable_interrupts();
+    let output = body();
+    restore_interrupts(state);
+    output
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub fn write_early_console(bytes: &[u8]) {
+    platform::write_early_console(bytes);
+}
+
+#[cfg(not(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+)))]
+pub fn write_early_console(_bytes: &[u8]) {}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub fn timer_frequency() -> u64 {
+    platform::timer_frequency()
+}
+
+#[cfg(not(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+)))]
+pub fn timer_frequency() -> u64 {
+    0
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub fn timer_counter() -> u64 {
+    platform::timer_counter()
+}
+
+#[cfg(not(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+)))]
+pub fn timer_counter() -> u64 {
+    0
+}
+
+/// Programs the next timer deadline in counter ticks.
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub fn timer_program(deadline: u64) {
+    platform::timer_program(deadline);
+}
+
+#[cfg(not(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+)))]
+pub fn timer_program(_deadline: u64) {}
+
+/// Disables the timer interrupt source.
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub fn timer_disable() {
+    platform::timer_disable();
+}
+
+#[cfg(not(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+)))]
+pub fn timer_disable() {}
+
+/// Programs a supervisor/EL1 software timer using the platform timer source.
+pub fn timer_use_sbi() -> bool {
+    #[cfg(all(target_os = "none", target_arch = "riscv64"))]
+    {
+        platform::timer_use_sbi()
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "riscv64")))]
+    {
+        false
     }
 }

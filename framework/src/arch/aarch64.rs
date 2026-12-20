@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! AArch64 system register and exception helpers.
+
+use core::arch::asm;
+
+pub fn wait_for_interrupt() {
+    // SAFETY: `wfi` has no memory or register operands and is permitted at EL1.
+    unsafe {
+        asm!("wfi", options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn interrupts_enabled() -> bool {
+    let daif: u64;
+    // SAFETY: reading DAIF is a side-effect-free system register read.
+    unsafe {
+        asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags));
+    }
+    daif & (1 << 7) == 0
+}
+
+pub fn disable_interrupts() -> usize {
+    let state: u64;
+    // SAFETY: masking IRQ is the intended effect; the old DAIF is returned for
+    // the paired restore.
+    unsafe {
+        asm!("mrs {}, daif", out(reg) state, options(nomem, nostack, preserves_flags));
+        asm!("msr daifset, #2", options(nomem, nostack, preserves_flags));
+    }
+    state as usize
+}
+
+pub fn restore_interrupts(state: usize) {
+    if state as u64 & (1 << 7) == 0 {
+        enable_interrupts();
+    } else {
+        // SAFETY: the saved state had IRQ masked; restore that state.
+        unsafe {
+            asm!("msr daifset, #2", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+pub fn enable_interrupts() {
+    // SAFETY: unmasking IRQ is the intended effect; vector setup is the
+    // caller's responsibility.
+    unsafe {
+        asm!("msr daifclr, #2", options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_early_console(_bytes: &[u8]) {}
+
+pub fn timer_frequency() -> u64 {
+    let value: u64;
+    // SAFETY: CNTFRQ_EL0 is always readable at EL1.
+    unsafe {
+        asm!("mrs {}, cntfrq_el0", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn timer_counter() -> u64 {
+    let value: u64;
+    // SAFETY: CNTPCT_EL0 is readable when the physical counter is enabled by
+    // EL2/EL3, which the boot entry arranges.
+    unsafe {
+        asm!("mrs {}, cntpct_el0", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn timer_program(deadline: u64) {
+    // SAFETY: programming the EL1 physical timer compare value and enabling
+    // its interrupt is the timer framework's intended operation.
+    unsafe {
+        asm!("msr cntp_cval_el0, {}", in(reg) deadline, options(nomem, nostack, preserves_flags));
+        asm!("mov x0, #1", out("x0") _);
+        asm!(
+            "msr cntp_ctl_el0, x0",
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+pub fn timer_disable() {
+    // SAFETY: disabling the physical timer interrupt is the intended effect.
+    unsafe {
+        asm!(
+            "msr cntp_ctl_el0, xzr",
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+pub fn read_esr_el1() -> u64 {
+    let value: u64;
+    // SAFETY: ESR_EL1 is a readable exception syndrome register.
+    unsafe {
+        asm!("mrs {}, esr_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn read_far_el1() -> u64 {
+    let value: u64;
+    // SAFETY: FAR_EL1 is a readable fault address register.
+    unsafe {
+        asm!("mrs {}, far_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn read_elr_el1() -> u64 {
+    let value: u64;
+    // SAFETY: ELR_EL1 is a readable exception link register.
+    unsafe {
+        asm!("mrs {}, elr_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn read_spsr_el1() -> u64 {
+    let value: u64;
+    // SAFETY: SPSR_EL1 is a readable saved program status register.
+    unsafe {
+        asm!("mrs {}, spsr_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn read_current_el() -> u64 {
+    let value: u64;
+    // SAFETY: CurrentEL is a readable exception level register.
+    unsafe {
+        asm!("mrs {}, currentel", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    (value >> 2) & 3
+}
+
+pub fn read_sctlr_el1() -> u64 {
+    let value: u64;
+    // SAFETY: SCTLR_EL1 is a readable control register.
+    unsafe {
+        asm!("mrs {}, sctlr_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn write_sctlr_el1(value: u64) {
+    // SAFETY: caller configures EL1 control state; followed by an ISB.
+    unsafe {
+        asm!("msr sctlr_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("isb", options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn read_id_aa64mmfr1_el1() -> u64 {
+    let value: u64;
+    // SAFETY: ID_AA64MMFR1_EL1 is a read-only feature register.
+    unsafe {
+        asm!("mrs {}, id_aa64mmfr1_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn read_id_aa64mmfr0_el1() -> u64 {
+    let value: u64;
+    // SAFETY: ID_AA64MMFR0_EL1 is a read-only feature register.
+    unsafe {
+        asm!("mrs {}, id_aa64mmfr0_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn has_pan() -> bool {
+    ((read_id_aa64mmfr1_el1() >> 20) & 0xf) != 0
+}
+
+pub fn enable_pan_after_boot() -> bool {
+    if !has_pan() {
+        return false;
+    }
+    // SAFETY: FEAT_PAN was detected in ID_AA64MMFR1_EL1, so SPAN and PSTATE.PAN
+    // exist on this CPU.
+    unsafe {
+        let mut sctlr = read_sctlr_el1();
+        sctlr |= 1 << 23; // SPAN
+        asm!("msr sctlr_el1, {}", in(reg) sctlr, options(nomem, nostack, preserves_flags));
+        asm!("isb", options(nomem, nostack, preserves_flags));
+        // Encoded `msr PAN, #1` (0xd500419f) so the instruction is emitted
+        // even though the generic target does not enable the PAN feature.
+        asm!(".inst 0xd500419f", options(nomem, nostack, preserves_flags));
+    }
+    true
+}
+
+pub fn write_mair_el1(value: u64) {
+    // SAFETY: memory attribute configuration; caller flushes TLBs afterwards.
+    unsafe {
+        asm!("msr mair_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_tcr_el1(value: u64) {
+    // SAFETY: translation control configuration; caller issues barriers/TLBI.
+    unsafe {
+        asm!("msr tcr_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_ttbr0_el1(value: u64) {
+    // SAFETY: root table register write; caller issues barriers/TLBI.
+    unsafe {
+        asm!("msr ttbr0_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_ttbr1_el1(value: u64) {
+    // SAFETY: root table register write; caller issues barriers/TLBI.
+    unsafe {
+        asm!("msr ttbr1_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn tlb_flush_all() {
+    // SAFETY: invalidating all EL1 stage-1 translations is safe and required
+    // after replacing the page tables.
+    unsafe {
+        asm!("dsb ishst", options(nomem, nostack, preserves_flags));
+        asm!("msr ttbr0_el1, {}", in(reg) 0u64, options(nomem, nostack, preserves_flags));
+        asm!("isb", options(nomem, nostack, preserves_flags));
+        asm!("tlbi vmalle1", options(nomem, nostack, preserves_flags));
+        asm!("dsb ish", options(nomem, nostack, preserves_flags));
+        asm!("isb", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Switches to the final fine-grained page tables and removes the boot
+/// identity map by clearing TTBR0.
+pub fn activate_final_page_tables(root: u64) {
+    // SAFETY: MMU setup and TLB invalidation are sequenced per the ARM
+    // architecture; both old and new roots map the currently executing code.
+    unsafe {
+        asm!("msr mair_el1, {}", in(reg) 0x04ffu64, options(nomem, nostack, preserves_flags));
+        asm!("msr tcr_el1, {}", in(reg) 0x2b5103510u64, options(nomem, nostack, preserves_flags));
+        asm!("msr ttbr1_el1, {}", in(reg) root, options(nomem, nostack, preserves_flags));
+        asm!("msr ttbr0_el1, {}", in(reg) 0u64, options(nomem, nostack, preserves_flags));
+        asm!("dsb ish", options(nomem, nostack, preserves_flags));
+        asm!("isb", options(nomem, nostack, preserves_flags));
+        asm!("tlbi vmalle1", options(nomem, nostack, preserves_flags));
+        asm!("dsb ish", options(nomem, nostack, preserves_flags));
+        asm!("isb", options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn write_vbar_el1(value: u64) {
+    // SAFETY: installing the EL1 vector table address is intended here.
+    unsafe {
+        asm!("msr vbar_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("isb", options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn read_sp_el1() -> u64 {
+    let value: u64;
+    // SAFETY: reading the exception stack pointer is harmless.
+    unsafe {
+        asm!("mrs {}, sp_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+pub fn write_sp_el1(value: u64) {
+    // SAFETY: used only by exception entry/return stubs with a controlled stack.
+    unsafe {
+        asm!("msr sp_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn read_spsel() -> u64 {
+    let value: u64;
+    // SAFETY: PSTATE read has no side effects.
+    unsafe {
+        asm!("mrs {}, spsel", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}

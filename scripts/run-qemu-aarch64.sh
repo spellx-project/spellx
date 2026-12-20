@@ -22,7 +22,7 @@ echo "$qemu_version"
 
 status=0
 timeout "${QEMU_TIMEOUT:-5}" "$qemu_bin" \
-    -machine virt \
+    -machine virt,gic-version=3 \
     -cpu cortex-a53 \
     -m 128M \
     -smp 1 \

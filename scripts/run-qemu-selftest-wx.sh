@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+    echo "usage: $0 <aarch64|riscv64>" >&2
+    exit 2
+fi
+
+arch="$1"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+case "$arch" in
+    aarch64)
+        target="aarch64-unknown-none"
+        features="qemu-virt-aarch64"
+        qemu_bin="qemu-system-aarch64"
+        qemu_args=(-machine virt,gic-version=3 -cpu cortex-a53)
+        ;;
+    riscv64)
+        target="riscv64gc-unknown-none-elf"
+        features="qemu-virt-riscv64"
+        qemu_bin="qemu-system-riscv64"
+        qemu_args=(-machine virt -cpu rv64)
+        ;;
+    *)
+        echo "error: unsupported architecture '$arch'" >&2
+        exit 2
+        ;;
+esac
+
+if ! command -v "$qemu_bin" >/dev/null 2>&1; then
+    echo "error: $qemu_bin not found" >&2
+    exit 1
+fi
+
+cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
+    --target "$target" --bin spellx --features "$features,selftest-wx"
+
+kernel="$repo_root/target/$target/debug/spellx"
+log="$repo_root/target/qemu-selftest-wx-$arch.log"
+mkdir -p "$repo_root/target"
+
+echo "$("$qemu_bin" --version | sed -n '1p')"
+
+status=0
+set +e
+timeout "${QEMU_TIMEOUT:-5}" "$qemu_bin" \
+    "${qemu_args[@]}" \
+    -m 128M \
+    -smp 1 \
+    -display none \
+    -monitor none \
+    -serial stdio \
+    -kernel "$kernel" >"$log" 2>&1
+status=$?
+set -e
+
+cat "$log"
+
+if [[ "$status" -ne 0 && "$status" -ne 124 ]]; then
+    echo "error: qemu exited with unexpected status $status" >&2
+    exit 1
+fi
+
+if ! grep -qF -- "selftest: writing kernel text" "$log"; then
+    echo "error: text-write selftest did not start" >&2
+    exit 1
+fi
+
+fault_lines="$(grep -c '^fault: data abort (permission) at 0x' "$log" || true)"
+if [[ "$fault_lines" -ne 1 ]]; then
+    echo "error: expected exactly one permission fault report line, found $fault_lines" >&2
+    exit 1
+fi
+
+if grep -qF "kernel text write did not fault" "$log"; then
+    echo "error: kernel text write was not rejected" >&2
+    exit 1
+fi
+
+echo "selftest-wx $arch passed"

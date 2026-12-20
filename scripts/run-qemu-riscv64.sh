@@ -29,7 +29,6 @@ timeout "${QEMU_TIMEOUT:-5}" "$qemu_bin" \
     -display none \
     -monitor none \
     -serial stdio \
-    -bios none \
     -kernel "$kernel" >"$log" 2>&1 || status=$?
 
 cat "$log"

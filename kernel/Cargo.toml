@@ -17,11 +17,19 @@ bench = false
 [dependencies]
 framework = { path = "../framework" }
 serial = { path = "../class/serial" }
-pl011 = { path = "../drivers/serial/pl011" }
-ns16550 = { path = "../drivers/serial/ns16550" }
+pl011 = { path = "../drivers/serial/pl011", optional = true }
+ns16550 = { path = "../drivers/serial/ns16550", optional = true }
+
+[features]
+default = []
+qemu-virt-aarch64 = ["driver-pl011"]
+qemu-virt-riscv64 = ["driver-ns16550"]
+driver-pl011 = ["dep:pl011"]
+driver-ns16550 = ["dep:ns16550"]
 
 [build-dependencies]
 framework = { path = "../framework" }
+metadata = { path = "../tools/metadata" }
 
 [lints]
 workspace = true

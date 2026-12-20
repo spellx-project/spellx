@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io;
@@ -15,9 +15,17 @@ fn main() -> Result<(), io::Error> {
     let out_dir = PathBuf::from(env_var("OUT_DIR")?);
     let target_arch = env_var("CARGO_CFG_TARGET_ARCH")?;
 
-    let (board_name, arch) = match target_arch.as_str() {
-        "aarch64" => ("qemu-virt-aarch64", "aarch64"),
-        "riscv64" => ("qemu-virt-riscv64", "riscv64"),
+    let (board_name, arch, board_feature_env) = match target_arch.as_str() {
+        "aarch64" => (
+            "qemu-virt-aarch64",
+            "aarch64",
+            "CARGO_FEATURE_QEMU_VIRT_AARCH64",
+        ),
+        "riscv64" => (
+            "qemu-virt-riscv64",
+            "riscv64",
+            "CARGO_FEATURE_QEMU_VIRT_RISCV64",
+        ),
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -25,6 +33,15 @@ fn main() -> Result<(), io::Error> {
             ));
         }
     };
+
+    if env::var_os(board_feature_env).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "board feature is not enabled for {target_arch}: build with --features {board_name}"
+            ),
+        ));
+    }
 
     let linker_script = repo_root
         .join("framework")
@@ -36,14 +53,11 @@ fn main() -> Result<(), io::Error> {
     let board_dir = repo_root.join("devices").join(board_name);
     let device_toml = board_dir.join("device.toml");
     println!("cargo:rerun-if-changed={}", device_toml.display());
-    let device_meta = parse_metadata(&device_toml)?;
+    let device_content = fs::read_to_string(&device_toml)?;
+    let device_meta = metadata::parse_device(&device_content)
+        .map_err(|error| schema_error(&device_toml, error))?;
 
-    let dts_name = device_meta
-        .values
-        .get("devicetree")
-        .cloned()
-        .unwrap_or_else(|| String::from("devicetree.dts"));
-    let dts_path = board_dir.join(dts_name);
+    let dts_path = board_dir.join(&device_meta.devicetree);
     println!("cargo:rerun-if-changed={}", dts_path.display());
 
     let dtb_path = out_dir.join("board.dtb");
@@ -65,39 +79,126 @@ fn main() -> Result<(), io::Error> {
     }
 
     let dtb = fs::read(&dtb_path)?;
-    let fdt = Fdt::parse(&dtb)
-        .map_err(|error| io::Error::other(format!("invalid devicetree: {error}")))?;
+    let fdt = Fdt::parse(&dtb).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid devicetree: {error}"),
+        )
+    })?;
 
     let drivers = load_drivers(&repo_root)?;
-    let disabled = device_meta
-        .arrays
-        .get("disabled_drivers")
-        .cloned()
-        .unwrap_or_default();
 
-    let enabled_drivers = enabled_drivers(&drivers, &disabled);
-    let compatibles = resolve_compatibles(&drivers, &enabled_drivers, &device_meta.overrides)?;
-    let probe_order = probe_order(&fdt, &compatibles)?;
+    for name in &device_meta.disabled_drivers {
+        if !drivers.iter().any(|driver| &driver.name == name) {
+            return Err(invalid_data(format!(
+                "device.toml disabled_drivers names unknown driver '{name}'"
+            )));
+        }
+    }
+
+    for (compatible, target) in &device_meta.overrides {
+        if !drivers.iter().any(|driver| &driver.name == target) {
+            return Err(invalid_data(format!(
+                "override for compatible '{compatible}' names unknown driver '{target}'"
+            )));
+        }
+    }
+
+    let active: Vec<&Driver> = drivers
+        .iter()
+        .filter(|driver| driver.class == "serial")
+        .filter(|driver| {
+            !device_meta
+                .disabled_drivers
+                .iter()
+                .any(|name| name == &driver.name)
+        })
+        .collect();
+
+    let mut feature_enabled: Vec<&Driver> = Vec::new();
+    for driver in &active {
+        let enabled = driver_feature_env(&driver.name)
+            .map(|feature_env| env::var_os(feature_env).is_some())
+            .unwrap_or(false);
+        if enabled {
+            feature_enabled.push(*driver);
+        } else if tree_matches(&fdt, &driver.compatibles) {
+            return Err(invalid_data(format!(
+                "driver '{}' matches the {board_name} devicetree but its feature is not enabled; build with --features {board_name}",
+                driver.name
+            )));
+        }
+    }
+
+    let mut bindings = BTreeMap::new();
+    for driver in &feature_enabled {
+        for compatible in &driver.compatibles {
+            if let Some(existing) = bindings.get(compatible) {
+                return Err(invalid_data(format!(
+                    "compatible '{compatible}' is claimed by both '{existing}' and '{}'",
+                    driver.name
+                )));
+            }
+            bindings.insert(compatible.clone(), driver.name.clone());
+        }
+    }
+
+    for (compatible, target) in &device_meta.overrides {
+        let target_active = active.iter().find(|driver| &driver.name == target);
+        let target_enabled = feature_enabled.iter().any(|driver| &driver.name == target);
+        if target_enabled {
+            bindings.insert(compatible.clone(), target.clone());
+        } else if target_active.is_some() {
+            return Err(invalid_data(format!(
+                "override for compatible '{compatible}' selects driver '{target}' whose feature is not enabled; build with --features {board_name}"
+            )));
+        } else {
+            bindings.remove(compatible);
+        }
+    }
+
+    let resolved_drivers: BTreeSet<String> = bindings.values().cloned().collect();
+
+    let has_match = fdt.nodes().iter().any(|node| {
+        node.compatibles()
+            .any(|compatible| bindings.contains_key(compatible))
+    });
+    if !has_match {
+        return Err(invalid_data(format!(
+            "no enabled driver matches the {board_name} devicetree"
+        )));
+    }
+
+    for (role, path) in &device_meta.required {
+        let node = fdt.find_by_path(path).ok_or_else(|| {
+            invalid_data(format!(
+                "required device role '{role}' path '{path}' is not in the devicetree"
+            ))
+        })?;
+        if !is_bound(&node, &bindings) {
+            return Err(invalid_data(format!(
+                "required device role '{role}' path '{path}' is not bound to an enabled driver"
+            )));
+        }
+    }
+
+    let required_paths: BTreeSet<String> = device_meta.required.values().cloned().collect();
+    let probe_order = probe_order(&fdt, &bindings)?;
+
+    let mut unused_drivers = BTreeSet::new();
+    for driver in &drivers {
+        if let Some(feature_env) = driver_feature_env(&driver.name) {
+            if env::var_os(feature_env).is_some() && !resolved_drivers.contains(&driver.name) {
+                unused_drivers.insert(driver.name.clone());
+            }
+        }
+    }
 
     let path = out_dir.join("board.rs");
-    let generated = generate_board(&compatibles, &probe_order);
+    let generated = generate_board(&bindings, &probe_order, &required_paths, &unused_drivers);
     fs::write(path, generated)?;
 
     Ok(())
-}
-
-#[derive(Clone, Debug, Default)]
-struct ParsedFile {
-    values: BTreeMap<String, String>,
-    arrays: BTreeMap<String, Vec<String>>,
-    overrides: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
-    Top,
-    Overrides,
-    Ignored,
 }
 
 #[derive(Clone, Debug)]
@@ -107,210 +208,23 @@ struct Driver {
     compatibles: Vec<String>,
 }
 
-fn parse_metadata(path: &Path) -> Result<ParsedFile, io::Error> {
-    let content = fs::read_to_string(path)?;
-    let mut parsed = ParsedFile::default();
-    let mut section = Section::Top;
-    let mut pending = String::new();
-
-    for raw in content.lines() {
-        let cleaned = strip_comment(raw);
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() && pending.trim().is_empty() {
-            continue;
-        }
-        if !pending.is_empty() && !trimmed.is_empty() {
-            pending.push(' ');
-        }
-        if !trimmed.is_empty() {
-            pending.push_str(trimmed);
-        }
-        if bracket_balance(&pending) > 0 {
-            continue;
-        }
-        let logical = pending.trim().to_owned();
-        pending.clear();
-        if !logical.is_empty() {
-            process_line(&logical, &mut section, &mut parsed);
-        }
-    }
-
-    if !pending.trim().is_empty() {
-        let logical = pending.trim().to_owned();
-        process_line(&logical, &mut section, &mut parsed);
-    }
-
-    Ok(parsed)
+fn schema_error(path: &Path, error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("invalid schema in {}: {error}", path.display()),
+    )
 }
 
-fn process_line(line: &str, section: &mut Section, parsed: &mut ParsedFile) {
-    if line.starts_with("[[") && line.ends_with("]]") {
-        *section = Section::Ignored;
-        return;
-    }
-    if line.starts_with('[') && line.ends_with(']') {
-        let inner = line
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or("")
-            .trim();
-        *section = if inner == "overrides" {
-            Section::Overrides
-        } else {
-            Section::Ignored
-        };
-        return;
-    }
-
-    let (raw_key, raw_value) = match line.split_once('=') {
-        Some(parts) => parts,
-        None => return,
-    };
-    let key = parse_scalar(raw_key);
-    let value = raw_value.trim();
-
-    match *section {
-        Section::Top => {
-            if value.starts_with('[') {
-                parsed.arrays.insert(key, parse_string_array(value));
-            } else {
-                parsed.values.insert(key, parse_scalar(value));
-            }
-        }
-        Section::Overrides => {
-            parsed.overrides.insert(key, parse_scalar(value));
-        }
-        Section::Ignored => {}
-    }
+fn invalid_data(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn strip_comment(line: &str) -> String {
-    let mut out = String::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    for character in line.chars() {
-        if escaped {
-            out.push(character);
-            escaped = false;
-            continue;
-        }
-        if in_string {
-            if character == '\\' {
-                escaped = true;
-                out.push(character);
-                continue;
-            }
-            if character == '"' {
-                in_string = false;
-            }
-            out.push(character);
-            continue;
-        }
-        match character {
-            '"' => {
-                in_string = true;
-                out.push(character);
-            }
-            '#' => break,
-            _ => out.push(character),
-        }
+fn driver_feature_env(name: &str) -> Option<&'static str> {
+    match name {
+        "pl011" => Some("CARGO_FEATURE_DRIVER_PL011"),
+        "ns16550" => Some("CARGO_FEATURE_DRIVER_NS16550"),
+        _ => None,
     }
-    out
-}
-
-fn bracket_balance(text: &str) -> i32 {
-    let mut balance = 0i32;
-    let mut in_string = false;
-    let mut escaped = false;
-    for character in text.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_string {
-            if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match character {
-            '"' => in_string = true,
-            '[' => balance += 1,
-            ']' => balance -= 1,
-            _ => {}
-        }
-    }
-    balance
-}
-
-fn parse_scalar(value: &str) -> String {
-    let trimmed = value.trim();
-    trimmed
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or(trimmed)
-        .to_owned()
-}
-
-fn parse_string_array(value: &str) -> Vec<String> {
-    let trimmed = value.trim();
-    let inner = trimmed
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut has_content = false;
-
-    for character in inner.chars() {
-        if escaped {
-            current.push(character);
-            escaped = false;
-            has_content = true;
-            continue;
-        }
-        if in_string {
-            if character == '\\' {
-                escaped = true;
-                continue;
-            }
-            if character == '"' {
-                in_string = false;
-                continue;
-            }
-            current.push(character);
-            has_content = true;
-            continue;
-        }
-        match character {
-            '"' => {
-                in_string = true;
-                has_content = true;
-            }
-            ',' => {
-                if has_content {
-                    items.push(current.trim().to_owned());
-                    current.clear();
-                    has_content = false;
-                }
-            }
-            c if c.is_whitespace() => {}
-            c => {
-                current.push(c);
-                has_content = true;
-            }
-        }
-    }
-
-    let tail = current.trim();
-    if has_content && !tail.is_empty() {
-        items.push(tail.to_owned());
-    }
-    items
 }
 
 fn sorted_dir(path: &Path) -> Result<Vec<PathBuf>, io::Error> {
@@ -339,21 +253,20 @@ fn load_drivers(repo_root: &Path) -> Result<Vec<Driver>, io::Error> {
                 continue;
             }
             println!("cargo:rerun-if-changed={}", toml_path.display());
-            let meta = parse_metadata(&toml_path)?;
-            let name = match meta.values.get("name") {
-                Some(name) => name.clone(),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("missing name in {}", toml_path.display()),
-                    ));
+            let content = fs::read_to_string(&toml_path)?;
+            let meta = metadata::parse_driver(&content)
+                .map_err(|error| schema_error(&toml_path, error))?;
+            let mut compatibles = Vec::new();
+            for entry in &meta.matches {
+                // Bus matches need bus cores that do not exist yet; the
+                // metadata parser still validates those entries.
+                if let metadata::Match::Compatible(compatible) = entry {
+                    compatibles.push(compatible.clone());
                 }
-            };
-            let class = meta.values.get("class").cloned().unwrap_or_default();
-            let compatibles = meta.arrays.get("compatibles").cloned().unwrap_or_default();
+            }
             drivers.push(Driver {
-                name,
-                class,
+                name: meta.name,
+                class: meta.class,
                 compatibles,
             });
         }
@@ -361,51 +274,6 @@ fn load_drivers(repo_root: &Path) -> Result<Vec<Driver>, io::Error> {
 
     drivers.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(drivers)
-}
-
-fn enabled_drivers(drivers: &[Driver], disabled: &[String]) -> Vec<Driver> {
-    drivers
-        .iter()
-        .filter(|driver| driver.class == "serial" && !disabled.contains(&driver.name))
-        .cloned()
-        .collect()
-}
-
-fn resolve_compatibles(
-    all_drivers: &[Driver],
-    enabled: &[Driver],
-    overrides: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, io::Error> {
-    let mut resolved = BTreeMap::new();
-    for driver in enabled {
-        for compatible in &driver.compatibles {
-            resolved
-                .entry(compatible.clone())
-                .or_insert_with(|| driver.name.clone());
-        }
-    }
-
-    for (compatible, target) in overrides {
-        let driver = match all_drivers.iter().find(|driver| &driver.name == target) {
-            Some(driver) => driver,
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "override for compatible '{compatible}' names unknown driver '{target}'"
-                    ),
-                ));
-            }
-        };
-        let is_enabled = enabled.iter().any(|item| item.name == driver.name);
-        if is_enabled {
-            resolved.insert(compatible.clone(), driver.name.clone());
-        } else {
-            resolved.remove(compatible);
-        }
-    }
-
-    Ok(resolved)
 }
 
 fn probe_order(
@@ -544,6 +412,13 @@ fn is_bound(node: &Node<'_>, resolved: &BTreeMap<String, String>) -> bool {
         .any(|compatible| resolved.contains_key(compatible))
 }
 
+fn tree_matches(fdt: &Fdt<'_>, compatibles: &[String]) -> bool {
+    fdt.nodes().iter().any(|node| {
+        node.compatibles()
+            .any(|compatible| compatibles.iter().any(|item| item == compatible))
+    })
+}
+
 fn node_path(fdt: &Fdt<'_>, node: Node<'_>) -> String {
     let mut segments = Vec::new();
     let mut current = node;
@@ -593,7 +468,12 @@ fn crate_ident(name: &str) -> String {
         .collect()
 }
 
-fn generate_board(compatibles: &BTreeMap<String, String>, probe_order: &[String]) -> String {
+fn generate_board(
+    compatibles: &BTreeMap<String, String>,
+    probe_order: &[String],
+    required_paths: &BTreeSet<String>,
+    unused_drivers: &BTreeSet<String>,
+) -> String {
     let mut drivers: Vec<String> = Vec::new();
     for driver in compatibles.values() {
         if !drivers.contains(driver) {
@@ -604,7 +484,16 @@ fn generate_board(compatibles: &BTreeMap<String, String>, probe_order: &[String]
 
     let mut out = String::new();
     out.push_str("// SPDX-License-Identifier: GPL-2.0-only\n\n");
+    out.push_str("#[allow(dead_code)]\n");
     out.push_str("pub static DEVICETREE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/board.dtb\"));\n\n");
+
+    for driver in unused_drivers {
+        let krate = crate_ident(driver);
+        out.push_str(&format!("#[allow(unused_imports)]\nuse ::{krate} as _;\n"));
+    }
+    if !unused_drivers.is_empty() {
+        out.push('\n');
+    }
 
     if drivers.is_empty() {
         out.push_str("pub enum Device {}\n\n");
@@ -664,16 +553,22 @@ fn generate_board(compatibles: &BTreeMap<String, String>, probe_order: &[String]
     }
     out.push_str("];\n\n");
 
-    out.push_str("static PROBE_ORDER: &[&str] = &[\n");
+    out.push_str("static PROBE_ORDER: &[framework::probe::ProbeOrder] = &[\n");
     for path in probe_order {
-        out.push_str(&format!("    \"{path}\",\n"));
+        let required = required_paths.contains(path);
+        out.push_str(&format!(
+            "    framework::probe::ProbeOrder {{ path: \"{path}\", required: {required} }},\n"
+        ));
     }
     out.push_str("];\n\n");
 
     out.push_str("pub struct Board {\n    pub serial: Option<Device>,\n}\n\n");
-    out.push_str("pub fn probe(dtb: &[u8], log: &mut framework::log::Buffer) -> Board {\n");
+    out.push_str("pub fn probe(\n");
+    out.push_str("    dtb: &[u8],\n");
+    out.push_str("    log: &framework::log::Buffer,\n");
+    out.push_str(") -> (Board, Option<framework::probe::RequiredDeviceFailure>) {\n");
     out.push_str("    let mut board = Board { serial: None };\n");
-    out.push_str("    framework::probe::run(\n");
+    out.push_str("    let failure = framework::probe::run(\n");
     out.push_str("        dtb,\n");
     out.push_str("        PROBE_ORDER,\n");
     out.push_str("        DRIVER_TABLE,\n");
@@ -684,7 +579,7 @@ fn generate_board(compatibles: &BTreeMap<String, String>, probe_order: &[String]
     out.push_str("            }\n");
     out.push_str("        },\n");
     out.push_str("    );\n");
-    out.push_str("    board\n");
+    out.push_str("    (board, failure)\n");
     out.push_str("}\n");
 
     out

@@ -17,18 +17,36 @@ jobs:
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
       - run: cargo fmt --all --check
 
+  unsafe-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check-unsafe.sh
+
   clippy:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        target: [aarch64-unknown-none, riscv64gc-unknown-none-elf]
+        include:
+          - target: aarch64-unknown-none
+            features: qemu-virt-aarch64
+          - target: riscv64gc-unknown-none-elf
+            features: qemu-virt-riscv64
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
       - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
       # Bare-metal targets ship no libtest and Cargo still builds the library
       # test target under --all-targets (rust-lang/cargo#14571).
-      - run: cargo clippy --workspace --lib --bins --target ${{ matrix.target }}
+      - run: cargo clippy --workspace --lib --bins --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
+
+  host-clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
+      # The kernel binary targets bare metal and has no host test harness.
+      - run: cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support
 
   host-test:
     runs-on: ubuntu-latest
@@ -42,12 +60,16 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        target: [aarch64-unknown-none, riscv64gc-unknown-none-elf]
+        include:
+          - target: aarch64-unknown-none
+            features: qemu-virt-aarch64
+          - target: riscv64gc-unknown-none-elf
+            features: qemu-virt-riscv64
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
       - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
-      - run: cargo build --workspace --target ${{ matrix.target }}
+      - run: cargo build --workspace --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
 
   boot-aarch64:
     runs-on: ubuntu-latest
@@ -62,6 +84,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
-      # qemu-system-riscv64 is shipped in qemu-system-misc on ubuntu-latest.
-      - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler qemu-system-misc
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler
+          for pkg in qemu-system-riscv qemu-system-misc; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              sudo apt-get install -y "$pkg"
+            fi
+          done
       - run: scripts/run-qemu-riscv64.sh

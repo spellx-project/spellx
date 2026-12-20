@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Relative directory prefixes whose crates may use or allow unsafe code.
+framework

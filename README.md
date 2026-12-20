@@ -14,14 +14,16 @@ SpellX is an operating system kernel for ARM and RISC-V devices, written in Rust
 
 ## Architecture
 
-SpellX is a framekernel. The kernel runs in a single address space, while all `unsafe` code is confined to a small framework crate. Everything above it, drivers included, is written in safe Rust.
+SpellX is a framekernel. The kernel runs in a single address space, and all `unsafe` code is confined to the framework. The framework wraps every hardware and memory primitive in typed objects, and everything above it, drivers included, is written in safe Rust and uses only the objects it is given. Framework `unsafe` may be split across multiple crates under `framework/`, each listed in `ci/unsafe-allowlist` and checked by CI.
 
 - **Capabilities:** the native ABI is built on typed handles instead of file descriptors.
 - **IPC:** channels carry messages and handles. Events are delivered through shared-memory rings, and the native ABI is asynchronous throughout.
-- **Interface definitions:** kernel traits, client libraries and documentation are generated from one IDL.
+- **Interface definitions:** kernel traits, client libraries and documentation are generated from one IDL. Interfaces are unstable before 1.0, and breaking changes require an RFC in `docs/rfc/`.
 - **Linux compatibility:** a separate module implements the Linux syscall ABI.
 - **Scheduling:** energy-aware, with heterogeneous CPU topologies and energy models read from the devicetree.
-- **Drivers:** written in Rust from datasheets and public documentation. There is no C driver compatibility layer. Drivers are safe, asynchronous and bind to devices through devicetree compatible strings.
+- **Drivers:** written in Rust from datasheets and public documentation. There is no C driver compatibility layer. Drivers are safe, asynchronous and bind to devices through `[[match]]` entries on devicetree compatible strings or bus IDs. Quirks are declared in `[[quirks]]` metadata and must be documented and tested.
+- **Discovery and buses:** SoC devices bind through the devicetree at build time. USB and PCIe will enumerate at runtime later through separate bus cores under `bus/`, with controller and device drivers in separate crates.
+- **GPU:** `class/gpu/` is the kernel interface. Kernel GPU drivers cover memory, DMA ownership, submission, scheduling and sync. Userspace GPU drivers get buffers only as handles, never MMIO or DMA control, and the GPU MMU confines device access.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for details.
 
@@ -37,24 +39,27 @@ Physical boards are added once the QEMU targets boot and pass CI.
 ## Repository layout
 
 ```
-framework/                       Core framework, the only crate allowed to use unsafe code
+framework/                       Core framework, the only place allowed to use unsafe code
 kernel/                          Kernel services and the bare-metal binary
 class/<class>/                   Driver class traits, for example class/serial/
 drivers/<class>/<name>/          One crate per driver, for example drivers/serial/pl011/
+bus/                             Future bus cores such as usb-core and pci-core (placeholder)
 chips/                           SoC descriptions: drivers, clocks, pins and power domains
 devices/<board>/                 Board device.toml and devicetree
+tools/metadata/                  driver.toml and device.toml validation and driver table generation
 idl/                             Interface definitions and code generator (placeholder)
 docs/drivers/<class>/<name>.md   Per-driver documentation
-scripts/                         QEMU boot scripts
+docs/rfc/                        RFCs for breaking changes and the RFC template
+scripts/                         QEMU boot scripts and CI checks
 ```
 
 ## Building
 
-Requirements: a Rust toolchain (pinned in `rust-toolchain.toml`), `dtc` and QEMU.
+Requirements: a Rust toolchain (pinned in `rust-toolchain.toml`), `dtc` and QEMU. Driver crates are selected by board feature, so pass the feature for the target:
 
 ```sh
-cargo build --workspace --target aarch64-unknown-none
-cargo build --workspace --target riscv64gc-unknown-none-elf
+cargo build --workspace --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
+cargo build --workspace --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
 ```
 
 ## Testing
@@ -69,8 +74,10 @@ Lint and format checks:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --lib --bins --target aarch64-unknown-none
-cargo clippy --workspace --lib --bins --target riscv64gc-unknown-none-elf
+cargo clippy --workspace --lib --bins --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
+cargo clippy --workspace --lib --bins --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
+cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support
+scripts/check-unsafe.sh
 ```
 
 Boot tests build the kernel and run it in QEMU, checking the serial output:
@@ -83,14 +90,15 @@ scripts/run-qemu-riscv64.sh
 ## Roadmap
 
 1. Boot on QEMU for both architectures and print to a serial console. Done: both targets boot, with safe asynchronous serial drivers behind the first driver class.
-2. Memory management, interrupts and timers.
-3. Handles, channels and the first userspace process.
-4. An interactive shell.
-5. Linux compatibility layer, validated against BusyBox and LTP.
-6. Power management and public benchmarks against Linux.
-7. First physical boards.
+2. Framework hardening and boot support: checked MMIO with typed registers, boot context from both board backends, required-device handling, panic console and pstore ramoops records, and validated driver metadata with `[[match]]` and `[[quirks]]` schemas. Done for the QEMU boards.
+3. Memory management, interrupts and timers.
+4. Handles, channels and the first userspace process.
+5. An interactive shell.
+6. Linux compatibility layer, validated against BusyBox and LTP.
+7. Power management and public benchmarks against Linux.
+8. First physical boards.
 
-Milestone 1 adds the driver framework: device and driver descriptions, build-time driver tables and probe ordering, framework MMIO and interrupt abstractions, host fakes, and serial drivers for PL011 and NS16550.
+Milestone 1 added the driver framework: device and driver descriptions, build-time driver tables and probe ordering, framework MMIO and interrupt abstractions, host fakes, and serial drivers for PL011 and NS16550.
 
 ## Contributing
 

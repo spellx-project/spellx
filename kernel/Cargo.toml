@@ -19,13 +19,21 @@ framework = { path = "../framework" }
 serial = { path = "../class/serial" }
 pl011 = { path = "../drivers/serial/pl011", optional = true }
 ns16550 = { path = "../drivers/serial/ns16550", optional = true }
+gic-v2 = { package = "gic-v2", path = "../drivers/irq/gic-v2", optional = true }
+gic-v3 = { package = "gic-v3", path = "../drivers/irq/gic-v3", optional = true }
+plic = { path = "../drivers/irq/plic", optional = true }
 
 [features]
 default = []
-qemu-virt-aarch64 = ["driver-pl011"]
-qemu-virt-riscv64 = ["driver-ns16550"]
+qemu-virt-aarch64 = ["driver-pl011", "driver-gic-v3"]
+qemu-virt-riscv64 = ["driver-ns16550", "driver-plic"]
 driver-pl011 = ["dep:pl011"]
 driver-ns16550 = ["dep:ns16550"]
+driver-gic-v2 = ["dep:gic-v2"]
+driver-gic-v3 = ["dep:gic-v3"]
+driver-plic = ["dep:plic"]
+selftest = []
+selftest-wx = []
 
 [build-dependencies]
 framework = { path = "../framework" }

@@ -7,7 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use framework::boot::MemoryRegion;
 use framework::fdt::{Fdt, Node};
+use framework::pstore::RamoopsRegion;
 
 fn main() -> Result<(), io::Error> {
     let manifest_dir = PathBuf::from(env_var("CARGO_MANIFEST_DIR")?);
@@ -104,9 +106,17 @@ fn main() -> Result<(), io::Error> {
         }
     }
 
+    for driver in &drivers {
+        if !matches!(driver.class.as_str(), "serial" | "irq") {
+            return Err(invalid_data(format!(
+                "driver '{}' has unsupported class '{}'",
+                driver.name, driver.class
+            )));
+        }
+    }
+
     let active: Vec<&Driver> = drivers
         .iter()
-        .filter(|driver| driver.class == "serial")
         .filter(|driver| {
             !device_meta
                 .disabled_drivers
@@ -194,8 +204,23 @@ fn main() -> Result<(), io::Error> {
         }
     }
 
+    let reserved_memory = collect_reserved_memory(&fdt);
+    let ramoops = RamoopsRegion::from_fdt(&fdt);
+
+    let classes: BTreeMap<String, String> = drivers
+        .iter()
+        .map(|driver| (driver.name.clone(), driver.class.clone()))
+        .collect();
     let path = out_dir.join("board.rs");
-    let generated = generate_board(&bindings, &probe_order, &required_paths, &unused_drivers);
+    let generated = generate_board(
+        &bindings,
+        &classes,
+        &probe_order,
+        &required_paths,
+        &unused_drivers,
+        &reserved_memory,
+        ramoops,
+    );
     fs::write(path, generated)?;
 
     Ok(())
@@ -223,6 +248,9 @@ fn driver_feature_env(name: &str) -> Option<&'static str> {
     match name {
         "pl011" => Some("CARGO_FEATURE_DRIVER_PL011"),
         "ns16550" => Some("CARGO_FEATURE_DRIVER_NS16550"),
+        "gic-v2" => Some("CARGO_FEATURE_DRIVER_GIC_V2"),
+        "gic-v3" => Some("CARGO_FEATURE_DRIVER_GIC_V3"),
+        "plic" => Some("CARGO_FEATURE_DRIVER_PLIC"),
         _ => None,
     }
 }
@@ -468,11 +496,38 @@ fn crate_ident(name: &str) -> String {
         .collect()
 }
 
+fn collect_reserved_memory(fdt: &Fdt<'_>) -> Vec<MemoryRegion> {
+    let mut regions = Vec::new();
+    for node in fdt.nodes() {
+        let parent_index = match node.parent_index() {
+            Some(index) => index,
+            None => continue,
+        };
+        let parent = match fdt.node(parent_index) {
+            Some(parent) => parent,
+            None => continue,
+        };
+        if !parent.name().starts_with("reserved-memory") {
+            continue;
+        }
+        for region in node.regions() {
+            regions.push(MemoryRegion {
+                base: region.base,
+                len: region.len,
+            });
+        }
+    }
+    regions
+}
+
 fn generate_board(
     compatibles: &BTreeMap<String, String>,
+    classes: &BTreeMap<String, String>,
     probe_order: &[String],
     required_paths: &BTreeSet<String>,
     unused_drivers: &BTreeSet<String>,
+    reserved_memory: &[MemoryRegion],
+    ramoops: Option<RamoopsRegion>,
 ) -> String {
     let mut drivers: Vec<String> = Vec::new();
     for driver in compatibles.values() {
@@ -486,6 +541,26 @@ fn generate_board(
     out.push_str("// SPDX-License-Identifier: GPL-2.0-only\n\n");
     out.push_str("#[allow(dead_code)]\n");
     out.push_str("pub static DEVICETREE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/board.dtb\"));\n\n");
+
+    out.push_str("pub static RESERVED_MEMORY: &[framework::MemoryRegion] = &[\n");
+    for region in reserved_memory {
+        out.push_str(&format!(
+            "    framework::MemoryRegion {{ base: 0x{:x}, len: 0x{:x} }},\n",
+            region.base, region.len
+        ));
+    }
+    out.push_str("];\n\n");
+
+    out.push_str("pub static DESCRIPTION: framework::boot::BoardDescription = framework::boot::BoardDescription {\n");
+    out.push_str("    reserved_memory: RESERVED_MEMORY,\n");
+    match ramoops {
+        Some(region) => out.push_str(&format!(
+            "    ramoops: Some(framework::pstore::RamoopsRegion {{ base: 0x{:x}, len: 0x{:x}, record_size: 0x{:x} }}),\n",
+            region.base, region.len, region.record_size
+        )),
+        None => out.push_str("    ramoops: None,\n"),
+    }
+    out.push_str("};\n\n");
 
     for driver in unused_drivers {
         let krate = crate_ident(driver);
@@ -502,6 +577,12 @@ fn generate_board(
         out.push_str("        &'a mut self,\n");
         out.push_str("        _bytes: &'a [u8],\n");
         out.push_str("    ) -> Result<(), serial::SerialError> {\n");
+        out.push_str("        match *self {}\n");
+        out.push_str("    }\n");
+        out.push_str("    async fn read<'a>(\n");
+        out.push_str("        &'a mut self,\n");
+        out.push_str("        _bytes: &'a mut [u8],\n");
+        out.push_str("    ) -> Result<usize, serial::SerialError> {\n");
         out.push_str("        match *self {}\n");
         out.push_str("    }\n");
         out.push_str("}\n\n");
@@ -522,9 +603,36 @@ fn generate_board(
         out.push_str("        match self {\n");
         for driver in &drivers {
             let variant = to_camel_case(driver);
-            out.push_str(&format!(
-                "            Device::{variant}(driver) => serial::Serial::write(driver, bytes).await,\n"
-            ));
+            let class = classes.get(driver).map(String::as_str).unwrap_or("");
+            if class == "serial" {
+                out.push_str(&format!(
+                    "            Device::{variant}(driver) => serial::Serial::write(driver, bytes).await,\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "            Device::{variant}(_driver) => Err(serial::SerialError::Unsupported),\n"
+                ));
+            }
+        }
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+        out.push_str("    async fn read<'a>(\n");
+        out.push_str("        &'a mut self,\n");
+        out.push_str("        bytes: &'a mut [u8],\n");
+        out.push_str("    ) -> Result<usize, serial::SerialError> {\n");
+        out.push_str("        match self {\n");
+        for driver in &drivers {
+            let variant = to_camel_case(driver);
+            let class = classes.get(driver).map(String::as_str).unwrap_or("");
+            if class == "serial" {
+                out.push_str(&format!(
+                    "            Device::{variant}(driver) => serial::Serial::read(driver, bytes).await,\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "            Device::{variant}(_driver) => Err(serial::SerialError::Unsupported),\n"
+                ));
+            }
         }
         out.push_str("        }\n");
         out.push_str("    }\n");
@@ -574,8 +682,24 @@ fn generate_board(
     out.push_str("        DRIVER_TABLE,\n");
     out.push_str("        log,\n");
     out.push_str("        &mut |device| {\n");
-    out.push_str("            if board.serial.is_none() {\n");
-    out.push_str("                board.serial = Some(device);\n");
+    out.push_str("            match device {\n");
+    for driver in &drivers {
+        let variant = to_camel_case(driver);
+        let class = classes.get(driver).map(String::as_str).unwrap_or("");
+        if class == "serial" {
+            out.push_str(&format!(
+                "                Device::{variant}(driver) => {{\n                    if board.serial.is_none() {{\n                        board.serial = Some(Device::{variant}(driver));\n                    }}\n                }}\n"
+            ));
+        } else if class == "irq" {
+            out.push_str(&format!(
+                "                Device::{variant}(driver) => framework::irq::install_controller(driver),\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "                Device::{variant}(_driver) => {{}}\n"
+            ));
+        }
+    }
     out.push_str("            }\n");
     out.push_str("        },\n");
     out.push_str("    );\n");

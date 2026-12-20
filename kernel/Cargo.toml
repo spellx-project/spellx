@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[package]
+name = "spellx-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "spellx"
+path = "src/main.rs"
+# Bare-metal targets have no std test harness.
+test = false
+bench = false
+
+[dependencies]
+framework = { path = "../framework" }
+
+[lints]
+workspace = true

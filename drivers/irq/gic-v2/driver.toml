@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+name = "gic-v2"
+class = "irq"
+resources = ["mmio", "mmio2"]
+status = "supported"
+
+[[match]]
+compatible = "arm,cortex-a15-gic"
+
+[[match]]
+compatible = "arm,gic-400"
+
+[[sources]]
+document = "ARM Generic Interrupt Controller Architecture Specification, version 2.0"
+section = "4.2 Distributor register descriptions (GICD_CTLR, GICD_ISENABLER, GICD_ICENABLER, GICD_IPRIORITYR, GICD_ITARGETSR) and 4.4 CPU interface register descriptions (GICC_CTLR, GICC_PMR, GICC_IAR, GICC_EOIR)"
+
+[[sources]]
+document = "ARM CoreLink GIC-400 Generic Interrupt Controller Technical Reference Manual"
+section = "2.2 Register map: GICD and GICC frames"

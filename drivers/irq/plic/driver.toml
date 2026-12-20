@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+name = "plic"
+class = "irq"
+resources = ["mmio"]
+status = "supported"
+
+[[match]]
+compatible = "riscv,plic0"
+
+[[match]]
+compatible = "sifive,plic-1.0.0"
+
+[[sources]]
+document = "RISC-V Platform-Level Interrupt Controller Specification"
+section = "3. Memory map: priority, enable bits, threshold and claim/complete registers; 4. Interrupt claim process"
+
+[[sources]]
+document = "SiFive FU540-C000 Manual, Platform-Level Interrupt Controller (PLIC) chapter"
+section = "PLIC register map and context configuration"

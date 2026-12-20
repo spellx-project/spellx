@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::boot::MemoryRegion;
+use crate::spin::SpinLock;
+
+pub const FRAME_SIZE: usize = 4096;
+const MAX_REGIONS: usize = 32;
+const MAX_FRAMES: usize = 131_072;
+const BITMAP_WORDS: usize = MAX_FRAMES / 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    TooManyRegions,
+    TooManyFrames,
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooManyRegions => "too many memory regions",
+            Self::TooManyFrames => "memory map exceeds frame bitmap capacity",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameStats {
+    pub total: usize,
+    pub free: usize,
+    pub reserved: usize,
+    pub used: usize,
+}
+
+impl FrameStats {
+    const ZERO: Self = Self {
+        total: 0,
+        free: 0,
+        reserved: 0,
+        used: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct Region {
+    base: usize,
+    frames: usize,
+    start_index: usize,
+}
+
+impl Region {
+    const EMPTY: Self = Self {
+        base: 0,
+        frames: 0,
+        start_index: 0,
+    };
+}
+
+struct FrameState {
+    regions: [Region; MAX_REGIONS],
+    region_count: usize,
+    total_frames: usize,
+    reserved_frames: usize,
+    used: [u64; BITMAP_WORDS],
+    reserved: [u64; BITMAP_WORDS],
+    initialized: bool,
+}
+
+impl FrameState {
+    const fn new() -> Self {
+        Self {
+            regions: [Region::EMPTY; MAX_REGIONS],
+            region_count: 0,
+            total_frames: 0,
+            reserved_frames: 0,
+            used: [0; BITMAP_WORDS],
+            reserved: [0; BITMAP_WORDS],
+            initialized: false,
+        }
+    }
+
+    fn frame_address(&self, index: usize) -> Option<usize> {
+        for region in self.regions.iter().take(self.region_count) {
+            let end = region.start_index.checked_add(region.frames)?;
+            if index >= region.start_index && index < end {
+                let offset = index - region.start_index;
+                return region.base.checked_add(offset.checked_mul(FRAME_SIZE)?);
+            }
+        }
+        None
+    }
+}
+
+pub struct FrameAllocator {
+    state: SpinLock<FrameState>,
+    direct_map_base: AtomicUsize,
+}
+
+pub static GLOBAL: FrameAllocator = FrameAllocator::new();
+
+impl FrameAllocator {
+    pub const fn new() -> Self {
+        Self {
+            state: SpinLock::new(FrameState::new()),
+            direct_map_base: AtomicUsize::new(0),
+        }
+    }
+
+    /// Initialises the allocator from the firmware memory map and the ranges
+    /// that must never be handed out. Regions may arrive unsorted or
+    /// overlapping and are normalised before use.
+    pub fn init(
+        &self,
+        memory: &[MemoryRegion],
+        reserved: &[MemoryRegion],
+    ) -> Result<FrameStats, FrameError> {
+        let (regions, region_count, total_frames) = normalize_memory(memory)?;
+
+        let mut state = self.state.lock();
+        state.used = [0; BITMAP_WORDS];
+        state.reserved = [0; BITMAP_WORDS];
+        state.regions = regions;
+        state.region_count = region_count;
+        state.total_frames = total_frames;
+        state.reserved_frames = 0;
+        state.initialized = true;
+
+        for range in reserved {
+            if range.len == 0 {
+                continue;
+            }
+            let start = align_down(range.base);
+            let end = align_up_saturating(range.base, range.len);
+            if end <= start {
+                continue;
+            }
+            for region_index in 0..state.region_count {
+                let (mem_start, mem_frames, first_index) = match state.regions.get(region_index) {
+                    Some(region) => (region.base, region.frames, region.start_index),
+                    None => continue,
+                };
+                let mem_len = mem_frames.saturating_mul(FRAME_SIZE);
+                let mem_end = mem_start.saturating_add(mem_len);
+                let overlap_start = start.max(mem_start);
+                let overlap_end = end.min(mem_end);
+                if overlap_end <= overlap_start {
+                    continue;
+                }
+                let first_offset = (overlap_start - mem_start) / FRAME_SIZE;
+                let frame_count = (overlap_end - overlap_start).div_ceil(FRAME_SIZE);
+                let first = first_index.saturating_add(first_offset);
+                for offset in 0..frame_count {
+                    let index = first.saturating_add(offset);
+                    if index >= first_index.saturating_add(mem_frames) {
+                        break;
+                    }
+                    if set_bit(&mut state.reserved, index) {
+                        state.reserved_frames += 1;
+                    }
+                    set_bit(&mut state.used, index);
+                }
+            }
+        }
+
+        Ok(stats_from_state(&state))
+    }
+
+    pub fn stats(&self) -> FrameStats {
+        let state = self.state.lock();
+        if !state.initialized {
+            return FrameStats::ZERO;
+        }
+        stats_from_state(&state)
+    }
+
+    pub fn set_direct_map_base(&self, base: usize) {
+        self.direct_map_base.store(base, Ordering::Release);
+    }
+
+    pub fn virtual_address(&self, phys: usize) -> usize {
+        let base = self.direct_map_base.load(Ordering::Acquire);
+        if base == 0 {
+            phys
+        } else {
+            base.wrapping_add(phys)
+        }
+    }
+
+    pub fn physical_address(&self, virt: usize) -> Option<usize> {
+        let base = self.direct_map_base.load(Ordering::Acquire);
+        if base == 0 {
+            Some(virt)
+        } else {
+            virt.checked_sub(base)
+        }
+    }
+
+    pub fn allocate(&self) -> Option<Frame<'_>> {
+        let (index, addr) = self.allocate_run(1)?;
+        Some(Frame {
+            allocator: self,
+            index,
+            addr,
+        })
+    }
+
+    pub fn allocate_contiguous(&self, count: usize) -> Option<FrameRange<'_>> {
+        if count == 0 {
+            return None;
+        }
+        let (index, addr) = self.allocate_run(count)?;
+        Some(FrameRange {
+            allocator: self,
+            index,
+            count,
+            base_addr: addr,
+        })
+    }
+
+    /// Returns a previously allocated range to the allocator. The caller must
+    /// own every frame in the range; addresses that are unaligned, reserved,
+    /// out of range, or not currently allocated are rejected.
+    pub fn free_range(&self, base_addr: usize, count: usize) -> bool {
+        if count == 0 || count > MAX_FRAMES || !base_addr.is_multiple_of(FRAME_SIZE) {
+            return false;
+        }
+        let mut state = self.state.lock();
+        if !state.initialized {
+            return false;
+        }
+
+        let mut first_index = None;
+        for region in state.regions.iter().take(state.region_count) {
+            let region_len = match region.frames.checked_mul(FRAME_SIZE) {
+                Some(len) => len,
+                None => continue,
+            };
+            let region_end = match region.base.checked_add(region_len) {
+                Some(end) => end,
+                None => continue,
+            };
+            if base_addr >= region.base && base_addr < region_end {
+                let offset = (base_addr - region.base) / FRAME_SIZE;
+                match offset.checked_add(count) {
+                    Some(end_offset) if end_offset <= region.frames => {
+                        first_index = Some(region.start_index.saturating_add(offset));
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+        let first = match first_index {
+            Some(index) => index,
+            None => return false,
+        };
+        let last = match first.checked_add(count) {
+            Some(end) => end,
+            None => return false,
+        };
+        for index in first..last {
+            if !test_bit(&state.used, index) || test_bit(&state.reserved, index) {
+                return false;
+            }
+        }
+        for index in first..last {
+            clear_bit(&mut state.used, index);
+        }
+        true
+    }
+
+    fn allocate_run(&self, count: usize) -> Option<(usize, usize)> {
+        let (index, phys) = {
+            let mut state = self.state.lock();
+            if !state.initialized || count == 0 || count > state.total_frames {
+                return None;
+            }
+            let first = find_free_run(&state, count)?;
+            let phys = state.frame_address(first)?;
+            for offset in 0..count {
+                set_bit(&mut state.used, first.saturating_add(offset));
+            }
+            (first, phys)
+        };
+        self.zero_physical(phys, count);
+        Some((index, phys))
+    }
+
+    fn release_index(&self, index: usize, count: usize) {
+        let mut state = self.state.lock();
+        for offset in 0..count {
+            clear_bit(&mut state.used, index.saturating_add(offset));
+        }
+    }
+
+    fn zero_physical(&self, phys: usize, count: usize) {
+        let bytes = match count.checked_mul(FRAME_SIZE) {
+            Some(bytes) => bytes,
+            None => return,
+        };
+        let virt = self.virtual_address(phys);
+        // SAFETY: the allocator has marked these frames as owned by the caller
+        // and the physical range lies inside a validated RAM region. The
+        // direct map translates each frame to writable normal memory.
+        unsafe {
+            core::ptr::write_bytes(virt as *mut u8, 0, bytes);
+        }
+    }
+}
+
+impl Default for FrameAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Frame<'a> {
+    allocator: &'a FrameAllocator,
+    index: usize,
+    addr: usize,
+}
+
+impl Frame<'_> {
+    pub fn addr(&self) -> usize {
+        self.addr
+    }
+
+    pub fn len(&self) -> usize {
+        FRAME_SIZE
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        let virt = self.allocator.virtual_address(self.addr);
+        // SAFETY: this owned frame maps one validated, zeroed physical page
+        // through the direct map for the lifetime of the borrow.
+        unsafe { core::slice::from_raw_parts(virt as *const u8, FRAME_SIZE) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        let virt = self.allocator.virtual_address(self.addr);
+        // SAFETY: `&mut self` proves exclusive ownership of this frame, and
+        // the direct map exposes the whole page as writable memory.
+        unsafe { core::slice::from_raw_parts_mut(virt as *mut u8, FRAME_SIZE) }
+    }
+}
+
+impl Drop for Frame<'_> {
+    fn drop(&mut self) {
+        self.allocator.release_index(self.index, 1);
+    }
+}
+
+pub struct FrameRange<'a> {
+    allocator: &'a FrameAllocator,
+    index: usize,
+    count: usize,
+    base_addr: usize,
+}
+
+impl FrameRange<'_> {
+    pub fn base_addr(&self) -> usize {
+        self.base_addr
+    }
+
+    pub fn len(&self) -> usize {
+        self.count.saturating_mul(FRAME_SIZE)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.count
+    }
+
+    /// Consumes the range and returns its physical base without freeing the
+    /// frames. The caller becomes responsible for returning them with
+    /// [`FrameAllocator::free_range`].
+    pub fn leak(self) -> usize {
+        let addr = self.base_addr;
+        core::mem::forget(self);
+        addr
+    }
+
+    pub fn into_raw(self) -> usize {
+        self.leak()
+    }
+}
+
+impl Drop for FrameRange<'_> {
+    fn drop(&mut self) {
+        self.allocator.release_index(self.index, self.count);
+    }
+}
+
+fn normalize_memory(
+    memory: &[MemoryRegion],
+) -> Result<([Region; MAX_REGIONS], usize, usize), FrameError> {
+    let mut temp = [MemoryRegion { base: 0, len: 0 }; MAX_REGIONS];
+    let mut temp_count = 0usize;
+
+    for input in memory {
+        if input.len == 0 {
+            continue;
+        }
+        let Some(end) = input.base.checked_add(input.len) else {
+            continue;
+        };
+        let start = align_up(input.base);
+        let aligned_end = align_down(end);
+        let Some(start) = start else {
+            continue;
+        };
+        if aligned_end <= start {
+            continue;
+        }
+        if temp_count >= MAX_REGIONS {
+            return Err(FrameError::TooManyRegions);
+        }
+        let mut insert_at = temp_count;
+        for index in 0..temp_count {
+            if let Some(existing) = temp.get(index) {
+                if start < existing.base {
+                    insert_at = index;
+                    break;
+                }
+            }
+        }
+        let mut cursor = temp_count;
+        while cursor > insert_at {
+            let Some(previous) = temp.get(cursor - 1).copied() else {
+                break;
+            };
+            if let Some(slot) = temp.get_mut(cursor) {
+                *slot = previous;
+            }
+            cursor -= 1;
+        }
+        if let Some(slot) = temp.get_mut(insert_at) {
+            *slot = MemoryRegion {
+                base: start,
+                len: aligned_end - start,
+            };
+        }
+        temp_count += 1;
+    }
+
+    let mut merged = [MemoryRegion { base: 0, len: 0 }; MAX_REGIONS];
+    let mut merged_count = 0usize;
+    for input in temp.iter().take(temp_count) {
+        if merged_count > 0 {
+            if let Some(last) = merged.get_mut(merged_count - 1) {
+                let last_end = last.base.saturating_add(last.len);
+                if input.base <= last_end {
+                    let input_end = input.base.saturating_add(input.len);
+                    if input_end > last_end {
+                        last.len = input_end - last.base;
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(slot) = merged.get_mut(merged_count) {
+            *slot = *input;
+            merged_count += 1;
+        }
+    }
+
+    let mut regions = [Region::EMPTY; MAX_REGIONS];
+    let mut region_count = 0usize;
+    let mut total_frames = 0usize;
+    for input in merged.iter().take(merged_count) {
+        let frames = input.len / FRAME_SIZE;
+        if frames == 0 {
+            continue;
+        }
+        let total = match total_frames.checked_add(frames) {
+            Some(total) if total <= MAX_FRAMES => total,
+            _ => return Err(FrameError::TooManyFrames),
+        };
+        if let Some(slot) = regions.get_mut(region_count) {
+            *slot = Region {
+                base: input.base,
+                frames,
+                start_index: total_frames,
+            };
+            region_count += 1;
+            total_frames = total;
+        }
+    }
+
+    Ok((regions, region_count, total_frames))
+}
+
+fn find_free_run(state: &FrameState, count: usize) -> Option<usize> {
+    for region in state.regions.iter().take(state.region_count) {
+        if region.frames < count {
+            continue;
+        }
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        for offset in 0..region.frames {
+            let index = region.start_index.saturating_add(offset);
+            if test_bit(&state.used, index) {
+                run_len = 0;
+            } else {
+                if run_len == 0 {
+                    run_start = index;
+                }
+                run_len += 1;
+                if run_len == count {
+                    return Some(run_start);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn stats_from_state(state: &FrameState) -> FrameStats {
+    let mut used_bits = 0usize;
+    for word in state.used.iter() {
+        used_bits += word.count_ones() as usize;
+    }
+    let free = state.total_frames.saturating_sub(used_bits);
+    let used = state
+        .total_frames
+        .saturating_sub(free)
+        .saturating_sub(state.reserved_frames);
+    FrameStats {
+        total: state.total_frames,
+        free,
+        reserved: state.reserved_frames,
+        used,
+    }
+}
+
+fn test_bit(words: &[u64], index: usize) -> bool {
+    match words.get(index / 64) {
+        Some(word) => (word & (1u64 << (index % 64))) != 0,
+        None => false,
+    }
+}
+
+fn set_bit(words: &mut [u64], index: usize) -> bool {
+    let Some(word) = words.get_mut(index / 64) else {
+        return false;
+    };
+    let mask = 1u64 << (index % 64);
+    let was_set = (*word & mask) != 0;
+    *word |= mask;
+    !was_set
+}
+
+fn clear_bit(words: &mut [u64], index: usize) {
+    if let Some(word) = words.get_mut(index / 64) {
+        *word &= !(1u64 << (index % 64));
+    }
+}
+
+fn align_up(value: usize) -> Option<usize> {
+    value
+        .checked_add(FRAME_SIZE - 1)
+        .map(|aligned| aligned & !(FRAME_SIZE - 1))
+}
+
+fn align_down(value: usize) -> usize {
+    value & !(FRAME_SIZE - 1)
+}
+
+fn align_up_saturating(base: usize, len: usize) -> usize {
+    match base.checked_add(len) {
+        Some(end) => align_up(end).unwrap_or(usize::MAX & !(FRAME_SIZE - 1)),
+        None => usize::MAX & !(FRAME_SIZE - 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr::NonNull;
+
+    use super::*;
+
+    struct Buffer {
+        ptr: NonNull<u8>,
+        layout: std::alloc::Layout,
+    }
+
+    impl Buffer {
+        fn new(frames: usize) -> Self {
+            let size = frames * FRAME_SIZE;
+            let layout =
+                std::alloc::Layout::from_size_align(size, FRAME_SIZE).expect("valid layout");
+            // SAFETY: layout has non-zero size and valid alignment.
+            let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+            let ptr = NonNull::new(raw).expect("allocation");
+            Self { ptr, layout }
+        }
+
+        fn region(&self) -> MemoryRegion {
+            MemoryRegion {
+                base: self.ptr.as_ptr() as usize,
+                len: self.layout.size(),
+            }
+        }
+    }
+
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            // SAFETY: allocated with the same layout in `Buffer::new`.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+        }
+    }
+
+    #[test]
+    fn merges_overlapping_and_unsorted_regions() {
+        let memory = [
+            MemoryRegion {
+                base: 0x2000,
+                len: 0x3000,
+            },
+            MemoryRegion {
+                base: 0x1000,
+                len: 0x3000,
+            },
+            MemoryRegion {
+                base: 0x4000,
+                len: 0x2000,
+            },
+            MemoryRegion {
+                base: 0x5000,
+                len: 0,
+            },
+        ];
+        let allocator = FrameAllocator::new();
+        let stats = allocator
+            .init(&memory, &[])
+            .expect("init accepts merged map");
+        assert_eq!(
+            stats,
+            FrameStats {
+                total: 5,
+                free: 5,
+                reserved: 0,
+                used: 0,
+            }
+        );
+        assert_eq!(allocator.stats(), stats);
+    }
+
+    #[test]
+    fn trims_partial_frames_and_reserves_unique_frames() {
+        let buffer = Buffer::new(6);
+        let base = buffer.region().base;
+        let memory = [MemoryRegion {
+            base: base + 0x500,
+            len: 5 * FRAME_SIZE,
+        }];
+        let reserved = [
+            MemoryRegion {
+                base: base + 0x1000,
+                len: 0x1800,
+            },
+            MemoryRegion {
+                base: base + 0x1800,
+                len: 0x800,
+            },
+            MemoryRegion {
+                base: 0,
+                len: 0x1000,
+            },
+        ];
+        let allocator = FrameAllocator::new();
+        let stats = allocator.init(&memory, &reserved).expect("init");
+        // The unaligned region trims to base+0x1000..base+0x5000, four
+        // complete frames. The overlapping reserved entries exclude the
+        // first two frames and count each only once.
+        assert_eq!(
+            stats,
+            FrameStats {
+                total: 4,
+                free: 2,
+                reserved: 2,
+                used: 0,
+            }
+        );
+        assert!(!allocator.free_range(base + 0x1000, 1));
+        let mut frames = Vec::new();
+        while let Some(frame) = allocator.allocate() {
+            assert!(frame.addr().is_multiple_of(FRAME_SIZE));
+            assert!(frame.addr() >= base + 0x3000);
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 2);
+        assert_eq!(allocator.stats().free, 0);
+        assert_eq!(allocator.stats().used, 2);
+        frames.clear();
+        assert_eq!(allocator.stats().free, 2);
+        assert_eq!(allocator.stats().used, 0);
+    }
+
+    #[test]
+    fn allocation_is_aligned_and_reuses_freed_frames() {
+        let buffer = Buffer::new(4);
+        let allocator = FrameAllocator::new();
+        let stats = allocator
+            .init(&[buffer.region()], &[])
+            .expect("init succeeds");
+        assert_eq!(stats.total, 4);
+        assert_eq!(stats.free, 4);
+
+        let first = allocator.allocate().expect("first frame");
+        let second = allocator.allocate().expect("second frame");
+        assert!(first.addr().is_multiple_of(FRAME_SIZE));
+        assert!(second.addr().is_multiple_of(FRAME_SIZE));
+        assert_ne!(first.addr(), second.addr());
+        assert_eq!(allocator.stats().used, 2);
+        let first_addr = first.addr();
+        drop(first);
+        assert_eq!(allocator.stats().used, 1);
+        let third = allocator.allocate().expect("reused frame");
+        assert_eq!(third.addr(), first_addr);
+        assert_eq!(allocator.stats().used, 2);
+        drop(second);
+        drop(third);
+        assert_eq!(allocator.stats().free, 4);
+        assert_eq!(allocator.stats().used, 0);
+    }
+
+    #[test]
+    fn allocation_zeroes_frames_before_handout() {
+        let buffer = Buffer::new(2);
+        let allocator = FrameAllocator::new();
+        allocator
+            .init(&[buffer.region()], &[])
+            .expect("init succeeds");
+        let mut frame = allocator.allocate().expect("frame");
+        let addr = frame.addr();
+        for byte in frame.as_mut_slice() {
+            *byte = 0xa5;
+        }
+        assert!(frame.as_slice().iter().all(|&byte| byte == 0xa5));
+        drop(frame);
+
+        let frame = allocator.allocate().expect("reused frame");
+        assert_eq!(frame.addr(), addr);
+        assert!(frame.as_slice().iter().all(|&byte| byte == 0));
+        assert_eq!(frame.len(), FRAME_SIZE);
+    }
+
+    #[test]
+    fn contiguous_allocation_and_manual_free() {
+        let buffer = Buffer::new(8);
+        let allocator = FrameAllocator::new();
+        allocator
+            .init(&[buffer.region()], &[])
+            .expect("init succeeds");
+
+        let range = allocator.allocate_contiguous(3).expect("range");
+        assert_eq!(range.frame_count(), 3);
+        assert_eq!(range.len(), 3 * FRAME_SIZE);
+        assert!(range.base_addr().is_multiple_of(FRAME_SIZE));
+        assert_eq!(allocator.stats().used, 3);
+
+        let base = range.leak();
+        assert_eq!(allocator.stats().used, 3);
+        assert!(!allocator.free_range(base + 1, 3));
+        assert!(!allocator.free_range(base, 0));
+        assert!(!allocator.free_range(base, 4));
+        assert!(allocator.free_range(base, 3));
+        assert!(!allocator.free_range(base, 3));
+        assert_eq!(allocator.stats().used, 0);
+        assert_eq!(allocator.stats().free, 8);
+    }
+
+    #[test]
+    fn contiguous_runs_do_not_cross_physical_gaps() {
+        let first = Buffer::new(2);
+        let second = Buffer::new(2);
+        let allocator = FrameAllocator::new();
+        allocator
+            .init(&[second.region(), first.region()], &[])
+            .expect("init succeeds");
+
+        let range = allocator.allocate_contiguous(2).expect("range");
+        let base = range.base_addr();
+        let first_base = first.region().base;
+        assert!(base == first_base || base == second.region().base);
+        drop(range);
+        assert_eq!(allocator.stats().free, 4);
+    }
+
+    #[test]
+    fn rejects_too_many_frames() {
+        let allocator = FrameAllocator::new();
+        let memory = [MemoryRegion {
+            base: 0,
+            len: (MAX_FRAMES + 1) * FRAME_SIZE,
+        }];
+        assert_eq!(allocator.init(&memory, &[]), Err(FrameError::TooManyFrames));
+        assert_eq!(allocator.stats().total, 0);
+    }
+
+    #[test]
+    fn direct_map_translation_round_trips() {
+        let allocator = FrameAllocator::new();
+        assert_eq!(allocator.virtual_address(0x1234), 0x1234);
+        assert_eq!(allocator.physical_address(0x1234), Some(0x1234));
+        allocator.set_direct_map_base(0xffff_0000_0000_0000);
+        assert_eq!(
+            allocator.virtual_address(0x8000_0000),
+            0xffff_0000_8000_0000
+        );
+        assert_eq!(
+            allocator.physical_address(0xffff_0000_8000_0000),
+            Some(0x8000_0000)
+        );
+        assert_eq!(allocator.physical_address(0x1000), None);
+    }
+}

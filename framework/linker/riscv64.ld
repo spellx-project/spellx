@@ -1,44 +1,105 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-ENTRY(_start)
+KERNEL_PHYS_BASE = 0x80200000;
+KERNEL_VIRT_BASE = 0xffffffc080200000;
+KERNEL_VIRT_OFFSET = 0xffffffc000000000;
+
+_start_physical = KERNEL_PHYS_BASE;
+ENTRY(_start_physical)
 
 SECTIONS
 {
-    . = 0x80000000;
+    . = KERNEL_VIRT_BASE;
 
-    .text : {
+    .boot.text : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __boot_text_start = .;
         KEEP(*(.text.boot))
+        __boot_text_end = .;
+    }
+
+    . = ALIGN(4096);
+    .boot.stack (NOLOAD) : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __boot_stack_start = .;
+        . += 0x4000;
+        __boot_stack_top = .;
+    }
+
+    . = ALIGN(4096);
+    .text : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __text_start = .;
         *(.text .text.*)
+        __text_end = .;
     }
 
-    .rodata : {
+    . = ALIGN(4096);
+    .rodata : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __rodata_start = .;
         *(.rodata .rodata.*)
+        __rodata_end = .;
     }
 
-    .got : ALIGN(8) {
+    . = ALIGN(4096);
+    .got : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __got_start = .;
         *(.got .got.*)
+        __got_end = .;
     }
 
-    .data : {
+    . = ALIGN(4096);
+    .data : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __data_start = .;
         *(.data .data.*)
+        __data_end = .;
     }
 
-    .bss (NOLOAD) : ALIGN(16) {
+    . = ALIGN(4096);
+    .bss (NOLOAD) : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
         __bss_start = .;
+        KEEP(*(.bss.boot))
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(16);
         __bss_end = .;
     }
 
-    .stack (NOLOAD) : ALIGN(16) {
-        . += 0x10000;
+    . = ALIGN(4096);
+    .stack_guard (NOLOAD) : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __stack_guard_start = .;
+        . += 4096;
+        __stack_guard_end = .;
+    }
+
+    . = ALIGN(4096);
+    .stack (NOLOAD) : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __stack_start = .;
+        . += 0x40000;
         __stack_top = .;
     }
+
+    . = ALIGN(4096);
+    .exception_guard (NOLOAD) : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __exception_guard_start = .;
+        . += 4096;
+        __exception_guard_end = .;
+    }
+
+    . = ALIGN(4096);
+    .exception_stack (NOLOAD) : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __exception_stack_start = .;
+        . += 0x8000;
+        __exception_stack_top = .;
+    }
+
+    __kernel_start = KERNEL_VIRT_BASE;
+    __kernel_end = .;
+    __kernel_phys_start = KERNEL_PHYS_BASE;
+    __kernel_virt_offset = KERNEL_VIRT_OFFSET;
 
     /DISCARD/ : {
         *(.comment)
         *(.eh_frame*)
         *(.note*)
+        *(.riscv.attributes)
+        *(.llvm_addrsig)
     }
 }

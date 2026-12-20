@@ -1,0 +1,892 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use core::fmt;
+use core::marker::PhantomData;
+
+pub const PAGE_SIZE: usize = 4096;
+
+/// The only memory access permissions the kernel can express.
+///
+/// The enum has no public fields or constructors for raw bit patterns, so a
+/// writable and executable mapping cannot be represented at the type level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mapping {
+    ReadOnly,
+    ReadWrite,
+    ReadExecute,
+    Device,
+}
+
+impl Mapping {
+    pub fn readable(self) -> bool {
+        true
+    }
+
+    pub fn writable(self) -> bool {
+        matches!(self, Self::ReadWrite | Self::Device)
+    }
+
+    pub fn executable(self) -> bool {
+        matches!(self, Self::ReadExecute)
+    }
+
+    pub fn is_device(self) -> bool {
+        matches!(self, Self::Device)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionKind {
+    Text,
+    Rodata,
+    Data,
+    Stack,
+    Device,
+}
+
+impl SectionKind {
+    pub fn mapping(kind: Self) -> Mapping {
+        match kind {
+            Self::Text => Mapping::ReadExecute,
+            Self::Rodata => Mapping::ReadOnly,
+            Self::Data | Self::Stack => Mapping::ReadWrite,
+            Self::Device => Mapping::Device,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub start: usize,
+    pub end: usize,
+    pub kind: SectionKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTableError {
+    InvalidAlignment,
+    InvalidLength,
+    AddressOverflow,
+    AddressOutOfRange,
+    AlreadyMapped,
+    OutOfMemory,
+    InvalidDescriptor,
+    InvalidTableAddress,
+}
+
+impl fmt::Display for PageTableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidAlignment => "address is not page aligned",
+            Self::InvalidLength => "length is not a multiple of the page size",
+            Self::AddressOverflow => "address range overflows",
+            Self::AddressOutOfRange => "address is outside the architecture range",
+            Self::AlreadyMapped => "page is already mapped",
+            Self::OutOfMemory => "no memory for a page table",
+            Self::InvalidDescriptor => "invalid page table descriptor",
+            Self::InvalidTableAddress => "page table address is not a valid page",
+        })
+    }
+}
+
+/// Safe abstraction over the memory backing page tables.
+///
+/// Implementations return zeroed tables from `alloc_table`; the builder never
+/// touches table memory directly.
+pub trait TableStorage {
+    fn alloc_table(&mut self) -> Option<usize>;
+    fn read_entry(&self, table: usize, index: usize) -> u64;
+    fn write_entry(&mut self, table: usize, index: usize, value: u64);
+}
+
+/// Architecture-specific descriptor encoding and page table geometry.
+pub trait PageTableArch {
+    const ROOT_LEVEL: usize;
+    const LEAF_LEVEL: usize;
+    const ENTRY_COUNT: usize;
+
+    fn index(va: usize, level: usize) -> Option<usize>;
+    fn table_descriptor(table_addr: usize) -> u64;
+    fn leaf_descriptor(pa: usize, mapping: Mapping) -> u64;
+    fn table_address(entry: u64) -> Option<usize>;
+    fn leaf_address(entry: u64) -> Option<usize>;
+    fn decode_mapping(entry: u64) -> Option<Mapping>;
+    fn child_level(level: usize) -> Option<usize>;
+    fn valid_va(va: usize) -> bool;
+    fn valid_pa(pa: usize) -> bool;
+
+    fn leaf_writable(entry: u64) -> bool {
+        Self::decode_mapping(entry).is_some_and(|mapping| mapping.writable())
+    }
+
+    fn leaf_executable(entry: u64) -> bool {
+        Self::decode_mapping(entry).is_some_and(|mapping| mapping.executable())
+    }
+}
+
+/// AArch64 4 KiB granules with four levels (48-bit virtual addresses).
+pub struct AArch64;
+
+impl AArch64 {
+    /// Attr0 is normal write-back memory, Attr1 is Device-nGnRE.
+    pub const MAIR_EL1: u64 = 0x0000_0000_0000_04ff;
+    /// 48-bit VA, 4 KiB granule, inner/outer write-back write-allocate.
+    pub const TCR_EL1_4KB_48BIT: u64 = 0x0000_0000_0000_3510;
+
+    const VALID: u64 = 0b11;
+    const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
+    const AF: u64 = 1 << 10;
+    const UXN: u64 = 1 << 54;
+    const PXN: u64 = 1 << 53;
+
+    fn level_shift(level: usize) -> Option<usize> {
+        match level {
+            0 => Some(39),
+            1 => Some(30),
+            2 => Some(21),
+            3 => Some(12),
+            _ => None,
+        }
+    }
+}
+
+impl PageTableArch for AArch64 {
+    const ROOT_LEVEL: usize = 0;
+    const LEAF_LEVEL: usize = 3;
+    const ENTRY_COUNT: usize = 512;
+
+    fn index(va: usize, level: usize) -> Option<usize> {
+        let shift = Self::level_shift(level)?;
+        Some((va >> shift) & (Self::ENTRY_COUNT - 1))
+    }
+
+    fn table_descriptor(table_addr: usize) -> u64 {
+        ((table_addr as u64) & Self::ADDR_MASK) | Self::VALID
+    }
+
+    fn leaf_descriptor(pa: usize, mapping: Mapping) -> u64 {
+        let output = (pa as u64) & Self::ADDR_MASK;
+        let (attr, shareability, ap, pxn) = match mapping {
+            Mapping::ReadOnly => (0u64, 3u64, 2u64, 1u64),
+            Mapping::ReadWrite => (0u64, 3u64, 0u64, 1u64),
+            Mapping::ReadExecute => (0u64, 3u64, 2u64, 0u64),
+            Mapping::Device => (1u64, 0u64, 0u64, 1u64),
+        };
+        output
+            | Self::VALID
+            | Self::AF
+            | Self::UXN
+            | (attr << 2)
+            | (ap << 6)
+            | (shareability << 8)
+            | (pxn << 53)
+    }
+
+    fn table_address(entry: u64) -> Option<usize> {
+        if entry & Self::VALID != Self::VALID {
+            return None;
+        }
+        let address = entry & Self::ADDR_MASK;
+        if address == 0 {
+            None
+        } else {
+            Some(address as usize)
+        }
+    }
+
+    fn leaf_address(entry: u64) -> Option<usize> {
+        if entry & Self::VALID != Self::VALID {
+            return None;
+        }
+        Some((entry & Self::ADDR_MASK) as usize)
+    }
+
+    fn decode_mapping(entry: u64) -> Option<Mapping> {
+        if entry & Self::VALID != Self::VALID || entry & Self::AF == 0 {
+            return None;
+        }
+        if entry & Self::UXN == 0 {
+            return None;
+        }
+        let attr = (entry >> 2) & 0b111;
+        let ap = (entry >> 6) & 0b11;
+        let sh = (entry >> 8) & 0b11;
+        let executable = entry & Self::PXN == 0;
+        match attr {
+            0 if sh == 3 => match (ap, executable) {
+                (0, false) => Some(Mapping::ReadWrite),
+                (2, false) => Some(Mapping::ReadOnly),
+                (2, true) => Some(Mapping::ReadExecute),
+                _ => None,
+            },
+            1 if sh == 0 && ap == 0 && !executable => Some(Mapping::Device),
+            _ => None,
+        }
+    }
+
+    fn child_level(level: usize) -> Option<usize> {
+        if level >= Self::LEAF_LEVEL {
+            None
+        } else {
+            Some(level + 1)
+        }
+    }
+
+    fn valid_va(va: usize) -> bool {
+        !((1usize << 48)..0xffff_0000_0000_0000).contains(&va)
+    }
+
+    fn valid_pa(pa: usize) -> bool {
+        (pa as u64) < (1u64 << 48)
+    }
+}
+
+/// RISC-V Sv39 with 4 KiB pages and optional Svpbmt.
+pub struct RiscV<const SVPBMT: bool>;
+
+impl<const SVPBMT: bool> RiscV<SVPBMT> {
+    const VALID: u64 = 1 << 0;
+    const READ: u64 = 1 << 1;
+    const WRITE: u64 = 1 << 2;
+    const EXECUTE: u64 = 1 << 3;
+    const USER: u64 = 1 << 4;
+    const ACCESSED: u64 = 1 << 6;
+    const DIRTY: u64 = 1 << 7;
+    const PPN_MASK: u64 = (1u64 << 44) - 1;
+    const PBMT_IO: u64 = 2u64 << 61;
+}
+
+impl<const SVPBMT: bool> PageTableArch for RiscV<SVPBMT> {
+    const ROOT_LEVEL: usize = 2;
+    const LEAF_LEVEL: usize = 0;
+    const ENTRY_COUNT: usize = 512;
+
+    fn index(va: usize, level: usize) -> Option<usize> {
+        if level > Self::ROOT_LEVEL {
+            return None;
+        }
+        let shift = 12 + 9 * level;
+        Some((va >> shift) & (Self::ENTRY_COUNT - 1))
+    }
+
+    fn table_descriptor(table_addr: usize) -> u64 {
+        let ppn = ((table_addr as u64) >> 12) & Self::PPN_MASK;
+        (ppn << 10) | Self::VALID
+    }
+
+    fn leaf_descriptor(pa: usize, mapping: Mapping) -> u64 {
+        let ppn = ((pa as u64) >> 12) & Self::PPN_MASK;
+        let flags = match mapping {
+            Mapping::ReadOnly => Self::READ | Self::ACCESSED,
+            Mapping::ReadWrite => Self::READ | Self::WRITE | Self::ACCESSED | Self::DIRTY,
+            Mapping::ReadExecute => Self::READ | Self::EXECUTE | Self::ACCESSED,
+            Mapping::Device => Self::READ | Self::WRITE | Self::ACCESSED | Self::DIRTY,
+        };
+        let pbmt = match mapping {
+            Mapping::Device if SVPBMT => Self::PBMT_IO,
+            _ => 0,
+        };
+        (ppn << 10) | flags | Self::VALID | pbmt
+    }
+
+    fn table_address(entry: u64) -> Option<usize> {
+        if entry & Self::VALID == 0 {
+            return None;
+        }
+        if entry & (Self::READ | Self::WRITE | Self::EXECUTE) != 0 {
+            return None;
+        }
+        let ppn = (entry >> 10) & Self::PPN_MASK;
+        Some((ppn << 12) as usize)
+    }
+
+    fn leaf_address(entry: u64) -> Option<usize> {
+        if entry & Self::VALID == 0 {
+            return None;
+        }
+        if entry & (Self::READ | Self::WRITE | Self::EXECUTE) == 0 {
+            return None;
+        }
+        let ppn = (entry >> 10) & Self::PPN_MASK;
+        Some((ppn << 12) as usize)
+    }
+
+    fn decode_mapping(entry: u64) -> Option<Mapping> {
+        if entry & Self::VALID == 0 || entry & Self::USER != 0 {
+            return None;
+        }
+        let read = entry & Self::READ != 0;
+        let write = entry & Self::WRITE != 0;
+        let execute = entry & Self::EXECUTE != 0;
+        let accessed = entry & Self::ACCESSED != 0;
+        let dirty = entry & Self::DIRTY != 0;
+        let pbmt = (entry >> 61) & 0b11;
+        if write && execute {
+            return None;
+        }
+        match pbmt {
+            0 => {
+                if read && write && !execute && accessed && dirty {
+                    Some(Mapping::ReadWrite)
+                } else if read && !write && execute && accessed && !dirty {
+                    Some(Mapping::ReadExecute)
+                } else if read && !write && !execute && accessed && !dirty {
+                    Some(Mapping::ReadOnly)
+                } else {
+                    None
+                }
+            }
+            2 => {
+                // Without Svpbmt a device mapping is semantically identical to
+                // a normal read/write mapping and decodes as such.
+                if read && write && !execute && accessed && dirty {
+                    Some(Mapping::Device)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn child_level(level: usize) -> Option<usize> {
+        level.checked_sub(1)
+    }
+
+    fn valid_va(va: usize) -> bool {
+        !((1usize << 38)..!((1usize << 38) - 1)).contains(&va)
+    }
+
+    fn valid_pa(pa: usize) -> bool {
+        (pa as u64) < (1u64 << 56)
+    }
+}
+
+pub struct PageTable<A: PageTableArch, S: TableStorage> {
+    storage: S,
+    root: usize,
+    marker: PhantomData<A>,
+}
+
+impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
+    pub fn new(mut storage: S) -> Result<Self, PageTableError> {
+        let root = storage.alloc_table().ok_or(PageTableError::OutOfMemory)?;
+        if !valid_table_address::<A>(root) {
+            return Err(PageTableError::InvalidTableAddress);
+        }
+        Ok(Self {
+            storage,
+            root,
+            marker: PhantomData,
+        })
+    }
+
+    pub fn root(&self) -> usize {
+        self.root
+    }
+
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    pub fn into_storage(self) -> S {
+        self.storage
+    }
+
+    pub fn map_page(
+        &mut self,
+        va: usize,
+        pa: usize,
+        mapping: Mapping,
+    ) -> Result<(), PageTableError> {
+        if !va.is_multiple_of(PAGE_SIZE) || !pa.is_multiple_of(PAGE_SIZE) {
+            return Err(PageTableError::InvalidAlignment);
+        }
+        if !A::valid_va(va) || !A::valid_pa(pa) {
+            return Err(PageTableError::AddressOutOfRange);
+        }
+
+        let mut table = self.root;
+        let mut level = A::ROOT_LEVEL;
+        loop {
+            let index = A::index(va, level).ok_or(PageTableError::InvalidDescriptor)?;
+            if index >= A::ENTRY_COUNT {
+                return Err(PageTableError::AddressOutOfRange);
+            }
+            if level == A::LEAF_LEVEL {
+                let existing = self.storage.read_entry(table, index);
+                if existing != 0 {
+                    return Err(PageTableError::AlreadyMapped);
+                }
+                self.storage
+                    .write_entry(table, index, A::leaf_descriptor(pa, mapping));
+                return Ok(());
+            }
+
+            let entry = self.storage.read_entry(table, index);
+            let next = if entry == 0 {
+                let allocated = self
+                    .storage
+                    .alloc_table()
+                    .ok_or(PageTableError::OutOfMemory)?;
+                if !valid_table_address::<A>(allocated) {
+                    return Err(PageTableError::InvalidTableAddress);
+                }
+                self.storage
+                    .write_entry(table, index, A::table_descriptor(allocated));
+                allocated
+            } else {
+                A::table_address(entry).ok_or(PageTableError::InvalidDescriptor)?
+            };
+
+            table = next;
+            level = A::child_level(level).ok_or(PageTableError::InvalidDescriptor)?;
+        }
+    }
+
+    pub fn map_range(
+        &mut self,
+        va: usize,
+        pa: usize,
+        len: usize,
+        mapping: Mapping,
+    ) -> Result<(), PageTableError> {
+        if !va.is_multiple_of(PAGE_SIZE) || !pa.is_multiple_of(PAGE_SIZE) {
+            return Err(PageTableError::InvalidAlignment);
+        }
+        if !len.is_multiple_of(PAGE_SIZE) {
+            return Err(PageTableError::InvalidLength);
+        }
+        va.checked_add(len).ok_or(PageTableError::AddressOverflow)?;
+        pa.checked_add(len).ok_or(PageTableError::AddressOverflow)?;
+        let pages = len / PAGE_SIZE;
+        for page in 0..pages {
+            let offset = page * PAGE_SIZE;
+            let page_va = va
+                .checked_add(offset)
+                .ok_or(PageTableError::AddressOverflow)?;
+            let page_pa = pa
+                .checked_add(offset)
+                .ok_or(PageTableError::AddressOverflow)?;
+            self.map_page(page_va, page_pa, mapping)?;
+        }
+        Ok(())
+    }
+
+    pub fn map_sections(&mut self, sections: &[Section]) -> Result<(), PageTableError> {
+        for section in sections {
+            let len = section
+                .end
+                .checked_sub(section.start)
+                .ok_or(PageTableError::InvalidLength)?;
+            if len == 0 {
+                continue;
+            }
+            self.map_range(
+                section.start,
+                section.start,
+                len,
+                SectionKind::mapping(section.kind),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn translate(&self, va: usize) -> Option<usize> {
+        let mut table = self.root;
+        let mut level = A::ROOT_LEVEL;
+        loop {
+            let index = A::index(va, level)?;
+            if index >= A::ENTRY_COUNT {
+                return None;
+            }
+            let entry = self.storage.read_entry(table, index);
+            if level == A::LEAF_LEVEL {
+                if entry == 0 {
+                    return None;
+                }
+                let base = A::leaf_address(entry)?;
+                return base.checked_add(va & (PAGE_SIZE - 1));
+            }
+            if entry == 0 {
+                return None;
+            }
+            table = A::table_address(entry)?;
+            level = A::child_level(level)?;
+        }
+    }
+
+    pub fn leaf_entry(&self, va: usize) -> Option<u64> {
+        let mut table = self.root;
+        let mut level = A::ROOT_LEVEL;
+        loop {
+            let index = A::index(va, level)?;
+            if index >= A::ENTRY_COUNT {
+                return None;
+            }
+            let entry = self.storage.read_entry(table, index);
+            if level == A::LEAF_LEVEL {
+                return if entry == 0 { None } else { Some(entry) };
+            }
+            if entry == 0 {
+                return None;
+            }
+            table = A::table_address(entry)?;
+            level = A::child_level(level)?;
+        }
+    }
+}
+
+fn valid_table_address<A: PageTableArch>(address: usize) -> bool {
+    address != 0 && address.is_multiple_of(PAGE_SIZE) && A::valid_pa(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    const TABLE_BASE: usize = 0x1000_0000;
+    const TABLE_ENTRIES: usize = 512;
+
+    struct MemoryStorage {
+        tables: Vec<Box<[u64; TABLE_ENTRIES]>>,
+        limit: usize,
+    }
+
+    impl MemoryStorage {
+        fn new(limit: usize) -> Self {
+            Self {
+                tables: Vec::new(),
+                limit,
+            }
+        }
+
+        fn table_index(&self, address: usize) -> Option<usize> {
+            let offset = address.checked_sub(TABLE_BASE)?;
+            if !offset.is_multiple_of(PAGE_SIZE) {
+                return None;
+            }
+            Some(offset / PAGE_SIZE)
+        }
+    }
+
+    impl TableStorage for MemoryStorage {
+        fn alloc_table(&mut self) -> Option<usize> {
+            if self.tables.len() >= self.limit {
+                return None;
+            }
+            let index = self.tables.len();
+            self.tables.push(Box::new([0u64; TABLE_ENTRIES]));
+            Some(TABLE_BASE + index * PAGE_SIZE)
+        }
+
+        fn read_entry(&self, table: usize, index: usize) -> u64 {
+            let Some(table_index) = self.table_index(table) else {
+                return 0;
+            };
+            let Some(entries) = self.tables.get(table_index) else {
+                return 0;
+            };
+            entries.get(index).copied().unwrap_or(0)
+        }
+
+        fn write_entry(&mut self, table: usize, index: usize, value: u64) {
+            let Some(table_index) = self.table_index(table) else {
+                return;
+            };
+            let Some(entries) = self.tables.get_mut(table_index) else {
+                return;
+            };
+            if let Some(slot) = entries.get_mut(index) {
+                *slot = value;
+            }
+        }
+    }
+
+    const TEXT_START: usize = 0x4000_0000;
+    const TEXT_LEN: usize = 3 * PAGE_SIZE;
+    const RODATA_START: usize = TEXT_START + TEXT_LEN + PAGE_SIZE;
+    const RODATA_LEN: usize = 2 * PAGE_SIZE;
+    const DATA_START: usize = RODATA_START + RODATA_LEN;
+    const DATA_LEN: usize = 2 * PAGE_SIZE;
+    const STACK_START: usize = DATA_START + DATA_LEN + PAGE_SIZE;
+    const STACK_LEN: usize = 2 * PAGE_SIZE;
+    const DEVICE_START: usize = 0x5000_0000;
+    const DEVICE_LEN: usize = 2 * PAGE_SIZE;
+    const GUARD_ONE: usize = TEXT_START + TEXT_LEN;
+    const GUARD_TWO: usize = DATA_START + DATA_LEN;
+
+    fn synthetic_sections() -> [Section; 5] {
+        [
+            Section {
+                start: TEXT_START,
+                end: TEXT_START + TEXT_LEN,
+                kind: SectionKind::Text,
+            },
+            Section {
+                start: RODATA_START,
+                end: RODATA_START + RODATA_LEN,
+                kind: SectionKind::Rodata,
+            },
+            Section {
+                start: DATA_START,
+                end: DATA_START + DATA_LEN,
+                kind: SectionKind::Data,
+            },
+            Section {
+                start: STACK_START,
+                end: STACK_START + STACK_LEN,
+                kind: SectionKind::Stack,
+            },
+            Section {
+                start: DEVICE_START,
+                end: DEVICE_START + DEVICE_LEN,
+                kind: SectionKind::Device,
+            },
+        ]
+    }
+
+    fn assert_page_range<A: PageTableArch, S: TableStorage>(
+        table: &PageTable<A, S>,
+        start: usize,
+        len: usize,
+        expected: Mapping,
+    ) {
+        let pages = len / PAGE_SIZE;
+        for page in 0..pages {
+            let va = start + page * PAGE_SIZE;
+            assert_eq!(table.translate(va), Some(va));
+            assert_eq!(table.translate(va + 0x123), Some(va + 0x123));
+            let entry = table.leaf_entry(va).expect("leaf entry");
+            let mapping = A::decode_mapping(entry).expect("decodable mapping");
+            assert_eq!(mapping, expected);
+            assert!(!(A::leaf_writable(entry) && A::leaf_executable(entry)));
+        }
+    }
+
+    #[test]
+    fn mapping_variants_never_combine_write_and_execute() {
+        let mappings = [
+            Mapping::ReadOnly,
+            Mapping::ReadWrite,
+            Mapping::ReadExecute,
+            Mapping::Device,
+        ];
+        for mapping in mappings {
+            assert!(mapping.readable());
+            assert!(!(mapping.writable() && mapping.executable()));
+        }
+        assert!(!Mapping::ReadOnly.writable());
+        assert!(!Mapping::ReadOnly.executable());
+        assert!(Mapping::ReadWrite.writable());
+        assert!(!Mapping::ReadWrite.executable());
+        assert!(!Mapping::ReadExecute.writable());
+        assert!(Mapping::ReadExecute.executable());
+        assert!(!Mapping::Device.executable());
+        assert!(Mapping::Device.is_device());
+    }
+
+    #[test]
+    fn section_kinds_map_to_expected_permissions() {
+        assert_eq!(
+            SectionKind::mapping(SectionKind::Text),
+            Mapping::ReadExecute
+        );
+        assert_eq!(SectionKind::mapping(SectionKind::Rodata), Mapping::ReadOnly);
+        assert_eq!(SectionKind::mapping(SectionKind::Data), Mapping::ReadWrite);
+        assert_eq!(SectionKind::mapping(SectionKind::Stack), Mapping::ReadWrite);
+        assert_eq!(SectionKind::mapping(SectionKind::Device), Mapping::Device);
+        for kind in [
+            SectionKind::Text,
+            SectionKind::Rodata,
+            SectionKind::Data,
+            SectionKind::Stack,
+            SectionKind::Device,
+        ] {
+            let mapping = SectionKind::mapping(kind);
+            assert!(!(mapping.writable() && mapping.executable()));
+        }
+    }
+
+    #[test]
+    fn aarch64_maps_sections_and_encodes_attributes() {
+        let mut table = PageTable::<AArch64, _>::new(MemoryStorage::new(64)).expect("root table");
+        assert_ne!(table.root(), 0);
+        table
+            .map_sections(&synthetic_sections())
+            .expect("maps sections");
+
+        assert_page_range(&table, TEXT_START, TEXT_LEN, Mapping::ReadExecute);
+        assert_page_range(&table, RODATA_START, RODATA_LEN, Mapping::ReadOnly);
+        assert_page_range(&table, DATA_START, DATA_LEN, Mapping::ReadWrite);
+        assert_page_range(&table, STACK_START, STACK_LEN, Mapping::ReadWrite);
+        assert_page_range(&table, DEVICE_START, DEVICE_LEN, Mapping::Device);
+
+        assert_eq!(table.translate(GUARD_ONE), None);
+        assert_eq!(table.leaf_entry(GUARD_ONE), None);
+        assert_eq!(table.translate(GUARD_TWO), None);
+        assert_eq!(table.leaf_entry(GUARD_TWO), None);
+
+        let device = table.leaf_entry(DEVICE_START).expect("device entry");
+        assert_eq!((device >> 2) & 0b111, 1);
+        assert_eq!((device >> 8) & 0b11, 0);
+        assert_eq!((device >> 10) & 1, 1);
+        assert_eq!((device >> 6) & 0b11, 0);
+        assert_eq!((device >> 54) & 1, 1);
+        assert_eq!((device >> 53) & 1, 1);
+
+        let text = table.leaf_entry(TEXT_START).expect("text entry");
+        assert_eq!((text >> 53) & 1, 0);
+        assert_eq!((text >> 7) & 1, 1);
+        let data = table.leaf_entry(DATA_START).expect("data entry");
+        assert_eq!((data >> 53) & 1, 1);
+        assert_eq!((data >> 7) & 1, 0);
+        assert_eq!(AArch64::MAIR_EL1, 0x0000_0000_0000_04ff);
+
+        assert_eq!(
+            table.map_page(TEXT_START, TEXT_START, Mapping::ReadExecute),
+            Err(PageTableError::AlreadyMapped)
+        );
+        assert_eq!(
+            table.map_range(TEXT_START, TEXT_START, PAGE_SIZE, Mapping::ReadExecute),
+            Err(PageTableError::AlreadyMapped)
+        );
+        assert_eq!(
+            table.map_page(TEXT_START + 1, 0x2000_0000, Mapping::ReadOnly),
+            Err(PageTableError::InvalidAlignment)
+        );
+        assert_eq!(
+            table.map_page(0x2000_0000, 0x2000_0001, Mapping::ReadOnly),
+            Err(PageTableError::InvalidAlignment)
+        );
+        assert_eq!(
+            table.map_range(0x2000_0000, 0x2000_0000, PAGE_SIZE + 1, Mapping::ReadOnly),
+            Err(PageTableError::InvalidLength)
+        );
+        assert_eq!(
+            table.map_page(1usize << 48, 0x2000_0000, Mapping::ReadOnly),
+            Err(PageTableError::AddressOutOfRange)
+        );
+
+        let storage = table.into_storage();
+        assert_eq!(storage.tables.len(), 5);
+    }
+
+    #[test]
+    fn aarch64_reports_out_of_memory_for_table_allocation() {
+        let mut table = PageTable::<AArch64, _>::new(MemoryStorage::new(2)).expect("root table");
+        assert_eq!(
+            table.map_page(0x2000_0000, 0x2000_0000, Mapping::ReadWrite),
+            Err(PageTableError::OutOfMemory)
+        );
+        assert_eq!(
+            table.map_page(0x2000_1000, 0x2000_1000, Mapping::ReadWrite),
+            Err(PageTableError::OutOfMemory)
+        );
+    }
+
+    fn assert_riscv_case<const SVPBMT: bool>() {
+        let mut table =
+            PageTable::<RiscV<SVPBMT>, _>::new(MemoryStorage::new(64)).expect("root table");
+        table
+            .map_sections(&synthetic_sections())
+            .expect("maps sections");
+
+        assert_page_range(&table, TEXT_START, TEXT_LEN, Mapping::ReadExecute);
+        assert_page_range(&table, RODATA_START, RODATA_LEN, Mapping::ReadOnly);
+        assert_page_range(&table, DATA_START, DATA_LEN, Mapping::ReadWrite);
+        assert_page_range(&table, STACK_START, STACK_LEN, Mapping::ReadWrite);
+        let expected_device = if SVPBMT {
+            Mapping::Device
+        } else {
+            Mapping::ReadWrite
+        };
+        for page in 0..(DEVICE_LEN / PAGE_SIZE) {
+            let va = DEVICE_START + page * PAGE_SIZE;
+            assert_eq!(table.translate(va), Some(va));
+            let entry = table.leaf_entry(va).expect("device leaf");
+            assert_eq!(
+                RiscV::<SVPBMT>::decode_mapping(entry),
+                Some(expected_device)
+            );
+            assert!(
+                !(RiscV::<SVPBMT>::leaf_writable(entry) && RiscV::<SVPBMT>::leaf_executable(entry))
+            );
+        }
+
+        assert_eq!(table.translate(GUARD_ONE), None);
+        assert_eq!(table.leaf_entry(GUARD_ONE), None);
+        assert_eq!(table.translate(GUARD_TWO), None);
+        assert_eq!(table.leaf_entry(GUARD_TWO), None);
+
+        let device = table.leaf_entry(DEVICE_START).expect("device entry");
+        assert_eq!(device & 1, 1);
+        assert_eq!((device >> 1) & 1, 1);
+        assert_eq!((device >> 2) & 1, 1);
+        assert_eq!((device >> 3) & 1, 0);
+        assert_eq!((device >> 4) & 1, 0);
+        assert_eq!((device >> 6) & 1, 1);
+        assert_eq!((device >> 7) & 1, 1);
+        let pbmt = (device >> 61) & 0b11;
+        if SVPBMT {
+            assert_eq!(pbmt, 2);
+        } else {
+            assert_eq!(pbmt, 0);
+        }
+
+        let text = table.leaf_entry(TEXT_START).expect("text entry");
+        assert_eq!((text >> 1) & 1, 1);
+        assert_eq!((text >> 2) & 1, 0);
+        assert_eq!((text >> 3) & 1, 1);
+        let data = table.leaf_entry(DATA_START).expect("data entry");
+        assert_eq!((data >> 1) & 1, 1);
+        assert_eq!((data >> 2) & 1, 1);
+        assert_eq!((data >> 3) & 1, 0);
+
+        assert_eq!(
+            table.map_page(TEXT_START, TEXT_START, Mapping::ReadExecute),
+            Err(PageTableError::AlreadyMapped)
+        );
+        assert_eq!(
+            table.map_range(TEXT_START, TEXT_START, PAGE_SIZE, Mapping::ReadExecute),
+            Err(PageTableError::AlreadyMapped)
+        );
+        assert_eq!(
+            table.map_page(TEXT_START + 1, 0x2000_0000, Mapping::ReadOnly),
+            Err(PageTableError::InvalidAlignment)
+        );
+        assert_eq!(
+            table.map_range(0x2000_0000, 0x2000_0000, PAGE_SIZE + 1, Mapping::ReadOnly),
+            Err(PageTableError::InvalidLength)
+        );
+    }
+
+    #[test]
+    fn riscv_encodes_sections_without_svpbmt() {
+        assert_riscv_case::<false>();
+    }
+
+    #[test]
+    fn riscv_encodes_sections_with_svpbmt() {
+        assert_riscv_case::<true>();
+    }
+
+    #[test]
+    fn aarch64_shares_intermediate_tables() {
+        let mut table = PageTable::<AArch64, _>::new(MemoryStorage::new(64)).expect("root");
+        table
+            .map_range(0x2000_0000, 0x4000_0000, 4 * PAGE_SIZE, Mapping::ReadWrite)
+            .expect("first range");
+        table
+            .map_range(0x2000_4000, 0x4000_4000, PAGE_SIZE, Mapping::ReadWrite)
+            .expect("same tables");
+        for page in 0..4 {
+            let va = 0x2000_0000 + page * PAGE_SIZE;
+            assert_eq!(table.translate(va), Some(0x4000_0000 + page * PAGE_SIZE));
+        }
+        assert_eq!(table.translate(0x2000_4000), Some(0x4000_4000));
+    }
+}

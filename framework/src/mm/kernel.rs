@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Kernel memory bring-up: frame reservation, final fine-grained page tables,
+//! address-space switch and protection reporting.
+
+use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::boot::BootContext;
+use crate::fdt::Fdt;
+use crate::mm::frame::{self, FrameError, FrameStats, FRAME_SIZE};
+use crate::mm::paging::{self, Mapping, PageTable, PageTableArch, PageTableError, TableStorage};
+
+#[cfg(target_arch = "aarch64")]
+pub const KERNEL_PHYS_BASE: usize = 0x4000_0000;
+#[cfg(target_arch = "aarch64")]
+pub const KERNEL_VIRT_BASE: usize = 0xffff_8000_4000_0000;
+#[cfg(target_arch = "aarch64")]
+pub const DIRECT_MAP_BASE: usize = 0xffff_8000_8000_0000;
+#[cfg(target_arch = "aarch64")]
+pub const DEVICE_MAP_BASE: usize = 0xffff_8010_0000_0000;
+
+#[cfg(target_arch = "riscv64")]
+pub const KERNEL_PHYS_BASE: usize = 0x8020_0000;
+#[cfg(target_arch = "riscv64")]
+pub const KERNEL_VIRT_BASE: usize = 0xffff_ffc0_8020_0000;
+#[cfg(target_arch = "riscv64")]
+pub const DIRECT_MAP_BASE: usize = 0xffff_ffc1_0000_0000;
+#[cfg(target_arch = "riscv64")]
+pub const DEVICE_MAP_BASE: usize = 0xffff_ffc2_0000_0000;
+
+pub const KERNEL_VIRT_OFFSET: usize = KERNEL_VIRT_BASE - KERNEL_PHYS_BASE;
+
+const MAX_RESERVED: usize = 32;
+const MAX_DEVICE_REGIONS: usize = 64;
+const MAX_DEVICE_PAGES_BYTES: usize = 0x0400_0000;
+
+unsafe extern "C" {
+    static __kernel_start: u8;
+    static __kernel_end: u8;
+    static __text_start: u8;
+    static __text_end: u8;
+    static __rodata_start: u8;
+    static __rodata_end: u8;
+    static __got_start: u8;
+    static __got_end: u8;
+    static __data_start: u8;
+    static __data_end: u8;
+    static __bss_start: u8;
+    static __bss_end: u8;
+    static __stack_start: u8;
+    static __stack_top: u8;
+    static __exception_stack_start: u8;
+    static __exception_stack_top: u8;
+}
+
+static MMU_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ROOT_PHYSICAL: AtomicUsize = AtomicUsize::new(0);
+static PROTECTION_BITS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Protections {
+    pub wxn: bool,
+    pub uxn: bool,
+    pub pxn: bool,
+    pub pan: bool,
+    pub sum_clear: bool,
+    pub mxr_clear: bool,
+    pub svpbmt: bool,
+}
+
+const PROT_WXN: usize = 1 << 0;
+const PROT_UXN: usize = 1 << 1;
+const PROT_PXN: usize = 1 << 2;
+const PROT_PAN: usize = 1 << 3;
+const PROT_SUM_CLEAR: usize = 1 << 4;
+const PROT_MXR_CLEAR: usize = 1 << 5;
+const PROT_SVPBMT: usize = 1 << 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryInfo {
+    pub stats: FrameStats,
+    pub protections: Protections,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmError {
+    Frame(FrameError),
+    PageTable(PageTableError),
+    TooManyReservedRegions,
+    InvalidKernelLayout,
+    MissingMemory,
+}
+
+impl From<FrameError> for MmError {
+    fn from(error: FrameError) -> Self {
+        Self::Frame(error)
+    }
+}
+
+impl From<PageTableError> for MmError {
+    fn from(error: PageTableError) -> Self {
+        Self::PageTable(error)
+    }
+}
+
+impl fmt::Display for MmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frame(error) => write!(f, "frame allocator error: {error}"),
+            Self::PageTable(error) => write!(f, "page table error: {error}"),
+            Self::TooManyReservedRegions => f.write_str("too many reserved memory regions"),
+            Self::InvalidKernelLayout => f.write_str("invalid kernel linker layout"),
+            Self::MissingMemory => f.write_str("boot memory map has no usable memory"),
+        }
+    }
+}
+
+struct ReservedRanges {
+    ranges: [crate::boot::MemoryRegion; MAX_RESERVED],
+    len: usize,
+}
+
+impl ReservedRanges {
+    const fn new() -> Self {
+        Self {
+            ranges: [crate::boot::MemoryRegion { base: 0, len: 0 }; MAX_RESERVED],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, base: usize, len: usize) -> Result<(), MmError> {
+        if len == 0 {
+            return Ok(());
+        }
+        if self.len >= MAX_RESERVED {
+            return Err(MmError::TooManyReservedRegions);
+        }
+        if let Some(slot) = self.ranges.get_mut(self.len) {
+            *slot = crate::boot::MemoryRegion { base, len };
+            self.len += 1;
+            Ok(())
+        } else {
+            Err(MmError::TooManyReservedRegions)
+        }
+    }
+
+    fn as_slice(&self) -> &[crate::boot::MemoryRegion] {
+        self.ranges.get(..self.len).unwrap_or(&[])
+    }
+}
+
+struct KernelStorage;
+
+impl TableStorage for KernelStorage {
+    fn alloc_table(&mut self) -> Option<usize> {
+        let range = frame::GLOBAL.allocate_contiguous(1)?;
+        Some(range.leak())
+    }
+
+    fn read_entry(&self, table: usize, index: usize) -> u64 {
+        let address = frame::GLOBAL.virtual_address(table) + index * 8;
+        // SAFETY: page-table frames are owned by the page-table builder and
+        // mapped writable through identity or the direct map.
+        unsafe { core::ptr::read_volatile(address as *const u64) }
+    }
+
+    fn write_entry(&mut self, table: usize, index: usize, value: u64) {
+        let address = frame::GLOBAL.virtual_address(table) + index * 8;
+        // SAFETY: page-table frames are owned by the page-table builder and
+        // mapped writable through identity or the direct map.
+        unsafe { core::ptr::write_volatile(address as *mut u64, value) };
+    }
+}
+
+macro_rules! symbol {
+    ($name:ident) => {{
+        // Linker symbols are addresses fixed by the linker script.
+        core::ptr::addr_of!($name) as usize
+    }};
+}
+
+pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
+    let kernel_start = symbol!(__kernel_start);
+    let kernel_end = symbol!(__kernel_end);
+    if kernel_end <= kernel_start || kernel_start % FRAME_SIZE != 0 {
+        return Err(MmError::InvalidKernelLayout);
+    }
+    let kernel_phys_start = kernel_start
+        .checked_sub(KERNEL_VIRT_OFFSET)
+        .ok_or(MmError::InvalidKernelLayout)?;
+    let kernel_phys_end = kernel_end
+        .checked_sub(KERNEL_VIRT_OFFSET)
+        .ok_or(MmError::InvalidKernelLayout)?;
+
+    let mut reserved = ReservedRanges::new();
+    reserved.push(kernel_phys_start, kernel_phys_end - kernel_phys_start)?;
+    if let Some(dtb) = context.dtb_physical_region() {
+        reserved.push(dtb.base, dtb.len)?;
+    }
+    if let Some(initramfs) = context.initramfs {
+        reserved.push(initramfs.base, initramfs.len)?;
+    }
+    for region in context.reserved_memory.regions() {
+        reserved.push(region.base, region.len)?;
+    }
+    for region in context.board.reserved_memory {
+        reserved.push(region.base, region.len)?;
+    }
+    if let Some(ramoops) = context.board.ramoops {
+        reserved.push(ramoops.base, ramoops.len)?;
+    }
+
+    if context.memory_map.is_empty() {
+        return Err(MmError::MissingMemory);
+    }
+    let _initial = frame::GLOBAL.init(context.memory_map.regions(), reserved.as_slice())?;
+
+    let kernel_reserved_start = align_down(kernel_phys_start);
+    let kernel_reserved_end = align_up(kernel_phys_end)?;
+
+    #[cfg(target_arch = "aarch64")]
+    let protections = {
+        let mut table = PageTable::<paging::AArch64, KernelStorage>::new(KernelStorage)?;
+        map_kernel_sections::<paging::AArch64, _>(&mut table)?;
+        map_direct_map::<paging::AArch64, _>(
+            &mut table,
+            context,
+            kernel_reserved_start,
+            kernel_reserved_end,
+        )?;
+        map_devices::<paging::AArch64, _>(&mut table, context)?;
+        let root = table.root();
+        activate_aarch64(root)
+    };
+
+    #[cfg(target_arch = "riscv64")]
+    let protections = {
+        let svpbmt = detect_riscv_svpbmt(context.devicetree());
+        crate::arch::riscv64::set_svpbmt(svpbmt);
+        if svpbmt {
+            build_riscv::<true>(context, kernel_reserved_start, kernel_reserved_end)?
+        } else {
+            build_riscv::<false>(context, kernel_reserved_start, kernel_reserved_end)?
+        }
+    };
+
+    let stats = frame::GLOBAL.stats();
+    Ok(MemoryInfo { stats, protections })
+}
+
+#[cfg(target_arch = "riscv64")]
+fn build_riscv<const SVPBMT: bool>(
+    context: &BootContext,
+    kernel_reserved_start: usize,
+    kernel_reserved_end: usize,
+) -> Result<Protections, MmError> {
+    let mut table = PageTable::<paging::RiscV<SVPBMT>, KernelStorage>::new(KernelStorage)?;
+    map_kernel_sections::<paging::RiscV<SVPBMT>, _>(&mut table)?;
+    map_direct_map::<paging::RiscV<SVPBMT>, _>(
+        &mut table,
+        context,
+        kernel_reserved_start,
+        kernel_reserved_end,
+    )?;
+    map_devices::<paging::RiscV<SVPBMT>, _>(&mut table, context)?;
+    let root = table.root();
+    Ok(activate_riscv(root, SVPBMT))
+}
+
+fn map_kernel_sections<A: PageTableArch, S: TableStorage>(
+    table: &mut PageTable<A, S>,
+) -> Result<(), MmError> {
+    map_section::<A, S>(
+        table,
+        symbol!(__text_start),
+        symbol!(__text_end),
+        Mapping::ReadExecute,
+    )?;
+    map_section::<A, S>(
+        table,
+        symbol!(__rodata_start),
+        symbol!(__rodata_end),
+        Mapping::ReadOnly,
+    )?;
+    map_section::<A, S>(
+        table,
+        symbol!(__got_start),
+        symbol!(__got_end),
+        Mapping::ReadOnly,
+    )?;
+    map_section::<A, S>(
+        table,
+        symbol!(__data_start),
+        symbol!(__data_end),
+        Mapping::ReadWrite,
+    )?;
+    map_section::<A, S>(
+        table,
+        symbol!(__bss_start),
+        symbol!(__bss_end),
+        Mapping::ReadWrite,
+    )?;
+    map_section::<A, S>(
+        table,
+        symbol!(__stack_start),
+        symbol!(__stack_top),
+        Mapping::ReadWrite,
+    )?;
+    map_section::<A, S>(
+        table,
+        symbol!(__exception_stack_start),
+        symbol!(__exception_stack_top),
+        Mapping::ReadWrite,
+    )?;
+    Ok(())
+}
+
+fn map_section<A: PageTableArch, S: TableStorage>(
+    table: &mut PageTable<A, S>,
+    start: usize,
+    end: usize,
+    mapping: Mapping,
+) -> Result<(), MmError> {
+    if end <= start {
+        return Ok(());
+    }
+    if !start.is_multiple_of(FRAME_SIZE) {
+        return Err(MmError::PageTable(PageTableError::InvalidAlignment));
+    }
+    let aligned_end = align_up(end)?;
+    let len = aligned_end - start;
+    let physical = start
+        .checked_sub(KERNEL_VIRT_OFFSET)
+        .ok_or(MmError::InvalidKernelLayout)?;
+    table.map_range(start, physical, len, mapping)?;
+    Ok(())
+}
+
+fn map_direct_map<A: PageTableArch, S: TableStorage>(
+    table: &mut PageTable<A, S>,
+    context: &BootContext,
+    kernel_reserved_start: usize,
+    kernel_reserved_end: usize,
+) -> Result<(), MmError> {
+    for region in context.memory_map.regions() {
+        let region_end = region
+            .base
+            .checked_add(region.len)
+            .ok_or(MmError::InvalidKernelLayout)?;
+        let start = align_up(region.base)?;
+        let end = align_down(region_end);
+        if end <= start {
+            continue;
+        }
+        let segments = [
+            (start, end.min(kernel_reserved_start)),
+            (start.max(kernel_reserved_end), end),
+        ];
+        for (segment_start, segment_end) in segments {
+            if segment_end <= segment_start {
+                continue;
+            }
+            let va = DIRECT_MAP_BASE
+                .checked_add(segment_start)
+                .ok_or(MmError::InvalidKernelLayout)?;
+            table.map_range(
+                va,
+                segment_start,
+                segment_end - segment_start,
+                Mapping::ReadWrite,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn map_devices<A: PageTableArch, S: TableStorage>(
+    table: &mut PageTable<A, S>,
+    context: &BootContext,
+) -> Result<(), MmError> {
+    let dtb = context.devicetree();
+    let fdt = match Fdt::parse(dtb) {
+        Ok(fdt) => fdt,
+        Err(_) => return Ok(()),
+    };
+    let mut regions: [(usize, usize); MAX_DEVICE_REGIONS] = [(0, 0); MAX_DEVICE_REGIONS];
+    let mut count = 0usize;
+    for node in fdt.nodes() {
+        if skip_device_node(&fdt, *node) {
+            continue;
+        }
+        for region in node.regions() {
+            if region.len == 0 || region.len > MAX_DEVICE_PAGES_BYTES {
+                continue;
+            }
+            if overlaps_ram(context, region.base, region.len) {
+                continue;
+            }
+            let start = align_down(region.base);
+            let end = match region
+                .base
+                .checked_add(region.len)
+                .and_then(align_up_checked)
+            {
+                Some(end) => end,
+                None => continue,
+            };
+            if end <= start || count >= MAX_DEVICE_REGIONS {
+                continue;
+            }
+            if let Some(slot) = regions.get_mut(count) {
+                *slot = (start, end);
+                count += 1;
+            }
+        }
+    }
+    sort_regions(&mut regions[..count]);
+    let mut merged: [(usize, usize); MAX_DEVICE_REGIONS] = [(0, 0); MAX_DEVICE_REGIONS];
+    let mut merged_index = 0usize;
+    let mut index = 0usize;
+    while index < count {
+        let (start, mut end) = match regions.get(index) {
+            Some(&pair) => pair,
+            None => break,
+        };
+        index += 1;
+        while let Some(&(next_start, next_end)) = regions.get(index) {
+            if next_start > end {
+                break;
+            }
+            end = end.max(next_end);
+            index += 1;
+        }
+        if let Some(slot) = merged.get_mut(merged_index) {
+            *slot = (start, end);
+            merged_index += 1;
+        }
+    }
+    for &(start, end) in &merged[..merged_index] {
+        let va = DEVICE_MAP_BASE
+            .checked_add(start)
+            .ok_or(MmError::InvalidKernelLayout)?;
+        table.map_range(va, start, end - start, Mapping::Device)?;
+    }
+    Ok(())
+}
+
+fn sort_regions(regions: &mut [(usize, usize)]) {
+    let len = regions.len();
+    for i in 1..len {
+        let mut j = i;
+        while j > 0 {
+            let current = match regions.get(j).copied() {
+                Some(value) => value,
+                None => break,
+            };
+            let previous = match regions.get(j - 1).copied() {
+                Some(value) => value,
+                None => break,
+            };
+            if previous.0 <= current.0 {
+                break;
+            }
+            if let Some(slot) = regions.get_mut(j - 1) {
+                *slot = current;
+            }
+            if let Some(slot) = regions.get_mut(j) {
+                *slot = previous;
+            }
+            j -= 1;
+        }
+    }
+}
+
+fn skip_device_node(fdt: &Fdt<'_>, node: crate::fdt::Node<'_>) -> bool {
+    let name = node.name();
+    if name.is_empty()
+        || name.starts_with("memory")
+        || name.starts_with("cpu")
+        || name.starts_with("reserved-memory")
+        || matches!(name, "chosen" | "aliases" | "cpus" | "pmu")
+    {
+        return true;
+    }
+    for compatible in node.compatibles() {
+        if matches!(
+            compatible,
+            "cfi-flash" | "pci-host-ecam-generic" | "pci-host-cam-generic"
+        ) {
+            return true;
+        }
+    }
+    let mut ancestor = node.parent_index();
+    let mut depth = 0usize;
+    while let Some(index) = ancestor {
+        if depth > 16 {
+            break;
+        }
+        let parent = match fdt.node(index) {
+            Some(parent) => parent,
+            None => break,
+        };
+        let parent_name = parent.name();
+        if parent_name.starts_with("reserved-memory")
+            || parent_name.starts_with("cpus")
+            || parent_name == "chosen"
+        {
+            return true;
+        }
+        ancestor = parent.parent_index();
+        depth += 1;
+    }
+    false
+}
+
+fn overlaps_ram(context: &BootContext, base: usize, len: usize) -> bool {
+    let end = match base.checked_add(len) {
+        Some(end) => end,
+        None => return true,
+    };
+    for region in context.memory_map.regions() {
+        let region_end = region.base.saturating_add(region.len);
+        if base < region_end && end > region.base {
+            return true;
+        }
+    }
+    false
+}
+
+fn align_down(value: usize) -> usize {
+    value & !(FRAME_SIZE - 1)
+}
+
+fn align_up(value: usize) -> Result<usize, MmError> {
+    value
+        .checked_add(FRAME_SIZE - 1)
+        .map(|value| value & !(FRAME_SIZE - 1))
+        .ok_or(MmError::InvalidKernelLayout)
+}
+
+fn align_up_checked(value: usize) -> Option<usize> {
+    value
+        .checked_add(FRAME_SIZE - 1)
+        .map(|value| value & !(FRAME_SIZE - 1))
+}
+
+#[cfg(target_arch = "aarch64")]
+fn activate_aarch64(root: usize) -> Protections {
+    crate::arch::without_interrupts(|| {
+        crate::arch::aarch64::activate_final_page_tables(root as u64);
+        frame::GLOBAL.set_direct_map_base(DIRECT_MAP_BASE);
+        MMU_ACTIVE.store(true, Ordering::Release);
+        ROOT_PHYSICAL.store(root, Ordering::Release);
+    });
+    let mut sctlr = crate::arch::aarch64::read_sctlr_el1();
+    sctlr |= 1 << 19;
+    crate::arch::aarch64::write_sctlr_el1(sctlr);
+    let pan = crate::arch::aarch64::enable_pan_after_boot();
+    let protections = Protections {
+        wxn: true,
+        uxn: true,
+        pxn: true,
+        pan,
+        sum_clear: false,
+        mxr_clear: false,
+        svpbmt: false,
+    };
+    store_protections(protections);
+    protections
+}
+
+#[cfg(target_arch = "riscv64")]
+fn activate_riscv(root: usize, svpbmt: bool) -> Protections {
+    crate::arch::riscv64::clear_sum_mxr();
+    crate::arch::without_interrupts(|| {
+        let satp = (8u64 << 60) | ((root as u64) >> 12);
+        crate::arch::riscv64::write_satp(satp);
+        crate::arch::riscv64::flush_tlb();
+        frame::GLOBAL.set_direct_map_base(DIRECT_MAP_BASE);
+        MMU_ACTIVE.store(true, Ordering::Release);
+        ROOT_PHYSICAL.store(root, Ordering::Release);
+    });
+    let protections = Protections {
+        wxn: true,
+        uxn: false,
+        pxn: false,
+        pan: false,
+        sum_clear: true,
+        mxr_clear: true,
+        svpbmt,
+    };
+    store_protections(protections);
+    protections
+}
+
+fn store_protections(protections: Protections) {
+    let mut bits = 0usize;
+    if protections.wxn {
+        bits |= PROT_WXN;
+    }
+    if protections.uxn {
+        bits |= PROT_UXN;
+    }
+    if protections.pxn {
+        bits |= PROT_PXN;
+    }
+    if protections.pan {
+        bits |= PROT_PAN;
+    }
+    if protections.sum_clear {
+        bits |= PROT_SUM_CLEAR;
+    }
+    if protections.mxr_clear {
+        bits |= PROT_MXR_CLEAR;
+    }
+    if protections.svpbmt {
+        bits |= PROT_SVPBMT;
+    }
+    PROTECTION_BITS.store(bits, Ordering::Release);
+}
+
+pub fn protections() -> Protections {
+    let bits = PROTECTION_BITS.load(Ordering::Acquire);
+    Protections {
+        wxn: bits & PROT_WXN != 0,
+        uxn: bits & PROT_UXN != 0,
+        pxn: bits & PROT_PXN != 0,
+        pan: bits & PROT_PAN != 0,
+        sum_clear: bits & PROT_SUM_CLEAR != 0,
+        mxr_clear: bits & PROT_MXR_CLEAR != 0,
+        svpbmt: bits & PROT_SVPBMT != 0,
+    }
+}
+
+pub(crate) fn memory_address(phys: usize) -> usize {
+    if MMU_ACTIVE.load(Ordering::Acquire) {
+        DIRECT_MAP_BASE.wrapping_add(phys)
+    } else {
+        phys
+    }
+}
+
+pub(crate) fn device_address(phys: usize) -> usize {
+    if MMU_ACTIVE.load(Ordering::Acquire) {
+        DEVICE_MAP_BASE.wrapping_add(phys)
+    } else {
+        phys
+    }
+}
+
+pub fn virtual_page_mapped(address: usize) -> bool {
+    if !MMU_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let root = ROOT_PHYSICAL.load(Ordering::Acquire);
+    if root == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        walk_mapped::<paging::AArch64>(root, address)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        walk_mapped::<paging::RiscV<false>>(root, address)
+    }
+}
+
+fn walk_mapped<A: PageTableArch>(root: usize, address: usize) -> bool {
+    let mut table = root;
+    let mut level = A::ROOT_LEVEL;
+    loop {
+        let index = match A::index(address, level) {
+            Some(index) if index < A::ENTRY_COUNT => index,
+            _ => return false,
+        };
+        let entry_address = match frame::GLOBAL
+            .virtual_address(table)
+            .checked_add(index.saturating_mul(8))
+        {
+            Some(address) => address,
+            None => return false,
+        };
+        // SAFETY: table addresses came from our page-table frames and the
+        // direct map is active.
+        let entry = unsafe { core::ptr::read_volatile(entry_address as *const u64) };
+        if level == A::LEAF_LEVEL {
+            return entry != 0 && A::leaf_address(entry).is_some();
+        }
+        if entry == 0 {
+            return false;
+        }
+        table = match A::table_address(entry) {
+            Some(table) => table,
+            None => return false,
+        };
+        level = match A::child_level(level) {
+            Some(level) => level,
+            None => return false,
+        };
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn detect_riscv_svpbmt(dtb: &[u8]) -> bool {
+    let fdt = match Fdt::parse(dtb) {
+        Ok(fdt) => fdt,
+        Err(_) => return false,
+    };
+    for node in fdt.nodes() {
+        for property in ["riscv,isa-extensions", "riscv,isa"] {
+            if let Some(value) = node.property(property) {
+                let end = value
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .unwrap_or(value.len());
+                if let Some(text) = value.get(..end) {
+                    if text.windows(6).any(|window| window == b"svpbmt") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Deliberately writes to read-only kernel text for the write-xor-execute
+/// self test. The store must raise a permission fault before this returns.
+pub fn selftest_write_text() -> ! {
+    let address = symbol!(__text_start) as *mut u8;
+    // SAFETY: this write is intentionally invalid so the fault handler reports
+    // a permission fault; it is only called by the selftest-wx image.
+    unsafe {
+        core::ptr::write_volatile(address, 0);
+    }
+    crate::console::write(b"selftest: kernel text write did not fault\n");
+    crate::arch::halt();
+}

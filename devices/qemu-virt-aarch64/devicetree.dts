@@ -38,12 +38,20 @@
     };
 
     gic: interrupt-controller@8000000 {
-        compatible = "arm,gic-400";
+        compatible = "arm,gic-v3";
         #interrupt-cells = <3>;
         #address-cells = <0>;
         interrupt-controller;
         reg = <0x0 0x08000000 0x0 0x10000>,
-              <0x0 0x08010000 0x0 0x200000>;
+              <0x0 0x080a0000 0x0 0x0f60000>;
+        #redistributor-regions = <1>;
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupt-parent = <&gic>;
+        interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
+        always-on;
     };
 
     pl011@9000000 {

@@ -8,6 +8,7 @@ members = [
     "class/serial",
     "drivers/serial/pl011",
     "drivers/serial/ns16550",
+    "tools/metadata",
 ]
 # Host-testable crates; the kernel binary only builds for bare-metal targets.
 default-members = [
@@ -15,6 +16,7 @@ default-members = [
     "class/serial",
     "drivers/serial/pl011",
     "drivers/serial/ns16550",
+    "tools/metadata",
 ]
 
 [workspace.package]

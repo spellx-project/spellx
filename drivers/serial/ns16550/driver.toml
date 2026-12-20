@@ -13,4 +13,4 @@ compatible = "ns16550"
 
 [[sources]]
 document = "National Semiconductor PC16550D Universal Asynchronous Receiver/Transmitter with FIFOs datasheet"
-section = "Register descriptions: THR (offset 0) and LSR (offset 5)"
+section = "Register descriptions: RBR, THR, IER, FCR, LCR, MCR and LSR"

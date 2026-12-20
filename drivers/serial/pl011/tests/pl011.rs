@@ -10,6 +10,7 @@ use serial::Serial;
 fn probe_without_mmio_reports_missing_mmio() {
     let resources = Resources {
         mmio: None,
+        mmio2: None,
         irq: Some(fake_irq(33)),
     };
     assert!(matches!(
@@ -23,6 +24,7 @@ fn probe_without_irq_reports_missing_irq() {
     let (mmio, _fake) = fake_mmio(0x1000);
     let resources = Resources {
         mmio: Some(mmio),
+        mmio2: None,
         irq: None,
     };
     assert!(matches!(
@@ -36,6 +38,7 @@ fn probe_keeps_irq_number() -> Result<(), DriverError> {
     let (mmio, _fake) = fake_mmio(0x1000);
     let resources = Resources {
         mmio: Some(mmio),
+        mmio2: None,
         irq: Some(fake_irq(33)),
     };
     let uart = Pl011::probe(resources)?;
@@ -44,11 +47,28 @@ fn probe_keeps_irq_number() -> Result<(), DriverError> {
 }
 
 #[test]
+fn probe_initializes_uart() -> Result<(), DriverError> {
+    let (mmio, fake) = fake_mmio(0x1000);
+    let resources = Resources {
+        mmio: Some(mmio),
+        mmio2: None,
+        irq: Some(fake_irq(33)),
+    };
+    Pl011::probe(resources)?;
+    assert_eq!(fake.read_u32(0x02c), Some(0x70));
+    assert_eq!(fake.read_u32(0x030), Some((1 << 0) | (1 << 8) | (1 << 9)));
+    assert_eq!(fake.read_u32(0x038), Some(0));
+    assert_eq!(fake.read_u32(0x044), Some(0x7ff));
+    Ok(())
+}
+
+#[test]
 fn probe_rejects_too_small_mmio_region() {
-    for len in [0x18, 0x1b] {
+    for len in [0x1c, 0x47] {
         let (mmio, _fake) = fake_mmio(len);
         let resources = Resources {
             mmio: Some(mmio),
+            mmio2: None,
             irq: Some(fake_irq(33)),
         };
         assert!(matches!(
@@ -60,9 +80,10 @@ fn probe_rejects_too_small_mmio_region() {
 
 #[test]
 fn probe_accepts_minimum_mmio_region() -> Result<(), DriverError> {
-    let (mmio, _fake) = fake_mmio(0x1c);
+    let (mmio, _fake) = fake_mmio(0x48);
     let resources = Resources {
         mmio: Some(mmio),
+        mmio2: None,
         irq: Some(fake_irq(33)),
     };
     Pl011::probe(resources)?;
@@ -74,10 +95,43 @@ fn write_sends_bytes_to_data_register() -> Result<(), DriverError> {
     let (mmio, fake) = fake_mmio(0x1000);
     let resources = Resources {
         mmio: Some(mmio),
+        mmio2: None,
         irq: Some(fake_irq(33)),
     };
     let mut uart = Pl011::probe(resources)?;
     assert!(block_on(uart.write(b"Hi")).is_ok());
     assert_eq!(fake.read_u32(0x000), Some(u32::from(b'i')));
+    Ok(())
+}
+
+#[test]
+fn read_returns_available_bytes() -> Result<(), DriverError> {
+    let (mmio, fake) = fake_mmio(0x1000);
+    assert!(fake.write_u32(0x000, u32::from(b'Z')));
+    assert!(fake.write_u32(0x018, 0));
+    let resources = Resources {
+        mmio: Some(mmio),
+        mmio2: None,
+        irq: Some(fake_irq(33)),
+    };
+    let mut uart = Pl011::probe(resources)?;
+    let mut buffer = [0u8; 1];
+    assert_eq!(block_on(uart.read(&mut buffer)), Ok(1));
+    assert_eq!(buffer, *b"Z");
+    assert_eq!(fake.read_u32(0x038), Some(0));
+    Ok(())
+}
+
+#[test]
+fn read_empty_buffer_returns_zero() -> Result<(), DriverError> {
+    let (mmio, _fake) = fake_mmio(0x1000);
+    let resources = Resources {
+        mmio: Some(mmio),
+        mmio2: None,
+        irq: Some(fake_irq(33)),
+    };
+    let mut uart = Pl011::probe(resources)?;
+    let mut buffer = [0u8; 0];
+    assert_eq!(block_on(uart.read(&mut buffer)), Ok(0));
     Ok(())
 }

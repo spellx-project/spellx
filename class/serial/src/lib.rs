@@ -22,4 +22,9 @@ pub trait Serial {
         &'a mut self,
         bytes: &'a [u8],
     ) -> impl core::future::Future<Output = Result<(), SerialError>> + 'a;
+
+    fn read<'a>(
+        &'a mut self,
+        bytes: &'a mut [u8],
+    ) -> impl core::future::Future<Output = Result<usize, SerialError>> + 'a;
 }

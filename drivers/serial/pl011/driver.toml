@@ -13,4 +13,4 @@ compatible = "arm,primecell"
 
 [[sources]]
 document = "ARM PrimeCell UART (PL011) Technical Reference Manual"
-section = "3.3 Programmer's model: UARTDR (0x000) and UARTFR (0x018)"
+section = "3.3 Programmer's model: UARTDR, UARTFR, UARTLCR_H, UARTCR, UARTIMSC, UARTRIS, UARTMIS and UARTICR"

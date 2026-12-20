@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[package]
+name = "framework"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# Bare-metal targets have no std test harness.
+test = false
+
+# Workspace lints forbid unsafe; this crate is the single documented exception.
+[lints.rust]
+warnings = "deny"
+unsafe_code = "allow"

@@ -23,6 +23,19 @@ jobs:
       - uses: actions/checkout@v4
       - run: scripts/check-unsafe.sh
 
+  wording-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check-wording.sh
+
+  quirks-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
+      - run: scripts/check-quirks.sh
+
   clippy:
     runs-on: ubuntu-latest
     strategy:
@@ -93,3 +106,28 @@ jobs:
             fi
           done
       - run: scripts/run-qemu-riscv64.sh
+
+  selftest-aarch64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
+      - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler qemu-system-arm
+      - run: scripts/run-qemu-selftest.sh aarch64
+      - run: scripts/run-qemu-selftest-wx.sh aarch64
+
+  selftest-riscv64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler
+          for pkg in qemu-system-riscv qemu-system-misc; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              sudo apt-get install -y "$pkg"
+            fi
+          done
+      - run: scripts/run-qemu-selftest.sh riscv64
+      - run: scripts/run-qemu-selftest-wx.sh riscv64

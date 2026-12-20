@@ -5,14 +5,23 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel --target riscv64gc-unknown-none-elf --bin spellx
+qemu_bin="qemu-system-riscv64"
+if ! command -v "$qemu_bin" >/dev/null 2>&1; then
+    echo "error: $qemu_bin not found; install QEMU (for example the qemu-system-misc or qemu-system-riscv package)" >&2
+    exit 1
+fi
+
+cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel --target riscv64gc-unknown-none-elf --bin spellx --features qemu-virt-riscv64
 
 kernel="$repo_root/target/riscv64gc-unknown-none-elf/debug/spellx"
 log="$repo_root/target/qemu-riscv64.log"
 mkdir -p "$repo_root/target"
 
+qemu_version="$("$qemu_bin" --version | sed -n '1p')"
+echo "$qemu_version"
+
 status=0
-timeout "${QEMU_TIMEOUT:-5}" qemu-system-riscv64 \
+timeout "${QEMU_TIMEOUT:-5}" "$qemu_bin" \
     -machine virt \
     -cpu rv64 \
     -m 128M \

@@ -5,7 +5,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-cargo build --manifest-path "$repo_root/Cargo.toml" --target aarch64-unknown-none --bin spellx
+cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel --target aarch64-unknown-none --bin spellx
 
 kernel="$repo_root/target/aarch64-unknown-none/debug/spellx"
 log="$repo_root/target/qemu-aarch64.log"

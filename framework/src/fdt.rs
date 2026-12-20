@@ -65,6 +65,8 @@ pub struct Node<'a> {
     props_end: usize,
     addr_cells: u32,
     size_cells: u32,
+    parent_addr_cells: u32,
+    parent_size_cells: u32,
     mmio_base: Option<usize>,
     mmio_len: Option<usize>,
     irq_number: Option<u32>,
@@ -140,6 +142,15 @@ impl<'a> Node<'a> {
         Some(MmioRegion::new(base, len))
     }
 
+    pub fn regions(&self) -> Regions<'a> {
+        Regions {
+            value: self.property("reg").unwrap_or(&[]),
+            addr_cells: self.parent_addr_cells,
+            size_cells: self.parent_size_cells,
+            offset: 0,
+        }
+    }
+
     pub fn irq(&self) -> Option<Irq> {
         self.irq_number.map(Irq::new)
     }
@@ -176,6 +187,53 @@ impl<'a> Iterator for Compatibles<'a> {
                 return Some(value);
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reg {
+    pub base: usize,
+    pub len: usize,
+}
+
+pub struct Regions<'a> {
+    value: &'a [u8],
+    addr_cells: u32,
+    size_cells: u32,
+    offset: usize,
+}
+
+impl<'a> Iterator for Regions<'a> {
+    type Item = Reg;
+
+    fn next(&mut self) -> Option<Reg> {
+        let region = self.parse_next();
+        if region.is_none() {
+            self.offset = self.value.len();
+        }
+        region
+    }
+}
+
+impl<'a> Regions<'a> {
+    fn parse_next(&mut self) -> Option<Reg> {
+        let addr_bytes = usize::try_from(self.addr_cells).ok()?.checked_mul(4)?;
+        let size_bytes = usize::try_from(self.size_cells).ok()?.checked_mul(4)?;
+        let entry_bytes = addr_bytes.checked_add(size_bytes)?;
+        if entry_bytes == 0 {
+            return None;
+        }
+        let next = self.offset.checked_add(entry_bytes)?;
+        if next > self.value.len() {
+            return None;
+        }
+        let size_offset = self.offset.checked_add(addr_bytes)?;
+        let base = read_cells(self.value, self.offset, self.addr_cells)?;
+        let len = read_cells(self.value, size_offset, self.size_cells)?;
+        let base = usize::try_from(base).ok()?;
+        let len = usize::try_from(len).ok()?;
+        self.offset = next;
+        Some(Reg { base, len })
     }
 }
 
@@ -231,6 +289,8 @@ impl<'a> Fdt<'a> {
             props_end: 0,
             addr_cells: 2,
             size_cells: 1,
+            parent_addr_cells: 2,
+            parent_size_cells: 1,
             mmio_base: None,
             mmio_len: None,
             irq_number: None,
@@ -286,6 +346,8 @@ impl<'a> Fdt<'a> {
                         props_end: usize::MAX,
                         addr_cells: 2,
                         size_cells: 1,
+                        parent_addr_cells: 2,
+                        parent_size_cells: 1,
                         mmio_base: None,
                         mmio_len: None,
                         irq_number: None,
@@ -407,17 +469,16 @@ impl<'a> Fdt<'a> {
 }
 
 fn compute_mmio(nodes: &mut [Node<'_>], index: usize) {
-    let reg = match nodes[index].property("reg") {
-        Some(reg) => reg,
-        None => return,
-    };
     let (addr_cells, size_cells) = match nodes[index].parent {
         Some(parent) => (nodes[parent].addr_cells, nodes[parent].size_cells),
         None => (2, 1),
     };
-    if let Some((base, len)) = parse_reg(reg, addr_cells, size_cells) {
-        nodes[index].mmio_base = Some(base);
-        nodes[index].mmio_len = Some(len);
+    nodes[index].parent_addr_cells = addr_cells;
+    nodes[index].parent_size_cells = size_cells;
+    let first = nodes[index].regions().next();
+    if let Some(region) = first {
+        nodes[index].mmio_base = Some(region.base);
+        nodes[index].mmio_len = Some(region.len);
     }
 }
 
@@ -456,13 +517,6 @@ fn find_by_phandle<'a>(nodes: &[Node<'a>], phandle: u32) -> Option<Node<'a>> {
         .iter()
         .copied()
         .find(|node| node.phandle == Some(phandle))
-}
-
-fn parse_reg(value: &[u8], addr_cells: u32, size_cells: u32) -> Option<(usize, usize)> {
-    let addr_bytes = usize::try_from(addr_cells).ok()?.checked_mul(4)?;
-    let base = read_cells(value, 0, addr_cells)?;
-    let len = read_cells(value, addr_bytes, size_cells)?;
-    Some((usize::try_from(base).ok()?, usize::try_from(len).ok()?))
 }
 
 fn read_cells(value: &[u8], offset: usize, cells: u32) -> Option<u64> {

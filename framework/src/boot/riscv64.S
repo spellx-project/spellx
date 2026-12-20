@@ -4,6 +4,8 @@
 .global _start
 
 _start:
+    mv s0, a1
+
     la sp, __stack_top
     la t0, __bss_start
     la t1, __bss_end
@@ -13,6 +15,7 @@ _start:
     addi t0, t0, 8
     j 1b
 2:
+    mv a0, s0
     call spellx_entry
 
 3:

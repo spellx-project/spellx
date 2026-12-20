@@ -7,8 +7,10 @@ use core::task::{Context, Poll};
 use crate::executor::{block_on, yield_now};
 use crate::fdt::{Fdt, FdtError};
 use crate::log::Buffer;
-use crate::probe::{self, DriverEntry};
+use crate::mmio::{MmioError, Register32, Register8};
+use crate::probe::{self, DriverEntry, ProbeOrder};
 use crate::resources::{DriverError, Resources};
+use crate::spin::SpinLock;
 use crate::testing::{fake_irq, fake_mmio};
 
 struct DtbBuilder {
@@ -257,20 +259,78 @@ fn fake_mmio_reads_and_writes_shared_bytes() {
     assert!(!region.is_empty());
     assert_eq!(fake.read_u32(0), Some(0));
 
-    region.write32(4, 0x1234_5678);
+    region.write32(4, 0x1234_5678).unwrap();
     assert_eq!(fake.read_u32(4), Some(0x1234_5678));
     assert_eq!(fake.read_u8(4), Some(0x78));
     assert_eq!(fake.read_u8(7), Some(0x12));
 
     assert!(fake.write_u8(8, 0xab));
-    assert_eq!(region.read8(8), 0xab);
-    region.write8(9, 0xcd);
+    assert_eq!(region.read8(8).unwrap(), 0xab);
+    region.write8(9, 0xcd).unwrap();
     assert_eq!(fake.read_u8(9), Some(0xcd));
 
     assert!(!fake.write_u32(13, 1));
     assert_eq!(fake.read_u32(13), None);
     assert!(!fake.write_u8(16, 1));
     assert_eq!(fake.read_u8(16), None);
+}
+
+#[test]
+fn mmio_rejects_out_of_bounds_and_preserves_memory() {
+    let (region, fake) = fake_mmio(6);
+    region.write32(0, 0xdead_beef).unwrap();
+    region.write8(4, 0x5a).unwrap();
+
+    assert_eq!(region.read8(8), Err(MmioError::OutOfBounds));
+    assert_eq!(region.write8(8, 0xff), Err(MmioError::OutOfBounds));
+    assert_eq!(region.read32(4), Err(MmioError::OutOfBounds));
+    assert_eq!(region.write32(4, 0xffff_ffff), Err(MmioError::OutOfBounds));
+    assert_eq!(region.read8(usize::MAX), Err(MmioError::OutOfBounds));
+    assert_eq!(region.write8(usize::MAX, 1), Err(MmioError::OutOfBounds));
+    assert_eq!(region.read32(usize::MAX - 3), Err(MmioError::OutOfBounds));
+
+    assert_eq!(fake.read_u32(0), Some(0xdead_beef));
+    assert_eq!(fake.read_u8(4), Some(0x5a));
+    assert_eq!(fake.read_u8(5), Some(0));
+}
+
+#[test]
+fn mmio_rejects_misaligned_32bit_accesses() {
+    let (region, fake) = fake_mmio(16);
+    region.write32(0, 0x1122_3344).unwrap();
+
+    assert_eq!(region.read32(1), Err(MmioError::Misaligned));
+    assert_eq!(region.read32(2), Err(MmioError::Misaligned));
+    assert_eq!(region.write32(3, 0xffff_ffff), Err(MmioError::Misaligned));
+    assert_eq!(fake.read_u32(0), Some(0x1122_3344));
+    assert_eq!(fake.read_u8(1), Some(0x33));
+    assert_eq!(fake.read_u8(3), Some(0x11));
+
+    // Byte accesses have alignment 1 and remain valid at any offset.
+    assert_eq!(region.write8(1, 0xaa), Ok(()));
+    assert_eq!(region.read8(1), Ok(0xaa));
+}
+
+#[test]
+fn typed_registers_use_offsets_and_validate() {
+    let (region, fake) = fake_mmio(16);
+    let byte_reg: Register8<3> = Register8::new();
+    let word_reg: Register32<4> = Register32::new();
+
+    assert_eq!(byte_reg.offset(), 3);
+    assert_eq!(word_reg.offset(), 4);
+    assert_eq!(word_reg.validate(&region), Ok(()));
+    assert!(Register32::<12>::new().validate(&region).is_ok());
+    assert_eq!(
+        Register32::<8>::new().validate(&fake_mmio(8).0),
+        Err(MmioError::OutOfBounds)
+    );
+
+    byte_reg.write(&region, 0x7f).unwrap();
+    assert_eq!(byte_reg.read(&region), Ok(0x7f));
+    word_reg.write(&region, 0x0102_0304).unwrap();
+    assert_eq!(word_reg.read(&region), Ok(0x0102_0304));
+    assert_eq!(fake.read_u8(3), Some(0x7f));
 }
 
 #[test]
@@ -305,12 +365,32 @@ fn executor_yields_and_completes() {
 
 #[test]
 fn log_buffer_appends_display_errors() {
-    let mut buffer = Buffer::new();
+    let buffer = Buffer::new();
     assert!(buffer.as_bytes().is_empty());
     buffer.error(DriverError::MissingMmio);
     buffer.error(format_args!("value {}", 5));
     let text = core::str::from_utf8(buffer.as_bytes()).unwrap();
     assert_eq!(text, "missing MMIO resource\nvalue 5\n");
+}
+
+#[test]
+fn log_buffer_truncates_at_capacity() {
+    let buffer = Buffer::new();
+    let long = "x".repeat(2000);
+    buffer.error(&long);
+    assert_eq!(buffer.as_bytes().len(), 1024);
+}
+
+#[test]
+fn spin_lock_guards_mutation_and_try_lock_reports_contention() {
+    let lock = SpinLock::new(7u32);
+    {
+        let mut guard = lock.lock();
+        *guard = 9;
+        assert!(lock.try_lock().is_none());
+    }
+    let guard = lock.try_lock().expect("released lock");
+    assert_eq!(*guard, 9);
 }
 
 struct DummyDriver {
@@ -344,19 +424,116 @@ fn probe_runs_matches_and_logs_failures() {
             probe: probe_fail,
         },
     ];
-    let mut log = Buffer::new();
+    let log = Buffer::new();
     let mut seen = Vec::new();
-    probe::run(
-        &dtb,
-        &["/uart@9000000", "/serial@10000000", "/missing"],
-        &table,
-        &mut log,
-        |driver| seen.push(driver),
-    );
+    let order = [
+        ProbeOrder {
+            path: "/uart@9000000",
+            required: true,
+        },
+        ProbeOrder {
+            path: "/serial@10000000",
+            required: false,
+        },
+        ProbeOrder {
+            path: "/missing",
+            required: false,
+        },
+    ];
+    let failure = probe::run(&dtb, &order, &table, &log, |driver| seen.push(driver));
+    assert_eq!(failure, None);
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].base, 0x0900_0000);
     assert_eq!(seen[0].irq, 33);
     let text = core::str::from_utf8(log.as_bytes()).unwrap();
     assert!(text.contains("missing IRQ resource"));
     assert!(text.contains("node not found"));
+}
+
+#[test]
+fn probe_returns_required_failures_and_keeps_probing() {
+    let dtb = test_dtb();
+    let table = [
+        DriverEntry {
+            compatible: "arm,pl011",
+            probe: probe_ok,
+        },
+        DriverEntry {
+            compatible: "ns16550a",
+            probe: probe_fail,
+        },
+    ];
+    let log = Buffer::new();
+    let mut seen = Vec::new();
+    let order = [
+        ProbeOrder {
+            path: "/missing",
+            required: true,
+        },
+        ProbeOrder {
+            path: "/serial@10000000",
+            required: true,
+        },
+        ProbeOrder {
+            path: "/uart@9000000",
+            required: false,
+        },
+    ];
+    let failure = probe::run(&dtb, &order, &table, &log, |driver| seen.push(driver));
+    assert_eq!(
+        failure,
+        Some(probe::RequiredDeviceFailure { path: "/missing" })
+    );
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].base, 0x0900_0000);
+    let text = core::str::from_utf8(log.as_bytes()).unwrap();
+    assert!(text.contains("node not found"));
+    assert!(text.contains("missing IRQ resource"));
+}
+
+#[test]
+fn probe_required_probe_error_returns_path() {
+    let dtb = test_dtb();
+    let table = [DriverEntry {
+        compatible: "ns16550a",
+        probe: probe_fail,
+    }];
+    let log = Buffer::new();
+    let order = [ProbeOrder {
+        path: "/serial@10000000",
+        required: true,
+    }];
+    let failure = probe::run(&dtb, &order, &table, &log, |_| {});
+    assert_eq!(
+        failure,
+        Some(probe::RequiredDeviceFailure {
+            path: "/serial@10000000"
+        })
+    );
+}
+
+#[test]
+fn probe_optional_failures_return_none() {
+    let dtb = test_dtb();
+    let table = [DriverEntry {
+        compatible: "ns16550a",
+        probe: probe_fail,
+    }];
+    let log = Buffer::new();
+    let order = [
+        ProbeOrder {
+            path: "/missing",
+            required: false,
+        },
+        ProbeOrder {
+            path: "/serial@10000000",
+            required: false,
+        },
+        ProbeOrder {
+            path: "/uart@9000000",
+            required: false,
+        },
+    ];
+    let failure = probe::run(&dtb, &order, &table, &log, |_| {});
+    assert_eq!(failure, None);
 }

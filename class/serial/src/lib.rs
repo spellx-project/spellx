@@ -7,6 +7,13 @@
 pub enum SerialError {
     Unsupported,
     Device,
+    Mmio(framework::MmioError),
+}
+
+impl From<framework::MmioError> for SerialError {
+    fn from(error: framework::MmioError) -> Self {
+        Self::Mmio(error)
+    }
 }
 
 // Hand-written in the shape the IDL code generator will emit.

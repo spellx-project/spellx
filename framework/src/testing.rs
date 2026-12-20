@@ -29,14 +29,19 @@ impl FakeMmio {
     }
 
     pub fn read_u32(&self, offset: usize) -> Option<u32> {
+        let end = offset.checked_add(4)?;
         let memory = self.memory.borrow();
-        let bytes = memory.get(offset..offset.checked_add(4)?)?;
-        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        let bytes = memory.get(offset..end)?;
+        let array: [u8; 4] = bytes.try_into().ok()?;
+        Some(u32::from_le_bytes(array))
     }
 
     pub fn write_u32(&self, offset: usize, value: u32) -> bool {
+        let Some(end) = offset.checked_add(4) else {
+            return false;
+        };
         let mut memory = self.memory.borrow_mut();
-        match memory.get_mut(offset..offset.wrapping_add(4)) {
+        match memory.get_mut(offset..end) {
             Some(bytes) => {
                 bytes.copy_from_slice(&value.to_le_bytes());
                 true

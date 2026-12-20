@@ -4,6 +4,8 @@
 .global _start
 
 _start:
+    mov x19, x0
+
     adrp x0, __stack_top
     add x0, x0, :lo12:__stack_top
     mov sp, x0
@@ -18,6 +20,7 @@ _start:
     str xzr, [x1], #8
     b 1b
 2:
+    mov x0, x19
     bl spellx_entry
 
 3:

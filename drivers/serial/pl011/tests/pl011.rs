@@ -2,7 +2,7 @@
 
 use framework::executor::block_on;
 use framework::testing::{fake_irq, fake_mmio};
-use framework::{DriverError, Resources};
+use framework::{DriverError, MmioError, Resources};
 use pl011::Pl011;
 use serial::Serial;
 
@@ -40,6 +40,32 @@ fn probe_keeps_irq_number() -> Result<(), DriverError> {
     };
     let uart = Pl011::probe(resources)?;
     assert_eq!(uart.irq().number(), 33);
+    Ok(())
+}
+
+#[test]
+fn probe_rejects_too_small_mmio_region() {
+    for len in [0x18, 0x1b] {
+        let (mmio, _fake) = fake_mmio(len);
+        let resources = Resources {
+            mmio: Some(mmio),
+            irq: Some(fake_irq(33)),
+        };
+        assert!(matches!(
+            Pl011::probe(resources),
+            Err(DriverError::Mmio(MmioError::OutOfBounds))
+        ));
+    }
+}
+
+#[test]
+fn probe_accepts_minimum_mmio_region() -> Result<(), DriverError> {
+    let (mmio, _fake) = fake_mmio(0x1c);
+    let resources = Resources {
+        mmio: Some(mmio),
+        irq: Some(fake_irq(33)),
+    };
+    Pl011::probe(resources)?;
     Ok(())
 }
 

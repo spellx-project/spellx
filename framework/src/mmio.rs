@@ -8,6 +8,22 @@ use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(any(test, feature = "test-support"))]
 use core::cell::RefCell;
+use core::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmioError {
+    OutOfBounds,
+    Misaligned,
+}
+
+impl fmt::Display for MmioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfBounds => f.write_str("MMIO access out of bounds"),
+            Self::Misaligned => f.write_str("misaligned MMIO access"),
+        }
+    }
+}
 
 pub struct MmioRegion {
     base: usize,
@@ -33,77 +49,79 @@ impl MmioRegion {
         Self { base, len, memory }
     }
 
-    pub fn read8(&self, offset: usize) -> u8 {
-        self.check_bounds(offset, 1);
+    pub fn read8(&self, offset: usize) -> Result<u8, MmioError> {
+        self.check_access(offset, 1, 1)?;
         #[cfg(any(test, feature = "test-support"))]
         {
-            self.memory
-                .borrow()
-                .get(offset)
-                .copied()
-                .unwrap_or_default()
+            let memory = self.memory.borrow();
+            memory.get(offset).copied().ok_or(MmioError::OutOfBounds)
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
             let address = self.base.wrapping_add(offset) as *const u8;
             // SAFETY: the region was constructed from a validated device tree
-            // register range and is owned by the driver through this handle.
-            unsafe { core::ptr::read_volatile(address) }
+            // register range and check_access verified the offset is in bounds.
+            Ok(unsafe { core::ptr::read_volatile(address) })
         }
     }
 
-    pub fn write8(&self, offset: usize, value: u8) {
-        self.check_bounds(offset, 1);
+    pub fn write8(&self, offset: usize, value: u8) -> Result<(), MmioError> {
+        self.check_access(offset, 1, 1)?;
         #[cfg(any(test, feature = "test-support"))]
         {
-            if let Some(byte) = self.memory.borrow_mut().get_mut(offset) {
-                *byte = value;
-            }
+            let mut memory = self.memory.borrow_mut();
+            let byte = memory.get_mut(offset).ok_or(MmioError::OutOfBounds)?;
+            *byte = value;
+            Ok(())
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
             let address = self.base.wrapping_add(offset) as *mut u8;
             // SAFETY: the region was constructed from a validated device tree
-            // register range and is owned by the driver through this handle.
-            unsafe { core::ptr::write_volatile(address, value) }
+            // register range and check_access verified the offset is in bounds.
+            unsafe { core::ptr::write_volatile(address, value) };
+            Ok(())
         }
     }
 
-    pub fn read32(&self, offset: usize) -> u32 {
-        self.check_bounds(offset, 4);
+    pub fn read32(&self, offset: usize) -> Result<u32, MmioError> {
+        self.check_access(offset, 4, 4)?;
         #[cfg(any(test, feature = "test-support"))]
         {
+            let end = offset.checked_add(4).ok_or(MmioError::OutOfBounds)?;
             let memory = self.memory.borrow();
-            let bytes = match memory.get(offset..offset.wrapping_add(4)) {
-                Some(bytes) => bytes,
-                None => return 0,
-            };
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            let bytes = memory.get(offset..end).ok_or(MmioError::OutOfBounds)?;
+            let array: [u8; 4] = bytes.try_into().map_err(|_| MmioError::OutOfBounds)?;
+            Ok(u32::from_le_bytes(array))
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
             let address = self.base.wrapping_add(offset) as *const u32;
             // SAFETY: the region was constructed from a validated device tree
-            // register range and is owned by the driver through this handle.
-            unsafe { core::ptr::read_volatile(address) }
+            // register range and check_access verified the offset is aligned
+            // and in bounds.
+            Ok(unsafe { core::ptr::read_volatile(address) })
         }
     }
 
-    pub fn write32(&self, offset: usize, value: u32) {
-        self.check_bounds(offset, 4);
+    pub fn write32(&self, offset: usize, value: u32) -> Result<(), MmioError> {
+        self.check_access(offset, 4, 4)?;
         #[cfg(any(test, feature = "test-support"))]
         {
+            let end = offset.checked_add(4).ok_or(MmioError::OutOfBounds)?;
             let mut memory = self.memory.borrow_mut();
-            if let Some(bytes) = memory.get_mut(offset..offset.wrapping_add(4)) {
-                bytes.copy_from_slice(&value.to_le_bytes());
-            }
+            let bytes = memory.get_mut(offset..end).ok_or(MmioError::OutOfBounds)?;
+            bytes.copy_from_slice(&value.to_le_bytes());
+            Ok(())
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
             let address = self.base.wrapping_add(offset) as *mut u32;
             // SAFETY: the region was constructed from a validated device tree
-            // register range and is owned by the driver through this handle.
-            unsafe { core::ptr::write_volatile(address, value) }
+            // register range and check_access verified the offset is aligned
+            // and in bounds.
+            unsafe { core::ptr::write_volatile(address, value) };
+            Ok(())
         }
     }
 
@@ -119,11 +137,74 @@ impl MmioRegion {
         self.len == 0
     }
 
-    fn check_bounds(&self, offset: usize, width: usize) {
-        let in_bounds = match offset.checked_add(width) {
-            Some(end) => end <= self.len && self.base.checked_add(offset).is_some(),
-            None => false,
-        };
-        assert!(in_bounds, "MMIO access outside region");
+    pub(crate) fn check_access(
+        &self,
+        offset: usize,
+        width: usize,
+        alignment: usize,
+    ) -> Result<(), MmioError> {
+        if alignment == 0 || !offset.is_multiple_of(alignment) {
+            return Err(MmioError::Misaligned);
+        }
+        let end = offset.checked_add(width).ok_or(MmioError::OutOfBounds)?;
+        if end > self.len {
+            return Err(MmioError::OutOfBounds);
+        }
+        self.base
+            .checked_add(offset)
+            .and_then(|address| address.checked_add(width))
+            .ok_or(MmioError::OutOfBounds)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Register8<const OFFSET: usize>;
+
+impl<const OFFSET: usize> Register8<OFFSET> {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    pub const fn offset(&self) -> usize {
+        OFFSET
+    }
+
+    pub fn read(&self, region: &MmioRegion) -> Result<u8, MmioError> {
+        region.read8(OFFSET)
+    }
+
+    pub fn write(&self, region: &MmioRegion, value: u8) -> Result<(), MmioError> {
+        region.write8(OFFSET, value)
+    }
+
+    pub fn validate(&self, region: &MmioRegion) -> Result<(), MmioError> {
+        region.check_access(OFFSET, 1, 1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Register32<const OFFSET: usize>;
+
+impl<const OFFSET: usize> Register32<OFFSET> {
+    pub const fn new() -> Self {
+        assert!(OFFSET % 4 == 0, "Register32 offset must be 4-byte aligned");
+        Self
+    }
+
+    pub const fn offset(&self) -> usize {
+        OFFSET
+    }
+
+    pub fn read(&self, region: &MmioRegion) -> Result<u32, MmioError> {
+        region.read32(OFFSET)
+    }
+
+    pub fn write(&self, region: &MmioRegion, value: u32) -> Result<(), MmioError> {
+        region.write32(OFFSET, value)
+    }
+
+    pub fn validate(&self, region: &MmioRegion) -> Result<(), MmioError> {
+        region.check_access(OFFSET, 4, 4)
     }
 }

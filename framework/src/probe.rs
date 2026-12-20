@@ -17,45 +17,71 @@ impl<D> Clone for DriverEntry<D> {
 
 impl<D> Copy for DriverEntry<D> {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeOrder {
+    pub path: &'static str,
+    pub required: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequiredDeviceFailure {
+    pub path: &'static str,
+}
+
 pub fn run<D>(
     dtb: &[u8],
-    order: &[&str],
+    order: &[ProbeOrder],
     table: &[DriverEntry<D>],
-    log: &mut Buffer,
+    log: &Buffer,
     mut sink: impl FnMut(D),
-) {
+) -> Option<RequiredDeviceFailure> {
     let fdt = match Fdt::parse(dtb) {
         Ok(fdt) => fdt,
         Err(error) => {
             log.error(format_args!("fdt parse failed: {error}"));
-            return;
+            return None;
         }
     };
 
-    for path in order {
+    let mut first_required_failure = None;
+    for entry in order {
+        let path = entry.path;
+        let record_failure = |failure: &mut Option<RequiredDeviceFailure>| {
+            if entry.required && failure.is_none() {
+                *failure = Some(RequiredDeviceFailure { path });
+            }
+        };
+
         let node = match fdt.find_by_path(path) {
             Some(node) => node,
             None => {
                 log.error(format_args!("probe {path}: node not found"));
+                record_failure(&mut first_required_failure);
                 continue;
             }
         };
 
-        let mut entry = None;
+        let mut driver = None;
         for compatible in node.compatibles() {
             if let Some(candidate) = table.iter().find(|entry| entry.compatible == compatible) {
-                entry = Some(*candidate);
+                driver = Some(*candidate);
                 break;
             }
         }
-        let Some(entry) = entry else {
+        let Some(driver) = driver else {
             log.error(format_args!("probe {path}: no matching driver"));
+            record_failure(&mut first_required_failure);
             continue;
         };
 
-        match (entry.probe)(node.resources()) {
+        match (driver.probe)(node.resources()) {
             Ok(driver) => sink(driver),
-            Err(error) => log.error(format_args!("probe {path}: {error}")),
+            Err(error) => {
+                log.error(format_args!("probe {path}: {error}"));
+                record_failure(&mut first_required_failure);
+            }
         }
     }
+
+    first_required_failure
 }

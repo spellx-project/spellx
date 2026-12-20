@@ -3,11 +3,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use framework::{DriverError, Irq, MmioRegion, Resources};
+use framework::{DriverError, Irq, MmioRegion, Register8, Resources};
 use serial::{Serial, SerialError};
 
-const THR: usize = 0x0;
-const LSR: usize = 0x5;
+const THR: Register8<0x0> = Register8::new();
+const LSR: Register8<0x5> = Register8::new();
 const THRE: u8 = 1 << 5;
 
 pub struct Ns16550 {
@@ -25,6 +25,8 @@ impl Ns16550 {
             Some(irq) => irq,
             None => return Err(DriverError::MissingIrq),
         };
+        THR.validate(&mmio)?;
+        LSR.validate(&mmio)?;
         Ok(Self { mmio, irq })
     }
 
@@ -37,10 +39,10 @@ impl Serial for Ns16550 {
     async fn write<'a>(&'a mut self, bytes: &'a [u8]) -> Result<(), SerialError> {
         for &byte in bytes {
             // Interrupts are not wired yet, so transmit readiness is polled.
-            while self.mmio.read8(LSR) & THRE == 0 {
+            while LSR.read(&self.mmio)? & THRE == 0 {
                 core::hint::spin_loop();
             }
-            self.mmio.write8(THR, byte);
+            THR.write(&self.mmio, byte)?;
         }
         Ok(())
     }

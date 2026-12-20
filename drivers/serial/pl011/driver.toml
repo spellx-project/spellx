@@ -2,9 +2,14 @@
 
 name = "pl011"
 class = "serial"
-compatibles = ["arm,pl011", "arm,primecell"]
 resources = ["mmio", "irq"]
 status = "supported"
+
+[[match]]
+compatible = "arm,pl011"
+
+[[match]]
+compatible = "arm,primecell"
 
 [[sources]]
 document = "ARM PrimeCell UART (PL011) Technical Reference Manual"

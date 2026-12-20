@@ -2,7 +2,7 @@
 
 use framework::executor::block_on;
 use framework::testing::{fake_irq, fake_mmio};
-use framework::{DriverError, Resources};
+use framework::{DriverError, MmioError, Resources};
 use ns16550::Ns16550;
 use serial::Serial;
 
@@ -40,6 +40,30 @@ fn probe_keeps_irq_number() -> Result<(), DriverError> {
     };
     let uart = Ns16550::probe(resources)?;
     assert_eq!(uart.irq().number(), 10);
+    Ok(())
+}
+
+#[test]
+fn probe_rejects_too_small_mmio_region() {
+    let (mmio, _fake) = fake_mmio(0x5);
+    let resources = Resources {
+        mmio: Some(mmio),
+        irq: Some(fake_irq(10)),
+    };
+    assert!(matches!(
+        Ns16550::probe(resources),
+        Err(DriverError::Mmio(MmioError::OutOfBounds))
+    ));
+}
+
+#[test]
+fn probe_accepts_minimum_mmio_region() -> Result<(), DriverError> {
+    let (mmio, _fake) = fake_mmio(0x6);
+    let resources = Resources {
+        mmio: Some(mmio),
+        irq: Some(fake_irq(10)),
+    };
+    Ns16550::probe(resources)?;
     Ok(())
 }
 

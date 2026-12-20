@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use core::fmt;
+
+use crate::fdt::{Fdt, Node};
+use crate::mmio::{MmioError, MmioRegion};
+
+pub const PERSISTENT_RAM_SIG: u32 = 0x4347_4244;
+pub const BUFFER_HEADER_LEN: usize = 12;
+pub const RECORD_HEADER: &[u8] = b"====0.000000-D\n";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PstoreError {
+    InvalidRegion,
+    BufferTooSmall,
+    Mmio(MmioError),
+}
+
+impl fmt::Display for PstoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidRegion => "invalid persistent RAM region",
+            Self::BufferTooSmall => "persistent RAM buffer too small",
+            Self::Mmio(_) => "persistent RAM MMIO error",
+        })
+    }
+}
+
+impl From<MmioError> for PstoreError {
+    fn from(error: MmioError) -> Self {
+        Self::Mmio(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RamoopsRegion {
+    pub base: usize,
+    pub len: usize,
+    pub record_size: usize,
+}
+
+impl RamoopsRegion {
+    pub fn from_fdt(fdt: &Fdt<'_>) -> Option<Self> {
+        let node = fdt.nodes().iter().copied().find(|node| {
+            node.compatibles().any(|compatible| compatible == "ramoops")
+                && is_reserved_memory_child(fdt, *node)
+        })?;
+
+        let record_size = usize::try_from(node.u32_property("record-size")?).ok()?;
+        let region = node.regions().next()?;
+        if record_size <= BUFFER_HEADER_LEN || record_size > region.len {
+            return None;
+        }
+
+        Some(Self {
+            base: region.base,
+            len: region.len,
+            record_size,
+        })
+    }
+
+    pub fn write_panic_record(
+        &self,
+        panic_text: &[u8],
+        log_bytes: &[u8],
+    ) -> Result<(), PstoreError> {
+        if self.record_size <= BUFFER_HEADER_LEN || self.record_size > self.len {
+            return Err(PstoreError::InvalidRegion);
+        }
+
+        let buffer_size = self
+            .record_size
+            .checked_sub(BUFFER_HEADER_LEN)
+            .ok_or(PstoreError::InvalidRegion)?;
+        let payload_len = payload_length(buffer_size, panic_text.len(), log_bytes.len())?;
+        let start = payload_len % buffer_size;
+        let size = payload_len;
+
+        let region = MmioRegion::new(self.base, self.len);
+        write_u32_mmio(&region, 0, PERSISTENT_RAM_SIG)?;
+        write_u32_mmio(
+            &region,
+            4,
+            u32::try_from(start).map_err(|_| PstoreError::InvalidRegion)?,
+        )?;
+        write_u32_mmio(
+            &region,
+            8,
+            u32::try_from(size).map_err(|_| PstoreError::InvalidRegion)?,
+        )?;
+
+        let mut offset = BUFFER_HEADER_LEN;
+        let mut remaining = payload_len;
+        for segment in [RECORD_HEADER, panic_text, log_bytes] {
+            if remaining == 0 {
+                break;
+            }
+            let take = segment.len().min(remaining);
+            let source = segment.get(..take).ok_or(PstoreError::InvalidRegion)?;
+            for &byte in source {
+                region.write8(offset, byte)?;
+                offset = offset.checked_add(1).ok_or(PstoreError::InvalidRegion)?;
+            }
+            remaining -= take;
+        }
+
+        while offset < self.record_size {
+            region.write8(offset, 0)?;
+            offset = offset.checked_add(1).ok_or(PstoreError::InvalidRegion)?;
+        }
+
+        Ok(())
+    }
+}
+
+pub fn encode_record(
+    dest: &mut [u8],
+    record_size: usize,
+    panic_text: &[u8],
+    log_bytes: &[u8],
+) -> Result<usize, PstoreError> {
+    if record_size <= BUFFER_HEADER_LEN {
+        return Err(PstoreError::BufferTooSmall);
+    }
+    if dest.len() < record_size {
+        return Err(PstoreError::BufferTooSmall);
+    }
+    let buffer_size = record_size
+        .checked_sub(BUFFER_HEADER_LEN)
+        .ok_or(PstoreError::BufferTooSmall)?;
+    let payload_len = payload_length(buffer_size, panic_text.len(), log_bytes.len())?;
+    let start = payload_len % buffer_size;
+    let size = payload_len;
+
+    write_u32_le(dest, 0, PERSISTENT_RAM_SIG)?;
+    write_u32_le(
+        dest,
+        4,
+        u32::try_from(start).map_err(|_| PstoreError::InvalidRegion)?,
+    )?;
+    write_u32_le(
+        dest,
+        8,
+        u32::try_from(size).map_err(|_| PstoreError::InvalidRegion)?,
+    )?;
+
+    let mut written = 0usize;
+    for segment in [RECORD_HEADER, panic_text, log_bytes] {
+        if written >= payload_len {
+            break;
+        }
+        let remaining = payload_len - written;
+        let take = segment.len().min(remaining);
+        let source = segment.get(..take).ok_or(PstoreError::InvalidRegion)?;
+        let start_offset = BUFFER_HEADER_LEN
+            .checked_add(written)
+            .ok_or(PstoreError::InvalidRegion)?;
+        let end_offset = start_offset
+            .checked_add(take)
+            .ok_or(PstoreError::InvalidRegion)?;
+        let target = dest
+            .get_mut(start_offset..end_offset)
+            .ok_or(PstoreError::InvalidRegion)?;
+        target.copy_from_slice(source);
+        written = written
+            .checked_add(take)
+            .ok_or(PstoreError::InvalidRegion)?;
+    }
+
+    let clear_start = BUFFER_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or(PstoreError::InvalidRegion)?;
+    if let Some(remainder) = dest.get_mut(clear_start..record_size) {
+        remainder.fill(0);
+    }
+
+    Ok(payload_len)
+}
+
+fn payload_length(
+    buffer_size: usize,
+    panic_len: usize,
+    log_len: usize,
+) -> Result<usize, PstoreError> {
+    let total = RECORD_HEADER
+        .len()
+        .checked_add(panic_len)
+        .ok_or(PstoreError::BufferTooSmall)?
+        .checked_add(log_len)
+        .ok_or(PstoreError::BufferTooSmall)?;
+    Ok(total.min(buffer_size))
+}
+
+fn write_u32_le(dest: &mut [u8], offset: usize, value: u32) -> Result<(), PstoreError> {
+    let end = offset.checked_add(4).ok_or(PstoreError::InvalidRegion)?;
+    let slot = dest
+        .get_mut(offset..end)
+        .ok_or(PstoreError::InvalidRegion)?;
+    slot.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn write_u32_mmio(region: &MmioRegion, offset: usize, value: u32) -> Result<(), PstoreError> {
+    for (index, byte) in value.to_le_bytes().into_iter().enumerate() {
+        let target = offset
+            .checked_add(index)
+            .ok_or(PstoreError::InvalidRegion)?;
+        region.write8(target, byte)?;
+    }
+    Ok(())
+}
+
+fn is_reserved_memory_child(fdt: &Fdt<'_>, node: Node<'_>) -> bool {
+    let parent_index = match node.parent_index() {
+        Some(index) => index,
+        None => return false,
+    };
+    match fdt.node(parent_index) {
+        Some(parent) => parent.name().starts_with("reserved-memory"),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DtbBuilder {
+        strings: Vec<u8>,
+        struct_block: Vec<u8>,
+    }
+
+    impl DtbBuilder {
+        fn new() -> Self {
+            Self {
+                strings: Vec::new(),
+                struct_block: Vec::new(),
+            }
+        }
+
+        fn push_u32(&mut self, value: u32) {
+            self.struct_block.extend_from_slice(&value.to_be_bytes());
+        }
+
+        fn align(&mut self) {
+            while self.struct_block.len() % 4 != 0 {
+                self.struct_block.push(0);
+            }
+        }
+
+        fn add_string(&mut self, name: &str) -> u32 {
+            let offset = self.strings.len() as u32;
+            self.strings.extend_from_slice(name.as_bytes());
+            self.strings.push(0);
+            offset
+        }
+
+        fn begin_node(&mut self, name: &str) {
+            self.push_u32(1);
+            self.struct_block.extend_from_slice(name.as_bytes());
+            self.struct_block.push(0);
+            self.align();
+        }
+
+        fn end_node(&mut self) {
+            self.push_u32(2);
+        }
+
+        fn prop(&mut self, name: &str, value: &[u8]) {
+            self.push_u32(3);
+            self.push_u32(value.len() as u32);
+            let nameoff = self.add_string(name);
+            self.push_u32(nameoff);
+            self.struct_block.extend_from_slice(value);
+            self.align();
+        }
+
+        fn end(&mut self) {
+            self.push_u32(9);
+        }
+
+        fn finish(self) -> Vec<u8> {
+            let off_struct = 40u32;
+            let size_struct = self.struct_block.len() as u32;
+            let off_strings = off_struct + size_struct;
+            let size_strings = self.strings.len() as u32;
+            let totalsize = off_strings + size_strings;
+
+            let mut dtb = Vec::new();
+            for word in [
+                0xd00d_feedu32,
+                totalsize,
+                off_struct,
+                off_strings,
+                40,
+                17,
+                16,
+                0,
+                size_strings,
+                size_struct,
+            ] {
+                dtb.extend_from_slice(&word.to_be_bytes());
+            }
+            dtb.extend_from_slice(&self.struct_block);
+            dtb.extend_from_slice(&self.strings);
+            dtb
+        }
+    }
+
+    fn cells(values: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn cstr(value: &str) -> Vec<u8> {
+        let mut bytes = value.as_bytes().to_vec();
+        bytes.push(0);
+        bytes
+    }
+
+    fn ramoops_dtb(record_size: u32, region_len: usize) -> Vec<u8> {
+        let mut builder = DtbBuilder::new();
+        builder.begin_node("");
+        builder.prop("#address-cells", &cells(&[2]));
+        builder.prop("#size-cells", &cells(&[2]));
+
+        builder.begin_node("reserved-memory");
+        builder.prop("#address-cells", &cells(&[2]));
+        builder.prop("#size-cells", &cells(&[2]));
+        builder.begin_node("ramoops@a0000");
+        builder.prop("compatible", &cstr("ramoops"));
+        builder.prop("record-size", &cells(&[record_size]));
+        builder.prop(
+            "reg",
+            &cells(&[0, 0x000a_0000, 0, u32::try_from(region_len).unwrap()]),
+        );
+        builder.end_node();
+        builder.end_node();
+
+        builder.end_node();
+        builder.end();
+        builder.finish()
+    }
+
+    fn u32_at(dest: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(dest[offset..offset + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn encode_record_writes_header_and_payload() {
+        let mut dest = [0xaa; 64];
+        let payload_len = encode_record(&mut dest, 64, b"panic", b"log").unwrap();
+        let expected_payload = RECORD_HEADER.len() + 5 + 3;
+
+        assert_eq!(payload_len, expected_payload);
+        assert_eq!(u32_at(&dest, 0), PERSISTENT_RAM_SIG);
+        assert_eq!(u32_at(&dest, 4), expected_payload as u32);
+        assert_eq!(u32_at(&dest, 8), expected_payload as u32);
+        assert_eq!(&dest[12..12 + RECORD_HEADER.len()], RECORD_HEADER);
+        let panic_start = 12 + RECORD_HEADER.len();
+        assert_eq!(&dest[panic_start..panic_start + 5], b"panic");
+        assert_eq!(&dest[panic_start + 5..panic_start + 8], b"log");
+        assert!(dest[panic_start + 8..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn encode_record_truncates_and_wraps_start_to_zero() {
+        let record_size = BUFFER_HEADER_LEN + 20;
+        let mut dest = [0xaa; 32];
+        let payload_len =
+            encode_record(&mut dest, record_size, b"0123456789", b"abcdefghij").unwrap();
+
+        assert_eq!(payload_len, 20);
+        assert_eq!(u32_at(&dest, 0), PERSISTENT_RAM_SIG);
+        assert_eq!(u32_at(&dest, 4), 0);
+        assert_eq!(u32_at(&dest, 8), 20);
+        assert_eq!(&dest[12..12 + RECORD_HEADER.len()], RECORD_HEADER);
+        assert_eq!(&dest[12 + RECORD_HEADER.len()..32], b"01234");
+    }
+
+    #[test]
+    fn encode_record_rejects_small_buffers() {
+        let mut dest = [0u8; 16];
+        assert_eq!(
+            encode_record(&mut dest, BUFFER_HEADER_LEN, b"panic", b"log"),
+            Err(PstoreError::BufferTooSmall)
+        );
+        assert_eq!(
+            encode_record(&mut dest, 32, b"panic", b"log"),
+            Err(PstoreError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn from_fdt_parses_reserved_memory_ramoops() {
+        let dtb = ramoops_dtb(0x1000, 0x10000);
+        let fdt = Fdt::parse(&dtb).unwrap();
+        let region = RamoopsRegion::from_fdt(&fdt).unwrap();
+        assert_eq!(
+            region,
+            RamoopsRegion {
+                base: 0x000a_0000,
+                len: 0x10000,
+                record_size: 0x1000,
+            }
+        );
+    }
+
+    #[test]
+    fn from_fdt_rejects_invalid_record_size() {
+        let small = ramoops_dtb(BUFFER_HEADER_LEN as u32, 0x10000);
+        let fdt = Fdt::parse(&small).unwrap();
+        assert_eq!(RamoopsRegion::from_fdt(&fdt), None);
+
+        let too_large = ramoops_dtb(0x10000, 0x1000);
+        let fdt = Fdt::parse(&too_large).unwrap();
+        assert_eq!(RamoopsRegion::from_fdt(&fdt), None);
+    }
+}

@@ -15,7 +15,8 @@ compile_error!("framework supports only aarch64 and riscv64 on bare metal");
 extern crate alloc;
 
 pub mod arch;
-mod boot;
+pub mod boot;
+pub mod console;
 pub mod executor;
 pub mod fdt;
 pub mod irq;
@@ -24,13 +25,19 @@ pub mod mmio;
 #[cfg(target_os = "none")]
 mod panic;
 pub mod probe;
+pub mod pstore;
 pub mod resources;
+pub mod spin;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
 #[cfg(test)]
 mod tests;
 
+#[doc(hidden)]
+pub use boot::start as __entry_start;
+pub use boot::{BootContext, BootSource, DtbSource, MemoryMap, MemoryRegion};
 pub use irq::Irq;
-pub use mmio::MmioRegion;
+pub use log::Buffer;
+pub use mmio::{MmioError, MmioRegion, Register32, Register8};
 pub use resources::{DriverError, Resources};

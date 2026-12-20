@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+name = "ns16550"
+class = "serial"
+compatibles = ["ns16550a", "ns16550"]
+resources = ["mmio", "irq"]
+status = "supported"
+
+[[sources]]
+document = "National Semiconductor PC16550D Universal Asynchronous Receiver/Transmitter with FIFOs datasheet"
+section = "Register descriptions: THR (offset 0) and LSR (offset 5)"

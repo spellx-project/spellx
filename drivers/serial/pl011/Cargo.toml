@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[package]
+name = "pl011"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+framework = { path = "../../../framework" }
+serial = { path = "../../../class/serial" }
+
+[dev-dependencies]
+framework = { path = "../../../framework", features = ["test-support"] }
+
+[lints]
+workspace = true

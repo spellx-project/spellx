@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use framework::executor::block_on;
+use framework::testing::{fake_irq, fake_mmio};
+use framework::{DriverError, Resources};
+use ns16550::Ns16550;
+use serial::Serial;
+
+#[test]
+fn probe_without_mmio_reports_missing_mmio() {
+    let resources = Resources {
+        mmio: None,
+        irq: Some(fake_irq(10)),
+    };
+    assert!(matches!(
+        Ns16550::probe(resources),
+        Err(DriverError::MissingMmio)
+    ));
+}
+
+#[test]
+fn probe_without_irq_reports_missing_irq() {
+    let (mmio, _fake) = fake_mmio(0x100);
+    let resources = Resources {
+        mmio: Some(mmio),
+        irq: None,
+    };
+    assert!(matches!(
+        Ns16550::probe(resources),
+        Err(DriverError::MissingIrq)
+    ));
+}
+
+#[test]
+fn probe_keeps_irq_number() -> Result<(), DriverError> {
+    let (mmio, _fake) = fake_mmio(0x100);
+    let resources = Resources {
+        mmio: Some(mmio),
+        irq: Some(fake_irq(10)),
+    };
+    let uart = Ns16550::probe(resources)?;
+    assert_eq!(uart.irq().number(), 10);
+    Ok(())
+}
+
+#[test]
+fn write_sends_bytes_to_holding_register() -> Result<(), DriverError> {
+    let (mmio, fake) = fake_mmio(0x100);
+    assert!(fake.write_u8(0x5, 0x20));
+    let resources = Resources {
+        mmio: Some(mmio),
+        irq: Some(fake_irq(10)),
+    };
+    let mut uart = Ns16550::probe(resources)?;
+    assert!(block_on(uart.write(b"Hi")).is_ok());
+    assert_eq!(fake.read_u8(0x0), Some(b'i'));
+    Ok(())
+}

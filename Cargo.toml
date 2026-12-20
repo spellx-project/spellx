@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[workspace]
+resolver = "2"
+members = ["framework", "kernel"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+repository = "https://github.com/spellx-project/spellx"
+
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_code = "forbid"
+
+# The bare-metal kernel has no unwinding runtime.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

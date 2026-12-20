@@ -2,7 +2,20 @@
 
 [workspace]
 resolver = "2"
-members = ["framework", "kernel"]
+members = [
+    "framework",
+    "kernel",
+    "class/serial",
+    "drivers/serial/pl011",
+    "drivers/serial/ns16550",
+]
+# Host-testable crates; the kernel binary only builds for bare-metal targets.
+default-members = [
+    "framework",
+    "class/serial",
+    "drivers/serial/pl011",
+    "drivers/serial/ns16550",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +26,12 @@ repository = "https://github.com/spellx-project/spellx"
 [workspace.lints.rust]
 warnings = "deny"
 unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
 
 # The bare-metal kernel has no unwinding runtime.
 [profile.dev]

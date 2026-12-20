@@ -4,18 +4,21 @@ SpellX is in early development. Design feedback and questions are welcome as iss
 
 ## Building
 
-Install the toolchain pinned in `rust-toolchain.toml`, then:
+Install the toolchain pinned in `rust-toolchain.toml` and `dtc` (the `device-tree-compiler`
+package), then:
 
 ```sh
-cargo build --target aarch64-unknown-none
-cargo build --target riscv64gc-unknown-none-elf
+cargo build --workspace --target aarch64-unknown-none
+cargo build --workspace --target riscv64gc-unknown-none-elf
 ```
 
 Before sending a change, run:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --lib --bins --target aarch64-unknown-none
+cargo clippy --workspace --lib --bins --target riscv64gc-unknown-none-elf
+cargo test --workspace --exclude spellx-kernel
 ```
 
 ## Code rules

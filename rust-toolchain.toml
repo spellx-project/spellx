@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 [toolchain]
-channel = "nightly"
+channel = "nightly-2026-12-19"
 components = ["rust-src", "llvm-tools", "rustfmt", "clippy"]
 targets = ["aarch64-unknown-none", "riscv64gc-unknown-none-elf"]
 profile = "minimal"

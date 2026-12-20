@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "riscv-virtio";
+
+    chosen {
+        stdout-path = "/soc/serial@10000000";
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <10000000>;
+
+        cpu@0 {
+            device_type = "cpu";
+            reg = <0>;
+            compatible = "riscv";
+            riscv,isa = "rv64imac";
+            status = "okay";
+        };
+    };
+
+    plic: plic@c000000 {
+        compatible = "sifive,plic-1.0.0", "riscv,plic0";
+        #interrupt-cells = <1>;
+        #address-cells = <0>;
+        interrupt-controller;
+        reg = <0x0 0x0c000000 0x0 0x4000000>;
+    };
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        serial@10000000 {
+            compatible = "ns16550a";
+            reg = <0x0 0x10000000 0x0 0x100>;
+            interrupt-parent = <&plic>;
+            interrupts = <10>;
+            clock-frequency = <10000000>;
+        };
+    };
+};

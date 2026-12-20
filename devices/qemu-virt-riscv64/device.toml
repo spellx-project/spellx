@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+name = "qemu-virt-riscv64"
+architecture = "riscv64"
+devicetree = "devicetree.dts"
+disabled_drivers = []
+
+[overrides]

@@ -16,6 +16,12 @@ bench = false
 
 [dependencies]
 framework = { path = "../framework" }
+serial = { path = "../class/serial" }
+pl011 = { path = "../drivers/serial/pl011" }
+ns16550 = { path = "../drivers/serial/ns16550" }
+
+[build-dependencies]
+framework = { path = "../framework" }
 
 [lints]
 workspace = true

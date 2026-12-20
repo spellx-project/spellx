@@ -8,8 +8,31 @@ name = "framework"
 version = "0.1.0"
 
 [[package]]
+name = "ns16550"
+version = "0.1.0"
+dependencies = [
+ "framework",
+ "serial",
+]
+
+[[package]]
+name = "pl011"
+version = "0.1.0"
+dependencies = [
+ "framework",
+ "serial",
+]
+
+[[package]]
+name = "serial"
+version = "0.1.0"
+
+[[package]]
 name = "spellx-kernel"
 version = "0.1.0"
 dependencies = [
  "framework",
+ "ns16550",
+ "pl011",
+ "serial",
 ]

@@ -6,3 +6,6 @@ devicetree = "devicetree.dts"
 disabled_drivers = []
 
 [overrides]
+
+[required]
+console = "/pl011@9000000"

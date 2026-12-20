@@ -6,3 +6,6 @@ devicetree = "devicetree.dts"
 disabled_drivers = []
 
 [overrides]
+
+[required]
+console = "/soc/serial@10000000"

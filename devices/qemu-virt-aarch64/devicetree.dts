@@ -7,8 +7,28 @@
     #size-cells = <2>;
     compatible = "linux,dummy-virt";
 
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0x0 0x40000000 0x0 0x08000000>;
+    };
+
     chosen {
         stdout-path = "/pl011@9000000";
+        bootargs = "console=ttyAMA0";
+        spellx,boot-source = "qemu";
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        ramoops@44000000 {
+            compatible = "ramoops";
+            reg = <0x0 0x44000000 0x0 0x10000>;
+            record-size = <0x4000>;
+            console-size = <0x4000>;
+        };
     };
 
     fixed_clock: fixed-clock {

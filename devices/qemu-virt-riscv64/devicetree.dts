@@ -7,8 +7,28 @@
     #size-cells = <2>;
     compatible = "riscv-virtio";
 
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x08000000>;
+    };
+
     chosen {
         stdout-path = "/soc/serial@10000000";
+        bootargs = "console=ttyS0";
+        spellx,boot-source = "qemu";
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        ramoops@84000000 {
+            compatible = "ramoops";
+            reg = <0x0 0x84000000 0x0 0x10000>;
+            record-size = <0x4000>;
+            console-size = <0x4000>;
+        };
     };
 
     cpus {

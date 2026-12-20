@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 use crate::arch;
-use crate::console;
 
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 #[panic_handler]
-fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    console::write_fmt(format_args!("\nSpellX panicked: {info}\n"));
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     arch::halt()
 }

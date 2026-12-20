@@ -15,8 +15,8 @@ macro_rules! entry {
     };
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
 core::arch::global_asm!(include_str!("boot/aarch64.S"));
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
 core::arch::global_asm!(include_str!("boot/riscv64.S"));

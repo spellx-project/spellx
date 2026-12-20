@@ -7,9 +7,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[lib]
-# Bare-metal targets have no std test harness.
-test = false
+[features]
+test-support = []
 
 # Workspace lints forbid unsafe; this crate is the single documented exception.
 [lints.rust]

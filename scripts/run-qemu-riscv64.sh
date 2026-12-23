@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 
 qemu_bin="qemu-system-riscv64"
 if ! command -v "$qemu_bin" >/dev/null 2>&1; then
@@ -11,7 +11,7 @@ if ! command -v "$qemu_bin" >/dev/null 2>&1; then
     exit 1
 fi
 
-cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel --target riscv64gc-unknown-none-elf --bin spellx --features qemu-virt-riscv64
+cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel --target riscv64gc-unknown-none-elf --bin spellx --features qemu-virt-riscv64
 
 kernel="$repo_root/target/riscv64gc-unknown-none-elf/debug/spellx"
 log="$repo_root/target/qemu-riscv64.log"

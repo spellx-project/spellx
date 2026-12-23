@@ -9,7 +9,7 @@ if [[ $# -ne 1 ]]; then
 fi
 
 arch="$1"
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 
 case "$arch" in
     aarch64)
@@ -37,7 +37,7 @@ if ! command -v "$qemu_bin" >/dev/null 2>&1; then
     exit 1
 fi
 
-cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
+cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
     --target "$target" --bin spellx --features "$features,selftest-wx"
 
 kernel="$repo_root/target/$target/debug/spellx"

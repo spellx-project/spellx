@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 allowlist_file="$repo_root/ci/unsafe-allowlist"
 
 if [[ ! -f "$allowlist_file" ]]; then

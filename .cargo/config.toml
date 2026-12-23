@@ -2,3 +2,7 @@
 
 # No default build target is set here. Host unit tests run on the host
 # toolchain, while kernel builds select a bare-metal target explicitly.
+
+[build]
+rustc-wrapper = "scripts/rustc-wrapper.sh"
+dep-info-basedir = "."

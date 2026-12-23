@@ -49,7 +49,7 @@ building, the script runs bootimg check to verify the layout and SHA-1 id.
 EOF
 }
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 
 kernel="${A30S_KERNEL:-$repo_root/target/aarch64-unknown-none/debug/spellx}"
 output="${A30S_BOOT_IMAGE:-$repo_root/target/a30s/boot.img}"
@@ -115,7 +115,7 @@ if [[ ! -f "$kernel" ]]; then
     exit 1
 fi
 
-cargo build --quiet --manifest-path "$repo_root/Cargo.toml" --package bootimg
+cargo --config "$repo_root/.cargo/config.toml" build --quiet --manifest-path "$repo_root/Cargo.toml" --package bootimg
 tool="${CARGO_TARGET_DIR:-$repo_root/target}/debug/bootimg"
 if [[ ! -x "$tool" ]]; then
     echo "error: bootimg tool not found at $tool after cargo build" >&2

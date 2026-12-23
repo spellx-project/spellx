@@ -45,7 +45,7 @@ Next steps:
 EOF
 }
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 backup="${A30S_BACKUP_IMAGE:-$repo_root/target/a30s/original-boot.img}"
 hash_file="${A30S_BACKUP_SHA256:-}"
 check_only=false
@@ -126,7 +126,7 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
-cargo build --quiet --manifest-path "$repo_root/Cargo.toml" --package bootimg
+cargo --config "$repo_root/.cargo/config.toml" build --quiet --manifest-path "$repo_root/Cargo.toml" --package bootimg
 tool="${CARGO_TARGET_DIR:-$repo_root/target}/debug/bootimg"
 if [[ ! -x "$tool" ]]; then
     echo "error: bootimg tool not found at $tool after cargo build" >&2

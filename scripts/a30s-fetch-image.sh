@@ -29,7 +29,7 @@ Installed files per image: <image>, <image>.sha256, <image>.ci and a generated
 EOF
 }
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 artifact_name="a30s-boot-artifacts"
 commit=""
 run_id=""
@@ -245,7 +245,7 @@ if ! command -v cargo >/dev/null 2>&1; then
     echo "error: cargo not found; install the pinned Rust toolchain" >&2
     exit 1
 fi
-cargo build --quiet --manifest-path "$repo_root/Cargo.toml" --package bootimg
+cargo --config "$repo_root/.cargo/config.toml" build --quiet --manifest-path "$repo_root/Cargo.toml" --package bootimg
 tool="${CARGO_TARGET_DIR:-$repo_root/target}/debug/bootimg"
 if [[ ! -x "$tool" ]]; then
     echo "error: bootimg tool not found at $tool after cargo build" >&2

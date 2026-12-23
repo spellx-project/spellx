@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 
 qemu_bin="qemu-system-aarch64"
 if ! command -v "$qemu_bin" >/dev/null 2>&1; then
@@ -11,7 +11,7 @@ if ! command -v "$qemu_bin" >/dev/null 2>&1; then
     exit 1
 fi
 
-SPELLX_AUTO_REBOOT_SECONDS=1 cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
+SPELLX_AUTO_REBOOT_SECONDS=1 cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
     --target aarch64-unknown-none --bin spellx \
     --features qemu-virt-aarch64,a30s-probe
 

@@ -37,7 +37,7 @@ For serial output, connect a USB-UART adapter to the A30s debug UART at
 EOF
 }
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 out_dir="${A30S_LOG_DIR:-$repo_root/target/a30s/pstore}"
 serial="${A30S_SERIAL:-}"
 serial_port="${A30S_SERIAL_PORT:-}"

@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 manifest="$repo_root/Cargo.toml"
 
 driver_files=()
@@ -62,7 +62,7 @@ done <<<"$metadata"
 checked=0
 
 for crate in "${crate_order[@]}"; do
-    list_output="$(cargo test --manifest-path "$manifest" -p "$crate" -- --list)"
+    list_output="$(cargo --config "$repo_root/.cargo/config.toml" test --manifest-path "$manifest" -p "$crate" -- --list)"
     while IFS= read -r test_name; do
         [[ -n "$test_name" ]] || continue
         if ! grep -qxF -- "$test_name: test" <<<"$list_output"; then

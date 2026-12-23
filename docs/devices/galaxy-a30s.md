@@ -156,24 +156,60 @@ the console and framebuffer console when available:
 probe: runtime_base=0x... entry_el=... dtb_pointer=0x...
 ```
 
+As soon as final device mappings are active, before framebuffer and board
+probe, the probe writes Samsung's recovery reboot reason and arms the
+S3C2410 watchdog. The PMU base comes from the live firmware devicetree
+`/reboot/pmu_base` and `/system-controller@11c80000` (`0x11c80000`). The
+reason values come from the Samsung 4.4 kernel tree:
+`drivers/staging/samsung/sec_reboot.c` sets `INFORM2 = 0x12345678` and
+`INFORM3 = 0x12345674` for recovery (`include/linux/sec_ext.h` offsets
+`0x0808` and `0x080c`); `drivers/soc/samsung/exynos-reboot.c` also writes
+`SYSIP_DAT0 = 0xff` (`0x0810`). The watchdog uses the live
+`watchdog@10060000` node, `timeout-sec = 30`, and the 26 MHz OSCCLK from
+Samsung `clk-exynos7885.c` (`fin_pll`).
+
+The probe writes the record to SpellX's `0xba400000` ramoops and also writes a
+persistent_ram record to TWRP's pmsg zone. TWRP reports
+`mem_address=0x92400000`, `mem_size=0x8000`, `record_size=0x4000`,
+`pmsg_size=0x4000` and `console_size=0` through
+`/sys/module/ramoops/parameters`; the Samsung 4.4 ramoops layout places the
+pmsg zone at `0x92404000`. The board devicetree reserves the 32 KiB range so
+SpellX does not allocate over it. `RamoopsRegion::write_panic_record` cleans
+the written cache lines with `dc civac` and `dsb sy` before reset so the
+record reaches DRAM.
+
 The probe then prints `probe: auto-reboot in <seconds>s`, waits for
 `auto_reboot_seconds` from `devices/galaxy-a30s/device.toml` (currently 10
-seconds), prints `probe: resetting through PSCI`, and calls PSCI
-`SYSTEM_RESET`. The wait uses `Timer::busy_wait` on the architected counter
-without timer interrupts, keeping the probe line visible on the framebuffer
-before reset. Build the probe with `SPELLX_AUTO_REBOOT_SECONDS=<seconds>` to
-override the metadata value for a local QEMU or image build; the QEMU probe
-script uses `SPELLX_AUTO_REBOOT_SECONDS=1`. If the ramoops record write fails,
-the probe prints the error and halts without resetting. If PSCI reset is
-unavailable or returns, it prints the reset failure and halts so the
-framebuffer output remains visible. The bound S3C2410 watchdog is left in
-whatever state S-Boot configured, so a halted probe can still be reset later
-by the watchdog.
+seconds), prints `probe: delay complete` and `probe: resetting through PSCI`,
+and calls PSCI `SYSTEM_RESET`. If PSCI reset returns or is unavailable, the
+probe writes the recovery reason again, prints `probe: requesting PMU software
+reset`, and writes PMU `SWRESET` (`0x0400`) as the Samsung source does. If the
+wait, PSCI or PMU reset hangs, the armed watchdog resets the phone; the early
+recovery reason is intended to make that reset land in TWRP. Build the probe
+with `SPELLX_AUTO_REBOOT_SECONDS=<seconds>` to override the metadata delay for
+a local QEMU or image build; the QEMU probe script uses
+`SPELLX_AUTO_REBOOT_SECONDS=1`. If the SpellX ramoops record write fails, the
+probe prints the error and halts without resetting. The watchdog remains in
+whatever state S-Boot configured for normal images; only the probe arms it
+explicitly.
 
 Building a normal image with the `auto-reboot` feature
 (`--features spellx-kernel/galaxy-a30s,spellx-kernel/auto-reboot`) applies the
 same configured delay and PSCI reset after normal kernel initialisation.
 Normal images without that feature halt instead.
+
+### Autonomous probe loop
+
+`scripts/a30s-autonomous-probe.sh` drives the userless loop over a phone that
+is already in TWRP and connected over adb. It runs `adb shell reboot download`,
+waits for Heimdall, runs `scripts/a30s-flash.sh target/a30s/boot-probe.img
+--yes` (which verifies the backup, image, CI marker and current HEAD and
+flashes BOOT only), waits for the probe image to boot and auto-reboot back to
+TWRP, pulls `/sys/fs/pstore` with `scripts/a30s-read-log.sh`, and checks the
+newest log directory for `probe: runtime_base=`. Options include `--serial`,
+`--iterations N`, `--timeout SECONDS` and `--restore`; `--restore` reboots to
+Download mode and runs `scripts/a30s-restore.sh --yes` to put the verified
+Gentoo BOOT backup back after the loop.
 
 `scripts/a30s-boot-image.sh` builds the Android boot v0 image using defaults
 matching the backed-up `[boot_image]` values recorded in `device.toml` (page
@@ -386,12 +422,13 @@ region lies inside `80000000-ba5fffff`, while `0xbd800000` falls in the hole
 ### Probe record and reset retention
 
 The probe image writes one record containing `probe: runtime_base=0x...
-entry_el=... dtb_pointer=0x...` and resets through PSCI `SYSTEM_RESET`. PSCI
-`SYSTEM_RESET` requests a firmware warm reset rather than a power-off; it does
-not itself cut DRAM power. The A30s ramoops region is inside System RAM
-according to the `/proc/iomem` evidence above, but retention of the record
-across this phone's S-Boot reset path has not been verified on hardware, and a
-power loss clears it. After a probe reset, check for the record with
+entry_el=... dtb_pointer=0x...`, writes a pmsg record for TWRP at
+`0x92404000`, arms the watchdog and recovery reason, waits, then requests
+PSCI reset with a PMU software-reset fallback. The A30s ramoops region and
+TWRP's pmsg region are inside System RAM according to the `/proc/iomem`
+evidence above. Cache lines are cleaned before reset, but retention across
+this phone's S-Boot reset path is still being tested on hardware; a power loss
+clears it. After a probe reset, check for the record with
 `scripts/a30s-read-log.sh` or from TWRP as described below.
 
 Because the BOOT partition still contains the probe image, a successful PSCI
@@ -409,10 +446,13 @@ exit
 adb pull /sys/fs/pstore/ .
 ```
 
-The ramoops files are usually named `console-ramoops-0` and `dmesg-ramoops-0`
-(a `pmsg-ramoops-0` file appears only if pmsg is configured, which it is not
-here). The kernel writes early console output into the console zone at the end
-of the region and writes panic, fault and selftest records into the dmesg
+The SpellX ramoops files are usually named `console-ramoops-0` and
+`dmesg-ramoops-0`; SpellX does not configure pmsg in its own region. TWRP's
+recovery kernel does configure pmsg and exposes `pmsg-ramoops-0` from its own
+region at `0x92400000`. The probe writes its TWRP pmsg record at `0x92404000`
+so TWRP's `pmsg-ramoops-0` contains the probe line and early boot log. The
+kernel writes early console output into the console zone at the end of the
+SpellX region and writes panic, fault and selftest records into the dmesg
 record zone, both in the Linux pstore ramoops format, so read them from
 `/sys/fs/pstore` first. The selftest build writes `SELFTEST PASS` or
 `SELFTEST FAIL` to the dmesg record and resets through PSCI when no serial

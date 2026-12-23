@@ -61,14 +61,19 @@ available. The record includes the early boot log after that line. If the
 ramoops write fails, the probe prints the error and halts. Otherwise it prints
 `probe: auto-reboot in <seconds>s`, waits for `auto_reboot_seconds` from
 `device.toml` (default 5 seconds, overridden by `SPELLX_AUTO_REBOOT_SECONDS` at
-build time), prints `probe: resetting through PSCI`, and calls PSCI
-`SYSTEM_RESET`; if reset is unavailable or returns, it prints the failure and
-halts. The delay uses `Timer::busy_wait` on the architected counter without
-timer init or interrupts. The `auto-reboot` feature applies the same delay and
-PSCI reset after normal kernel initialisation when enabled. PSCI
+build time), prints `probe: delay complete` and `probe: resetting through
+PSCI`, and calls PSCI `SYSTEM_RESET`; if reset is unavailable or returns, it
+prints the failure, writes the Samsung recovery reason and requests a PMU
+`SWRESET` fallback, then halts. The delay uses `Timer::busy_wait` on the
+architected counter without timer init or interrupts. After final device
+mappings the probe also writes the Samsung recovery reason (`INFORM2`,
+`INFORM3` and `SYSIP_DAT0`) and arms the S3C2410 watchdog so a hang resets back
+to TWRP. It writes a persistent_ram record to TWRP's pmsg zone at `0x92404000`
+and cleans cache lines before reset. The `auto-reboot` feature applies the
+same delay and PSCI reset after normal kernel initialisation when enabled. PSCI
 `SYSTEM_RESET` requests a firmware warm reset rather than a power-off, but
-retention across this phone's S-Boot reset path has not been verified on
-hardware, and a power loss clears the record.
+retention across this phone's S-Boot reset path is still under hardware test,
+and a power loss clears the record.
 
 `format_probe_line` in the framework keeps the probe text and its fixed buffer
 logic host-testable. The existing pstore record writer provides the Linux

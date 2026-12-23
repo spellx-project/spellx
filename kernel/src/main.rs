@@ -9,39 +9,63 @@ extern crate alloc;
 #[cfg(feature = "selftest")]
 use alloc::boxed::Box;
 use core::fmt::{self, Write};
-#[cfg(any(feature = "selftest", feature = "a30s-probe", feature = "auto-reboot"))]
+#[cfg(any(
+    feature = "selftest",
+    feature = "a30s-probe",
+    feature = "auto-reboot",
+    feature = "console-shell"
+))]
 use core::time::Duration;
 
 use framework::arch;
 use framework::executor;
 use framework::framebuffer::{FramebufferInfo, TextConsole};
-#[cfg(any(feature = "selftest", feature = "a30s-probe", feature = "auto-reboot"))]
+#[cfg(any(
+    feature = "selftest",
+    feature = "a30s-probe",
+    feature = "auto-reboot",
+    feature = "console-shell"
+))]
 use framework::timer::Timer;
 use serial::Serial;
 
-#[cfg(feature = "selftest")]
+#[cfg(any(feature = "selftest", feature = "console-shell"))]
 mod elf;
-#[cfg(feature = "selftest")]
+#[cfg(any(feature = "selftest", feature = "console-shell"))]
+#[cfg_attr(feature = "console-shell", allow(dead_code))]
 mod userland;
+
+#[cfg(all(
+    feature = "galaxy-a30s",
+    feature = "console-shell",
+    not(any(feature = "selftest", feature = "a30s-probe"))
+))]
+mod a30s_keys;
 
 mod board {
     include!(concat!(env!("OUT_DIR"), "/board.rs"));
 }
 
-#[cfg(feature = "selftest")]
+#[cfg(any(feature = "selftest", feature = "console-shell"))]
+#[cfg_attr(feature = "console-shell", allow(dead_code))]
 mod user_images {
     include!(concat!(env!("OUT_DIR"), "/user_images.rs"));
 }
 
 #[cfg(all(
     feature = "galaxy-a30s",
-    any(feature = "a30s-probe", feature = "selftest")
+    any(
+        feature = "a30s-probe",
+        feature = "selftest",
+        feature = "console-shell"
+    )
 ))]
 mod a30s_recovery {
     use core::sync::atomic::{fence, Ordering};
 
     use framework::fdt::Fdt;
     use framework::mmio::{MmioRegion, Register32};
+    #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
     use framework::pstore::{PstoreError, RamoopsRegion};
     use s3c2410_wdt::{S3c2410Wdt, Watchdog};
 
@@ -70,8 +94,11 @@ mod a30s_recovery {
     // mem_size=0x8000, record_size=0x4000, pmsg_size=0x4000,
     // console_size=0. The Samsung 4.4 ramoops layout places the pmsg
     // persistent_ram zone immediately after the record zone.
+    #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
     const TWRP_RAMOOPS_RECORD_SIZE: usize = 0x4000;
+    #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
     const TWRP_RAMOOPS_PMSG_BASE: usize = 0x9240_0000 + TWRP_RAMOOPS_RECORD_SIZE;
+    #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
     const TWRP_RAMOOPS_PMSG_SIZE: usize = 0x4000;
 
     fn with_recovery_fdt<T>(
@@ -152,6 +179,7 @@ mod a30s_recovery {
         Ok(timeout_sec)
     }
 
+    #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
     pub fn write_twrp_pmsg(message: &[u8], log: &[u8]) -> Result<(), PstoreError> {
         let region = RamoopsRegion::new(
             TWRP_RAMOOPS_PMSG_BASE,
@@ -241,6 +269,65 @@ fn auto_reboot(prefix: &str) -> ! {
         print_args(format_args!("{prefix}: PSCI reset returned: {error}\n"));
     }
     arch::halt()
+}
+
+#[cfg(all(
+    feature = "console-shell",
+    not(any(feature = "selftest", feature = "a30s-probe"))
+))]
+fn run_console_shell(context: &framework::BootContext) -> bool {
+    #[cfg(not(feature = "galaxy-a30s"))]
+    let _ = context;
+    let boot = framework::cpu::current_id();
+    let frequency = Timer::frequency_hz();
+    #[cfg(feature = "galaxy-a30s")]
+    let mut keys = match a30s_keys::Keys::probe(context.devicetree(), board::DEVICETREE) {
+        Ok(keys) => {
+            print_args(format_args!("console: keys=ready\n"));
+            Some(keys)
+        }
+        Err(error) => {
+            print_args(format_args!("console: keys=unavailable: {error}\n"));
+            None
+        }
+    };
+    let shell = match userland::spawn_shell_process(user_images::SHELL_IMAGE) {
+        Ok(shell) => shell,
+        Err(error) => {
+            print_args(format_args!("console: shell spawn failed: {error}\n"));
+            print_args(format_args!("console: shell pass=false\n"));
+            return false;
+        }
+    };
+    #[cfg(feature = "galaxy-a30s")]
+    {
+        let duration = Duration::from_secs(board::AUTO_REBOOT_SECONDS);
+        let ticks = framework::timer::duration_to_ticks(frequency, duration).max(1);
+        let deadline = framework::arch::timer_counter().saturating_add(ticks);
+        let ok = userland::serve_shell(boot, shell, deadline, || {
+            keys.as_mut().and_then(|keys| keys.poll())
+        });
+        print_args(format_args!("console: shell pass={ok}\n"));
+        ok
+    }
+    #[cfg(not(feature = "galaxy-a30s"))]
+    {
+        print_args(format_args!("console: keys=simulated\n"));
+        let script = [b'p', b'd', b'p', b'd', b'p', b'u', b'p', b'd', b'p'];
+        let mut index = 0usize;
+        let ticks =
+            framework::timer::duration_to_ticks(frequency, Duration::from_millis(1000)).max(1);
+        let deadline = framework::arch::timer_counter().saturating_add(ticks);
+        let ok = userland::serve_shell(boot, shell, deadline, || {
+            let key = script.get(index).copied();
+            if key.is_some() {
+                index = index.saturating_add(1);
+            }
+            key
+        });
+        print_args(format_args!("console: shell pass={ok}\n"));
+        ok
+    }
 }
 
 #[cfg(feature = "a30s-probe")]
@@ -385,21 +472,42 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     ));
 
     let intervals_ok = if timer_ready {
-        let intervals = framework::timer::interval_test(4, Duration::from_millis(2)).await;
+        let intervals = framework::timer::interval_test(300, Duration::from_millis(8)).await;
         print_args(format_args!(
-            "selftest: timer interval ticks={} observed={} period_ticks={} min_ticks={} max_ticks={} mean_ticks={} spread_ticks={} off_count={} missing={} pass={}\n",
+            "selftest: timer interval ticks={} observed={} period_ticks={} min_ticks={} max_ticks={} mean_ticks={} stddev_ticks={} spread_ticks={} late_count={} off_count={} missing={} pass={}\n",
             intervals.ticks,
             intervals.observed,
             intervals.period_ticks,
             intervals.min_ticks,
             intervals.max_ticks,
             intervals.mean_ticks,
+            intervals.stddev_ticks,
             intervals.spread_ticks,
+            intervals.late_count,
             intervals.off_count,
             intervals.missing,
             intervals.pass
         ));
-        intervals.pass
+        let busy_cpus = userland::set_background_busy(true);
+        let busy_intervals = framework::timer::interval_test(300, Duration::from_millis(8)).await;
+        userland::set_background_busy(false);
+        print_args(format_args!(
+            "selftest: timer interval busy_cpus={} ticks={} observed={} period_ticks={} min_ticks={} max_ticks={} mean_ticks={} stddev_ticks={} spread_ticks={} late_count={} off_count={} missing={} pass={}\n",
+            busy_cpus,
+            busy_intervals.ticks,
+            busy_intervals.observed,
+            busy_intervals.period_ticks,
+            busy_intervals.min_ticks,
+            busy_intervals.max_ticks,
+            busy_intervals.mean_ticks,
+            busy_intervals.stddev_ticks,
+            busy_intervals.spread_ticks,
+            busy_intervals.late_count,
+            busy_intervals.off_count,
+            busy_intervals.missing,
+            busy_intervals.pass
+        ));
+        intervals.pass && busy_intervals.pass
     } else {
         print_args(format_args!(
             "selftest: timer interval skipped (timer unavailable) pass=false\n"
@@ -436,6 +544,35 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: user fault isolation pass={user_fault_ok}\n"
     ));
+    let user_preempt_ok = userland::run_preempt_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: user preemption pass={user_preempt_ok}\n"
+    ));
+    let placement = userland::run_placement_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: placement online={} small_cpus={} high_cpus={} min_capacity={} max_capacity={} placed_small={} promoted={} pass={}\n",
+        placement.online,
+        placement.small_cpus,
+        placement.high_cpus,
+        placement.min_capacity,
+        placement.max_capacity,
+        placement.placed_small,
+        placement.promoted,
+        placement.pass
+    ));
+    let scheduler = userland::scheduler_stats();
+    let scheduler_ok = user_preempt_ok
+        && placement.pass
+        && scheduler.small_placements > 0
+        && scheduler.tickless_idle_entries > 0;
+    print_args(format_args!(
+        "selftest: scheduler preemptions={} promotions={} migrations={} small_placements={} tickless_idle={} pass={scheduler_ok}\n",
+        scheduler.preemptions,
+        scheduler.promotions,
+        scheduler.migrations,
+        scheduler.small_placements,
+        scheduler.tickless_idle_entries
+    ));
     let user_frames_after = framework::mm::frame::GLOBAL.stats();
     let user_frames_ok = user_frames_before.total == user_frames_after.total
         && user_frames_before.reserved == user_frames_after.reserved
@@ -466,6 +603,9 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && user_init_ok
         && user_selftest_ok
         && user_fault_ok
+        && user_preempt_ok
+        && placement.pass
+        && scheduler_ok
         && user_frames_ok
 }
 
@@ -490,7 +630,6 @@ fn probe_checkpoint(context: &framework::BootContext, label: &[u8]) {
 }
 
 fn kmain(context: framework::BootContext) -> ! {
-    framework::trap::init();
     let log = framework::log::global();
 
     let memory = match framework::mm::kernel::init(&context) {
@@ -503,6 +642,17 @@ fn kmain(context: framework::BootContext) -> ! {
             arch::halt();
         }
     };
+    let cpu_report = match framework::cpu::init(context.devicetree()) {
+        Ok(report) => report,
+        Err(error) => {
+            log.error(format_args!("cpu init failed: {error}"));
+            let bytes = log.as_bytes();
+            framework::console::write(bytes);
+            let _ = framework::pstore::write_error_record(bytes);
+            arch::halt();
+        }
+    };
+    framework::trap::init();
 
     #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]
     let mut watchdog_timeout: Option<u32> = None;
@@ -515,17 +665,23 @@ fn kmain(context: framework::BootContext) -> ! {
 
     #[cfg(all(
         feature = "galaxy-a30s",
-        any(feature = "a30s-probe", feature = "selftest")
+        any(
+            feature = "a30s-probe",
+            feature = "selftest",
+            feature = "console-shell"
+        )
     ))]
     {
         if let Some(region) = context.board.probe_pmsg {
             framework::pstore::install_current_ramoops(Some(region));
         }
+        #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
         probe_checkpoint(&context, b"\ncheckpoint: prepare_start\n");
         match a30s_recovery::set_recovery_reason(context.devicetree()) {
             Ok(()) => log.error(format_args!("a30s recovery: reason set")),
             Err(error) => log.error(format_args!("a30s recovery reason failed: {error}")),
         }
+        #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
         probe_checkpoint(&context, b"\ncheckpoint: reason_done\n");
         match a30s_recovery::arm_watchdog(context.devicetree()) {
             Ok(timeout_sec) => {
@@ -539,6 +695,7 @@ fn kmain(context: framework::BootContext) -> ! {
             }
             Err(error) => log.error(format_args!("a30s watchdog setup failed: {error}")),
         }
+        #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
         probe_checkpoint(&context, b"\ncheckpoint: watchdog_done\n");
     }
     #[cfg(all(
@@ -597,6 +754,21 @@ fn kmain(context: framework::BootContext) -> ! {
         Err(error) => print_args(format_args!("psci: {error}\n")),
     }
     print_platform(&memory);
+    print_args(format_args!(
+        "cpu: count={} boot={} clusters={} capacity_property={}\n",
+        cpu_report.count, cpu_report.boot, cpu_report.clusters, cpu_report.with_capacity_property
+    ));
+    for id in 0..framework::cpu::count() {
+        print_args(format_args!(
+            "cpu: id={} hardware_id=0x{:x} cluster={} kind={:?} capacity={} source={}\n",
+            id,
+            framework::cpu::hardware_id(id),
+            framework::cpu::cluster(id),
+            framework::cpu::kind(id),
+            framework::cpu::capacity(id),
+            framework::cpu::capacity_source(id).name()
+        ));
+    }
 
     #[cfg(feature = "a30s-probe")]
     run_probe(&context);
@@ -625,7 +797,26 @@ fn kmain(context: framework::BootContext) -> ! {
                 print_args(format_args!("timer: init failed: {error}\n"));
             }
 
+            framework::timer::init_cpu();
+            #[cfg(any(feature = "selftest", feature = "console-shell"))]
+            {
+                userland::init_trap_handler();
+                framework::smp::set_secondary_hook(userland::secondary_loop);
+            }
             arch::enable_interrupts();
+            let smp_result = framework::smp::start_all();
+            #[cfg(not(feature = "selftest"))]
+            match smp_result {
+                Ok(report) => print_args(format_args!(
+                    "smp: cpus={} online={} started={} already_online={} failed={}\n",
+                    report.cpus,
+                    report.online,
+                    report.started,
+                    report.already_online,
+                    report.failed
+                )),
+                Err(error) => print_args(format_args!("smp: {error}\n")),
+            }
 
             #[cfg(feature = "selftest")]
             {
@@ -655,22 +846,57 @@ fn kmain(context: framework::BootContext) -> ! {
                 }
 
                 let mut platform_ok = controller_ready;
-                match framework::psci::park_secondaries(context.devicetree()) {
+                match smp_result {
                     Ok(report) => {
-                        let park_ok = report.failed == 0
-                            && report.requested == report.parked + report.already_on;
+                        let smp_ok = report.failed == 0 && report.online == report.cpus;
                         print_args(format_args!(
-                            "selftest: park requested={} parked={} already_on={} failed={} pass={}\n",
-                            report.requested,
-                            report.parked,
-                            report.already_on,
+                            "selftest: smp cpus={} online={} started={} already_online={} failed={} pass={}\n",
+                            report.cpus,
+                            report.online,
+                            report.started,
+                            report.already_online,
                             report.failed,
-                            park_ok
+                            smp_ok
                         ));
-                        platform_ok &= park_ok;
+                        platform_ok &= smp_ok;
+                        let frequency = framework::timer::Timer::frequency_hz();
+                        for target in 0..report.cpus {
+                            if target == framework::cpu::current_id()
+                                || !framework::cpu::is_online(target)
+                            {
+                                continue;
+                            }
+                            match framework::smp::measure_ipi(target) {
+                                Ok(ticks) => {
+                                    let microseconds = if frequency > 0 {
+                                        (u128::from(ticks) * 1_000_000 / u128::from(frequency))
+                                            as u64
+                                    } else {
+                                        0
+                                    };
+                                    print_args(format_args!(
+                                        "selftest: ipi target={} latency_ticks={} latency_us={} pass=true\n",
+                                        target, ticks, microseconds
+                                    ));
+                                }
+                                Err(error) => {
+                                    print_args(format_args!(
+                                        "selftest: ipi target={} error={} pass=false\n",
+                                        target, error
+                                    ));
+                                    platform_ok = false;
+                                }
+                            }
+                        }
                     }
                     Err(error) => {
-                        print_args(format_args!("selftest: park skipped: {error}\n"));
+                        print_args(format_args!(
+                            "selftest: smp cpus={} online={} started=0 already_online=0 failed={} pass=false error={error}\n",
+                            framework::cpu::count(),
+                            framework::cpu::online_count(),
+                            framework::cpu::count().saturating_sub(1)
+                        ));
+                        platform_ok = false;
                     }
                 }
                 let mut passed = executor::block_on(run_selftest(has_serial, timer_ready));
@@ -736,11 +962,60 @@ fn kmain(context: framework::BootContext) -> ! {
 
             #[cfg(not(all(feature = "galaxy-a30s", feature = "selftest")))]
             {
-                #[cfg(feature = "auto-reboot")]
-                auto_reboot("boot");
+                #[cfg(feature = "console-shell")]
+                {
+                    let ok = run_console_shell(&context);
+                    #[cfg(feature = "galaxy-a30s")]
+                    {
+                        let marker: &[u8] = if ok {
+                            b"console: shell pass=true\n"
+                        } else {
+                            b"console: shell pass=false\n"
+                        };
+                        framework::console::write(marker);
+                        if let Err(error) =
+                            framework::pstore::write_record(marker, framework::console::early_log())
+                        {
+                            print_args(format_args!("console: pstore record failed: {error}\n"));
+                        }
+                        if let Err(error) = a30s_recovery::set_recovery_reason(context.devicetree())
+                        {
+                            print_args(format_args!("console: recovery reason failed: {error}\n"));
+                        }
+                        print_args(format_args!("console: resetting through PMU SWRESET\n"));
+                        if let Err(error) = a30s_recovery::software_reset(context.devicetree()) {
+                            print_args(format_args!(
+                                "console: PMU software reset failed: {error}\n"
+                            ));
+                            let _ = framework::pstore::write_record(
+                                b"console: PMU reset failed, requesting PSCI reset\n",
+                                framework::console::early_log(),
+                            );
+                            if let Err(error) = framework::psci::system_reset() {
+                                print_args(format_args!("console: PSCI reset failed: {error}\n"));
+                            }
+                        }
+                        arch::halt();
+                    }
+                    #[cfg(not(feature = "galaxy-a30s"))]
+                    {
+                        #[cfg(feature = "auto-reboot")]
+                        auto_reboot("console");
+                        #[cfg(not(feature = "auto-reboot"))]
+                        {
+                            let _ = ok;
+                            arch::halt()
+                        }
+                    }
+                }
+                #[cfg(not(feature = "console-shell"))]
+                {
+                    #[cfg(feature = "auto-reboot")]
+                    auto_reboot("boot");
 
-                #[cfg(not(feature = "auto-reboot"))]
-                arch::halt()
+                    #[cfg(not(feature = "auto-reboot"))]
+                    arch::halt()
+                }
             }
         }
     }

@@ -28,7 +28,7 @@ s3c2410-wdt = { package = "s3c2410-wdt", path = "../drivers/watchdog/s3c2410", o
 default = []
 qemu-virt-aarch64 = ["driver-pl011", "driver-gic-v3"]
 qemu-virt-riscv64 = ["driver-ns16550", "driver-plic"]
-galaxy-a30s = ["driver-gic-v2", "driver-s3c2410"]
+galaxy-a30s = ["driver-gic-v2", "driver-s3c2410", "console-shell"]
 driver-pl011 = ["dep:pl011"]
 driver-ns16550 = ["dep:ns16550"]
 driver-gic-v2 = ["dep:gic-v2"]
@@ -39,6 +39,7 @@ selftest = []
 selftest-wx = []
 a30s-probe = []
 auto-reboot = []
+console-shell = []
 
 [build-dependencies]
 framework = { path = "../framework" }

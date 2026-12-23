@@ -189,7 +189,8 @@ fn main() -> Result<(), io::Error> {
     let auto_reboot_seconds = resolve_auto_reboot_seconds(device_meta.auto_reboot_seconds)?;
     let probe_pmsg = if board_name == "galaxy-a30s"
         && (env::var_os("CARGO_FEATURE_A30S_PROBE").is_some()
-            || env::var_os("CARGO_FEATURE_SELFTEST").is_some())
+            || env::var_os("CARGO_FEATURE_SELFTEST").is_some()
+            || env::var_os("CARGO_FEATURE_CONSOLE_SHELL").is_some())
     {
         String::from(
             "Some(framework::pstore::RamoopsRegion { base: 0x92404000, len: 0x4000, record_size: 0x4000, console_size: 0 })",
@@ -220,9 +221,12 @@ fn main() -> Result<(), io::Error> {
     let user_images = build_userspace(&repo_root, &out_dir, &target_arch)?;
     let images_source = format!(
         "pub static INIT_IMAGE: &[u8] = include_bytes!(\"{}\");\n\
-         pub static CHILD_IMAGE: &[u8] = include_bytes!(\"{}\");\n",
+         pub static CHILD_IMAGE: &[u8] = include_bytes!(\"{}\");\n\
+         #[allow(dead_code)]\n\
+         pub static SHELL_IMAGE: &[u8] = include_bytes!(\"{}\");\n",
         user_images.0.display(),
-        user_images.1.display()
+        user_images.1.display(),
+        user_images.2.display()
     );
     fs::write(out_dir.join("user_images.rs"), images_source)?;
 
@@ -233,17 +237,19 @@ fn build_userspace(
     repo_root: &Path,
     out_dir: &Path,
     target_arch: &str,
-) -> Result<(PathBuf, PathBuf), io::Error> {
+) -> Result<(PathBuf, PathBuf, PathBuf), io::Error> {
     let user_dir = repo_root.join("framework").join("userspace");
     let runtime_source = user_dir.join("runtime").join("src").join("lib.rs");
     let init_source = user_dir.join("init").join("src").join("main.rs");
     let child_source = user_dir.join("child").join("src").join("main.rs");
+    let shell_source = user_dir.join("shell").join("src").join("main.rs");
     let linker_script = user_dir.join("linker.ld");
     let abi_source = repo_root.join("framework").join("src").join("user_abi.rs");
     for path in [
         &runtime_source,
         &init_source,
         &child_source,
+        &shell_source,
         &linker_script,
         &abi_source,
     ] {
@@ -309,7 +315,18 @@ fn build_userspace(
         &child_source,
         &child_elf,
     )?;
-    Ok((init_elf, child_elf))
+    let shell_elf = built.join("shell.elf");
+    build_user_binary(
+        &rustc,
+        target,
+        &runtime_rlib,
+        &built,
+        &linker_script,
+        "shell",
+        &shell_source,
+        &shell_elf,
+    )?;
+    Ok((init_elf, child_elf, shell_elf))
 }
 
 #[allow(clippy::too_many_arguments)]

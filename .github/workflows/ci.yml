@@ -36,6 +36,26 @@ jobs:
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
       - run: scripts/check-quirks.sh
 
+  dts-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
+      - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
+      - run: |
+          for dts in devices/*/devicetree.dts; do
+            dtc -I dts -O dtb -o /dev/null "$dts"
+          done
+      - run: cargo test -p metadata
+
+  bootimg:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
+      - run: cargo test -p bootimg
+      - run: cargo clippy -p bootimg --all-targets -- -D warnings
+
   clippy:
     runs-on: ubuntu-latest
     strategy:
@@ -43,6 +63,8 @@ jobs:
         include:
           - target: aarch64-unknown-none
             features: qemu-virt-aarch64
+          - target: aarch64-unknown-none
+            features: galaxy-a30s
           - target: riscv64gc-unknown-none-elf
             features: qemu-virt-riscv64
     steps:
@@ -51,7 +73,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
       # Bare-metal targets ship no libtest and Cargo still builds the library
       # test target under --all-targets (rust-lang/cargo#14571).
-      - run: cargo clippy --workspace --lib --bins --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
+      # tools/bootimg is a host-only standard-library tool.
+      - run: cargo clippy --workspace --lib --bins --exclude bootimg --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
 
   host-clippy:
     runs-on: ubuntu-latest
@@ -76,13 +99,27 @@ jobs:
         include:
           - target: aarch64-unknown-none
             features: qemu-virt-aarch64
+          - target: aarch64-unknown-none
+            features: galaxy-a30s
           - target: riscv64gc-unknown-none-elf
             features: qemu-virt-riscv64
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
       - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
-      - run: cargo build --workspace --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
+      # tools/bootimg is a host-only standard-library tool.
+      - run: cargo build --workspace --exclude bootimg --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
+
+  a30s-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
+      - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
+      - run: cargo build -p spellx-kernel --target aarch64-unknown-none --bin spellx --features galaxy-a30s
+      - run: cargo run -q -p bootimg -- validate-kernel target/aarch64-unknown-none/debug/spellx
+      - run: scripts/a30s-boot-image.sh --kernel target/aarch64-unknown-none/debug/spellx --output target/a30s/boot.img
+      - run: cargo run -q -p bootimg -- check --require-kernel-header target/a30s/boot.img
 
   boot-aarch64:
     runs-on: ubuntu-latest

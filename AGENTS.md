@@ -46,12 +46,12 @@ Before reporting a change as done, run and report the result of:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --lib --bins --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
-cargo clippy --workspace --lib --bins --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
+cargo clippy --workspace --lib --bins --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
+cargo clippy --workspace --lib --bins --exclude bootimg --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
 cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support
 cargo test --workspace --exclude spellx-kernel
-cargo build --workspace --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
-cargo build --workspace --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
+cargo build --workspace --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
+cargo build --workspace --exclude bootimg --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
 scripts/check-unsafe.sh
 scripts/run-qemu-aarch64.sh
 scripts/run-qemu-riscv64.sh

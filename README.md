@@ -2,7 +2,7 @@
 
 SpellX is an operating system kernel for ARM and RISC-V devices, written in Rust.
 
-> **Status:** early development. The kernel boots on QEMU `virt` for AArch64 and RISC-V at EL1 and S-mode, initialises frame and page-table memory, runs an interrupt-driven executor with tickless timers and serial, reports faults to the console and ramoops, and passes timer, echo, allocation and text-write selftests. Interfaces, layout and plans in this repository will change.
+> **Status:** early development. The kernel boots on QEMU `virt` for AArch64 and RISC-V at EL1 and S-mode, initialises frame and page-table memory, runs an interrupt-driven executor with tickless timers and serial, reports faults to the console and ramoops, and passes timer, echo, allocation and text-write selftests. The Galaxy A30s board description, `galaxy-a30s` kernel feature, boot image tooling and bench scripts are in the tree; the board has not been validated on physical hardware. Interfaces, layout and plans in this repository will change.
 
 ## Goals
 
@@ -33,8 +33,9 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for details.
 |---|---|---|
 | AArch64 | QEMU `virt` | Boots |
 | RISC-V (RV64GC) | QEMU `virt` | Boots |
+| AArch64 | Samsung Galaxy A30s (Exynos 7904) | Board and boot image tooling in tree; not hardware-validated |
 
-Physical boards are added once the QEMU targets boot and pass CI.
+The Galaxy A30s is the first physical board target. Its build, image checks and bench scripts do not require a phone or Heimdall, but physical boot has not been validated yet.
 
 ## Repository layout
 
@@ -47,10 +48,12 @@ bus/                             Future bus cores such as usb-core and pci-core 
 chips/                           SoC descriptions: drivers, clocks, pins and power domains
 devices/<board>/                 Board device.toml and devicetree
 tools/metadata/                  driver.toml and device.toml validation and driver table generation
+tools/bootimg/                   Android boot image builder/inspector and arm64 Image header validation
 idl/                             Interface definitions and code generator (placeholder)
 docs/drivers/<class>/<name>.md   Per-driver documentation
+docs/framebuffer.md              simple-framebuffer text console
 docs/rfc/                        RFCs for breaking changes and the RFC template
-scripts/                         QEMU boot scripts and CI checks
+scripts/                         QEMU boot scripts, A30s bench scripts and CI checks
 ```
 
 ## Building
@@ -58,9 +61,20 @@ scripts/                         QEMU boot scripts and CI checks
 Requirements: a Rust toolchain (pinned in `rust-toolchain.toml`), `dtc` and QEMU. Driver crates are selected by board feature, so pass the feature for the target:
 
 ```sh
-cargo build --workspace --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
-cargo build --workspace --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
+cargo build --workspace --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
+cargo build --workspace --exclude bootimg --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
 ```
+
+The Galaxy A30s build uses its own board feature and takes the kernel physical base from `devices/galaxy-a30s/device.toml`. Build the kernel and validate the arm64 Image header and Android boot v0 image without a phone:
+
+```sh
+cargo build --workspace --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s
+cargo run -p bootimg -- validate-kernel target/aarch64-unknown-none/debug/spellx
+scripts/a30s-boot-image.sh
+cargo run -p bootimg -- check --require-kernel-header target/a30s/boot.img
+```
+
+See [`docs/devices/galaxy-a30s.md`](docs/devices/galaxy-a30s.md) for the device guide and [`tools/bootimg/README.md`](tools/bootimg/README.md) for the image tool.
 
 ## Testing
 
@@ -74,13 +88,16 @@ Lint and format checks:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --lib --bins --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
-cargo clippy --workspace --lib --bins --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
+cargo clippy --workspace --lib --bins --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
+cargo clippy --workspace --lib --bins --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s
+cargo clippy --workspace --lib --bins --exclude bootimg --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
 cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support
 scripts/check-unsafe.sh
 scripts/check-wording.sh
 scripts/check-quirks.sh
 ```
+
+Host tests include `tools/metadata` schema tests and `tools/bootimg` tests for boot image parsing, building, arm64 Image header validation and the A30s scripts. CI also compiles every `devices/*/devicetree.dts` with `dtc` and checks the built Galaxy A30s boot image, without requiring a phone or Heimdall.
 
 Boot tests build the kernel and run it in QEMU, checking the serial output:
 
@@ -102,9 +119,9 @@ scripts/run-qemu-selftest-wx.sh riscv64
 5. An interactive shell.
 6. Linux compatibility layer, validated against BusyBox and LTP.
 7. Power management and public benchmarks against Linux.
-8. First physical boards.
+8. First physical boards. The Galaxy A30s board description, kernel feature, GIC-400 and S3C2410 watchdog drivers, PSCI reset and CPU parking, framebuffer text console, boot image tool, bench scripts and CI image checks are in the tree; the board still needs hardware validation.
 
-The driver framework provides device and driver descriptions, build-time driver tables and probe ordering, framework MMIO and interrupt abstractions, host fakes, and serial drivers for PL011 and NS16550.
+The driver framework provides device and driver descriptions, build-time driver tables and probe ordering, framework MMIO and interrupt abstractions, host fakes, serial drivers for PL011 and NS16550, interrupt controllers for GICv2, GICv3 and PLIC, an S3C2410 watchdog driver, PSCI support and a simple-framebuffer text console.
 
 ## Contributing
 

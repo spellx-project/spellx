@@ -50,7 +50,7 @@ pub fn run<D>(
             }
         };
 
-        let node = match fdt.find_by_path(path) {
+        let node = match find_node(&fdt, path, table) {
             Some(node) => node,
             None => {
                 log.error(format_args!("probe {path}: node not found"));
@@ -82,4 +82,29 @@ pub fn run<D>(
     }
 
     first_required_failure
+}
+
+fn find_node<'a, D>(
+    fdt: &Fdt<'a>,
+    path: &str,
+    table: &[DriverEntry<D>],
+) -> Option<crate::fdt::Node<'a>> {
+    if let Some(node) = fdt.find_by_path(path) {
+        return Some(node);
+    }
+    let split = path.rfind('/')?;
+    let parent_path = if split == 0 { "/" } else { path.get(..split)? };
+    let name = path.get(split + 1..)?;
+    let (_, unit) = name.split_once('@')?;
+    let parent = fdt.find_by_path(parent_path)?;
+    fdt.subtree(parent).find(|node| {
+        node.depth() == 1
+            && node
+                .name()
+                .split_once('@')
+                .is_some_and(|(_, candidate)| candidate == unit)
+            && node
+                .compatibles()
+                .any(|compatible| table.iter().any(|entry| entry.compatible == compatible))
+    })
 }

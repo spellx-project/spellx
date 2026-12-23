@@ -17,40 +17,7 @@ fn main() -> Result<(), io::Error> {
     let out_dir = PathBuf::from(env_var("OUT_DIR")?);
     let target_arch = env_var("CARGO_CFG_TARGET_ARCH")?;
 
-    let (board_name, arch, board_feature_env) = match target_arch.as_str() {
-        "aarch64" => (
-            "qemu-virt-aarch64",
-            "aarch64",
-            "CARGO_FEATURE_QEMU_VIRT_AARCH64",
-        ),
-        "riscv64" => (
-            "qemu-virt-riscv64",
-            "riscv64",
-            "CARGO_FEATURE_QEMU_VIRT_RISCV64",
-        ),
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unsupported target architecture: {other}"),
-            ));
-        }
-    };
-
-    if env::var_os(board_feature_env).is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "board feature is not enabled for {target_arch}: build with --features {board_name}"
-            ),
-        ));
-    }
-
-    let linker_script = repo_root
-        .join("framework")
-        .join("linker")
-        .join(format!("{arch}.ld"));
-    println!("cargo:rerun-if-changed={}", linker_script.display());
-    println!("cargo:rustc-link-arg=-T{}", linker_script.display());
+    let (board_name, arch) = select_board(&target_arch)?;
 
     let board_dir = repo_root.join("devices").join(board_name);
     let device_toml = board_dir.join("device.toml");
@@ -58,6 +25,16 @@ fn main() -> Result<(), io::Error> {
     let device_content = fs::read_to_string(&device_toml)?;
     let device_meta = metadata::parse_device(&device_content)
         .map_err(|error| schema_error(&device_toml, error))?;
+
+    let kernel_phys_base =
+        select_kernel_phys_base(&target_arch, board_name, device_meta.kernel_load_address)?;
+    let linker_template = repo_root
+        .join("framework")
+        .join("linker")
+        .join(format!("{arch}.ld"));
+    println!("cargo:rerun-if-changed={}", linker_template.display());
+    let linker_script = generate_linker_script(&linker_template, &out_dir, arch, kernel_phys_base)?;
+    println!("cargo:rustc-link-arg=-T{}", linker_script.display());
 
     let dts_path = board_dir.join(&device_meta.devicetree);
     println!("cargo:rerun-if-changed={}", dts_path.display());
@@ -107,7 +84,7 @@ fn main() -> Result<(), io::Error> {
     }
 
     for driver in &drivers {
-        if !matches!(driver.class.as_str(), "serial" | "irq") {
+        if !matches!(driver.class.as_str(), "serial" | "irq" | "watchdog") {
             return Err(invalid_data(format!(
                 "driver '{}' has unsupported class '{}'",
                 driver.name, driver.class
@@ -205,7 +182,9 @@ fn main() -> Result<(), io::Error> {
     }
 
     let reserved_memory = collect_reserved_memory(&fdt);
-    let ramoops = RamoopsRegion::from_fdt(&fdt);
+    let ramoops = ramoops_from_metadata(device_meta.ramoops.as_ref())?
+        .or_else(|| RamoopsRegion::from_fdt(&fdt));
+    let prefer_firmware_dtb = prefer_firmware_dtb(&fdt);
 
     let classes: BTreeMap<String, String> = drivers
         .iter()
@@ -220,6 +199,7 @@ fn main() -> Result<(), io::Error> {
         &unused_drivers,
         &reserved_memory,
         ramoops,
+        prefer_firmware_dtb,
     );
     fs::write(path, generated)?;
 
@@ -231,6 +211,133 @@ struct Driver {
     name: String,
     class: String,
     compatibles: Vec<String>,
+}
+
+fn select_board(target_arch: &str) -> Result<(&'static str, &'static str), io::Error> {
+    match target_arch {
+        "aarch64" => {
+            let qemu = env::var_os("CARGO_FEATURE_QEMU_VIRT_AARCH64").is_some();
+            let a30s = env::var_os("CARGO_FEATURE_GALAXY_A30S").is_some();
+            match (qemu, a30s) {
+                (true, false) => Ok(("qemu-virt-aarch64", "aarch64")),
+                (false, true) => Ok(("galaxy-a30s", "aarch64")),
+                (false, false) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "board feature is not enabled for aarch64: build with --features qemu-virt-aarch64 or --features galaxy-a30s",
+                )),
+                (true, true) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "multiple aarch64 board features are enabled: choose one of qemu-virt-aarch64 or galaxy-a30s",
+                )),
+            }
+        }
+        "riscv64" => {
+            if env::var_os("CARGO_FEATURE_QEMU_VIRT_RISCV64").is_some() {
+                Ok(("qemu-virt-riscv64", "riscv64"))
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "board feature is not enabled for riscv64: build with --features qemu-virt-riscv64",
+                ))
+            }
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported target architecture: {other}"),
+        )),
+    }
+}
+
+fn select_kernel_phys_base(
+    target_arch: &str,
+    board_name: &str,
+    declared: Option<u64>,
+) -> Result<Option<u64>, io::Error> {
+    if target_arch != "aarch64" {
+        return Ok(None);
+    }
+    let base = match declared {
+        Some(value) => value,
+        None if board_name == "qemu-virt-aarch64" => 0x4000_0000,
+        None => {
+            return Err(invalid_data(format!(
+                "device.toml for {board_name} is missing kernel_load_address"
+            )));
+        }
+    };
+    if base == 0 || base % 0x1000 != 0 {
+        return Err(invalid_data(format!(
+            "kernel_load_address 0x{base:x} for {board_name} must be page aligned"
+        )));
+    }
+    Ok(Some(base))
+}
+
+fn generate_linker_script(
+    template: &Path,
+    out_dir: &Path,
+    arch: &str,
+    phys_base: Option<u64>,
+) -> Result<PathBuf, io::Error> {
+    let content = fs::read_to_string(template)?;
+    let generated = if arch == "aarch64" {
+        let base =
+            phys_base.ok_or_else(|| invalid_data(String::from("missing kernel load base")))?;
+        let marker = "KERNEL_PHYS_BASE = 0x40000000;";
+        if !content.contains(marker) {
+            return Err(invalid_data(format!(
+                "linker template {} does not define the default KERNEL_PHYS_BASE",
+                template.display()
+            )));
+        }
+        content.replacen(marker, &format!("KERNEL_PHYS_BASE = 0x{base:x};"), 1)
+    } else {
+        content
+    };
+    let path = out_dir.join(format!("linker-{arch}.ld"));
+    fs::write(&path, generated)?;
+    Ok(path)
+}
+
+fn ramoops_from_metadata(
+    metadata: Option<&metadata::RamoopsMetadata>,
+) -> Result<Option<RamoopsRegion>, io::Error> {
+    let Some(metadata) = metadata else {
+        return Ok(None);
+    };
+    let base = usize::try_from(metadata.address)
+        .map_err(|_| invalid_data(String::from("ramoops address exceeds address space")))?;
+    let len = usize::try_from(metadata.size)
+        .map_err(|_| invalid_data(String::from("ramoops size exceeds address space")))?;
+    let record_size = usize::try_from(metadata.record_size)
+        .map_err(|_| invalid_data(String::from("ramoops record_size exceeds address space")))?;
+    let console_size = usize::try_from(metadata.console_size)
+        .map_err(|_| invalid_data(String::from("ramoops console_size exceeds address space")))?;
+    Ok(Some(RamoopsRegion::new(
+        base,
+        len,
+        record_size,
+        console_size,
+    )))
+}
+
+fn prefer_firmware_dtb(fdt: &Fdt<'_>) -> bool {
+    let source = fdt
+        .find_by_path("/chosen")
+        .and_then(|chosen| chosen.property("spellx,boot-source"));
+    match source {
+        Some(value) => {
+            let end = value
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(value.len());
+            !matches!(
+                std::str::from_utf8(value.get(..end).unwrap_or(&[])),
+                Ok("embedded")
+            )
+        }
+        None => true,
+    }
 }
 
 fn schema_error(path: &Path, error: impl std::fmt::Display) -> io::Error {
@@ -251,6 +358,7 @@ fn driver_feature_env(name: &str) -> Option<&'static str> {
         "gic-v2" => Some("CARGO_FEATURE_DRIVER_GIC_V2"),
         "gic-v3" => Some("CARGO_FEATURE_DRIVER_GIC_V3"),
         "plic" => Some("CARGO_FEATURE_DRIVER_PLIC"),
+        "s3c2410-wdt" => Some("CARGO_FEATURE_DRIVER_S3C2410"),
         _ => None,
     }
 }
@@ -520,6 +628,9 @@ fn collect_reserved_memory(fdt: &Fdt<'_>) -> Vec<MemoryRegion> {
     regions
 }
 
+// Each argument is a validated board-description section consumed by the
+// generated board module.
+#[allow(clippy::too_many_arguments)]
 fn generate_board(
     compatibles: &BTreeMap<String, String>,
     classes: &BTreeMap<String, String>,
@@ -528,6 +639,7 @@ fn generate_board(
     unused_drivers: &BTreeSet<String>,
     reserved_memory: &[MemoryRegion],
     ramoops: Option<RamoopsRegion>,
+    prefer_firmware_dtb: bool,
 ) -> String {
     let mut drivers: Vec<String> = Vec::new();
     for driver in compatibles.values() {
@@ -555,11 +667,14 @@ fn generate_board(
     out.push_str("    reserved_memory: RESERVED_MEMORY,\n");
     match ramoops {
         Some(region) => out.push_str(&format!(
-            "    ramoops: Some(framework::pstore::RamoopsRegion {{ base: 0x{:x}, len: 0x{:x}, record_size: 0x{:x} }}),\n",
-            region.base, region.len, region.record_size
+            "    ramoops: Some(framework::pstore::RamoopsRegion {{ base: 0x{:x}, len: 0x{:x}, record_size: 0x{:x}, console_size: 0x{:x} }}),\n",
+            region.base, region.len, region.record_size, region.console_size
         )),
         None => out.push_str("    ramoops: None,\n"),
     }
+    out.push_str(&format!(
+        "    prefer_firmware_dtb: {prefer_firmware_dtb},\n"
+    ));
     out.push_str("};\n\n");
 
     for driver in unused_drivers {
@@ -598,7 +713,7 @@ fn generate_board(
         out.push_str("impl serial::Serial for Device {\n");
         out.push_str("    async fn write<'a>(\n");
         out.push_str("        &'a mut self,\n");
-        out.push_str("        bytes: &'a [u8],\n");
+        out.push_str("        _bytes: &'a [u8],\n");
         out.push_str("    ) -> Result<(), serial::SerialError> {\n");
         out.push_str("        match self {\n");
         for driver in &drivers {
@@ -606,7 +721,7 @@ fn generate_board(
             let class = classes.get(driver).map(String::as_str).unwrap_or("");
             if class == "serial" {
                 out.push_str(&format!(
-                    "            Device::{variant}(driver) => serial::Serial::write(driver, bytes).await,\n"
+                    "            Device::{variant}(driver) => serial::Serial::write(driver, _bytes).await,\n"
                 ));
             } else {
                 out.push_str(&format!(
@@ -618,7 +733,7 @@ fn generate_board(
         out.push_str("    }\n");
         out.push_str("    async fn read<'a>(\n");
         out.push_str("        &'a mut self,\n");
-        out.push_str("        bytes: &'a mut [u8],\n");
+        out.push_str("        _bytes: &'a mut [u8],\n");
         out.push_str("    ) -> Result<usize, serial::SerialError> {\n");
         out.push_str("        match self {\n");
         for driver in &drivers {
@@ -626,7 +741,7 @@ fn generate_board(
             let class = classes.get(driver).map(String::as_str).unwrap_or("");
             if class == "serial" {
                 out.push_str(&format!(
-                    "            Device::{variant}(driver) => serial::Serial::read(driver, bytes).await,\n"
+                    "            Device::{variant}(driver) => serial::Serial::read(driver, _bytes).await,\n"
                 ));
             } else {
                 out.push_str(&format!(
@@ -670,12 +785,14 @@ fn generate_board(
     }
     out.push_str("];\n\n");
 
-    out.push_str("pub struct Board {\n    pub serial: Option<Device>,\n}\n\n");
+    out.push_str("pub struct Board {\n    pub serial: Option<Device>,\n    pub watchdog: Option<Device>,\n}\n\n");
     out.push_str("pub fn probe(\n");
     out.push_str("    dtb: &[u8],\n");
     out.push_str("    log: &framework::log::Buffer,\n");
     out.push_str(") -> (Board, Option<framework::probe::RequiredDeviceFailure>) {\n");
-    out.push_str("    let mut board = Board { serial: None };\n");
+    out.push_str(
+        "    let mut board = Board {\n        serial: None,\n        watchdog: None,\n    };\n",
+    );
     out.push_str("    let failure = framework::probe::run(\n");
     out.push_str("        dtb,\n");
     out.push_str("        PROBE_ORDER,\n");
@@ -693,6 +810,10 @@ fn generate_board(
         } else if class == "irq" {
             out.push_str(&format!(
                 "                Device::{variant}(driver) => framework::irq::install_controller(driver),\n"
+            ));
+        } else if class == "watchdog" {
+            out.push_str(&format!(
+                "                Device::{variant}(driver) => {{\n                    if board.watchdog.is_none() {{\n                        board.watchdog = Some(Device::{variant}(driver));\n                    }}\n                }}\n"
             ));
         } else {
             out.push_str(&format!(

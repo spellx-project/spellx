@@ -17,12 +17,14 @@ case "$arch" in
         features="qemu-virt-aarch64"
         qemu_bin="qemu-system-aarch64"
         qemu_args=(-machine virt,gic-version=3 -cpu cortex-a53)
+        fault_pattern='^fault: data abort (permission) at 0x'
         ;;
     riscv64)
         target="riscv64gc-unknown-none-elf"
         features="qemu-virt-riscv64"
         qemu_bin="qemu-system-riscv64"
         qemu_args=(-machine virt -cpu rv64)
+        fault_pattern='^fault: store page fault (permission) at 0x'
         ;;
     *)
         echo "error: unsupported architecture '$arch'" >&2
@@ -69,7 +71,7 @@ if ! grep -qF -- "selftest: writing kernel text" "$log"; then
     exit 1
 fi
 
-fault_lines="$(grep -c '^fault: data abort (permission) at 0x' "$log" || true)"
+fault_lines="$(grep -c "$fault_pattern" "$log" || true)"
 if [[ "$fault_lines" -ne 1 ]]; then
     echo "error: expected exactly one permission fault report line, found $fault_lines" >&2
     exit 1

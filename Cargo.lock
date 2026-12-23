@@ -4,6 +4,10 @@
 version = 4
 
 [[package]]
+name = "bootimg"
+version = "0.1.0"
+
+[[package]]
 name = "class-irq"
 version = "0.1.0"
 
@@ -59,6 +63,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3c2410-wdt"
+version = "0.1.0"
+dependencies = [
+ "framework",
+ "watchdog",
+]
+
+[[package]]
 name = "serial"
 version = "0.1.0"
 dependencies = [
@@ -76,5 +88,13 @@ dependencies = [
  "ns16550",
  "pl011",
  "plic",
+ "s3c2410-wdt",
  "serial",
+]
+
+[[package]]
+name = "watchdog"
+version = "0.1.0"
+dependencies = [
+ "framework",
 ]

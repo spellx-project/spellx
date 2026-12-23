@@ -7,24 +7,30 @@ members = [
     "kernel",
     "class/serial",
     "class/irq",
+    "class/watchdog",
     "drivers/serial/pl011",
     "drivers/serial/ns16550",
     "drivers/irq/gic-v2",
     "drivers/irq/gic-v3",
     "drivers/irq/plic",
+    "drivers/watchdog/s3c2410",
     "tools/metadata",
+    "tools/bootimg",
 ]
 # Host-testable crates; the kernel binary only builds for bare-metal targets.
 default-members = [
     "framework",
     "class/serial",
     "class/irq",
+    "class/watchdog",
     "drivers/serial/pl011",
     "drivers/serial/ns16550",
     "drivers/irq/gic-v2",
     "drivers/irq/gic-v3",
     "drivers/irq/plic",
+    "drivers/watchdog/s3c2410",
     "tools/metadata",
+    "tools/bootimg",
 ]
 
 [workspace.package]

@@ -21,6 +21,8 @@ cargo clippy --workspace --lib --bins --exclude bootimg --target riscv64gc-unkno
 cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support
 cargo test --workspace --exclude spellx-kernel
 scripts/check-unsafe.sh
+scripts/check-wording.sh
+scripts/check-quirks.sh
 ```
 
 Boot tests build the kernel and run it in QEMU:
@@ -30,7 +32,13 @@ scripts/run-qemu-aarch64.sh
 scripts/run-qemu-aarch64-relocated.sh
 scripts/run-qemu-probe.sh
 scripts/run-qemu-riscv64.sh
+scripts/run-qemu-selftest.sh aarch64
+scripts/run-qemu-selftest.sh riscv64
+scripts/run-qemu-selftest-wx.sh aarch64
+scripts/run-qemu-selftest-wx.sh riscv64
 ```
+
+For the Galaxy A30s build and boot image, see [`docs/devices/galaxy-a30s.md`](docs/devices/galaxy-a30s.md).
 
 ## Code rules
 

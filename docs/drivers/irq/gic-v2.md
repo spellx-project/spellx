@@ -16,7 +16,7 @@ GICC). `irq` is not used by this controller driver.
 
 | Register | Offset | Access | Use |
 |---|---|---|---|
-| `GICD_CTLR` | `0x000` | 32-bit read-modify-write | Set enable bit 0 during probe |
+| `GICD_CTLR` | `0x000` | 32-bit write | Write only the forwarding enable bit 0 during probe |
 | `GICD_ISENABLER` | `0x100 + (intid / 32) * 4` | 32-bit read-modify-write | Set the interrupt enable bit |
 | `GICD_ICENABLER` | `0x180 + (intid / 32) * 4` | 32-bit write | Write the interrupt bit to clear it |
 | `GICD_IPRIORITYR` | `0x400 + intid` | 8-bit write | Set the interrupt priority byte |
@@ -36,8 +36,14 @@ are calculated with checked arithmetic.
 `DriverError::MissingMmio` or `DriverError::MissingMmio2` when either is
 absent, and `DriverError::Mmio(MmioError::OutOfBounds)` when the distributor is
 shorter than `0x801` bytes or the CPU interface is shorter than `0x14` bytes.
-It then enables group 0 forwarding in `GICD_CTLR` with a read-modify-write,
-sets `GICC_PMR` to `0xff` and enables `GICC_CTLR`.
+It then writes only the forwarding enable bit 0 to `GICD_CTLR`, sets `GICC_PMR`
+to `0xff` and enables `GICC_CTLR`. `GICD_IGROUPR` is never programmed: group
+assignment is firmware policy, and Linux `drivers/irqchip/irq-gic.c` likewise
+only writes `GICD_ENABLE` in `gic_dist_init()`. In the secure GIC view bit 0 is
+`EnableGrp0`; in the non-secure view the banked `GICD_CTLR` aliases bit 0 to
+`EnableGrp1`, so the same single write enables forwarding in either view. The
+write is not a read-modify-write, so unrelated bits visible only in the current
+security view are not preserved or modified.
 
 `GicV2` implements `irq::IrqController`:
 
@@ -64,10 +70,14 @@ MMIO errors from controller accesses are reported as `IrqError::Device`.
   distributor and CPU interface register descriptions.
 - ARM CoreLink GIC-400 Generic Interrupt Controller Technical Reference
   Manual: GICD and GICC frame register map.
+- Linux kernel `drivers/irqchip/irq-gic.c`: `gic_dist_init()` and
+  `gic_cpu_if_up()` enable forwarding through `GICD_CTLR` without touching
+  `GICD_IGROUPR`.
 
 ## Host tests
 
 `drivers/irq/gic-v2/tests/gic_v2.rs` exercises probe resource and size
-validation, probe initialization writes, SPI and PPI mapping, enable bank bits
-and SPI target routing, disable clear writes, priority writes, claim with
+validation, probe initialization writes for secure and non-secure GIC views
+(including that `GICD_IGROUPR` is untouched), SPI and PPI mapping, enable bank
+bits and SPI target routing, disable clear writes, priority writes, claim with
 spurious IDs, and EOI writes against `framework::testing::fake_mmio` regions.

@@ -18,3 +18,7 @@ section = "4.2 Distributor register descriptions (GICD_CTLR, GICD_ISENABLER, GIC
 [[sources]]
 document = "ARM CoreLink GIC-400 Generic Interrupt Controller Technical Reference Manual"
 section = "2.2 Register map: GICD and GICC frames"
+
+[[sources]]
+document = "Linux kernel drivers/irqchip/irq-gic.c (gic_dist_init and gic_cpu_if_up)"
+section = "GICD_CTLR forwarding enable through GICD_ENABLE without programming GICD_IGROUPR"

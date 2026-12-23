@@ -16,6 +16,11 @@ const GICC_PMR: Register32<0x004> = Register32::new();
 const GICC_IAR: Register32<0x00c> = Register32::new();
 const GICC_EOIR: Register32<0x010> = Register32::new();
 
+/// GICv2 GICD_CTLR forwarding enable. In the secure view this is EnableGrp0.
+/// The non-secure view aliases this bit to EnableGrp1, so writing only this
+/// bit enables forwarding in whichever security view the CPU observes.
+const GICD_CTLR_FORWARD_ENABLE: u32 = 1 << 0;
+
 const ENABLE_WORD_BASE: usize = 0x100;
 const DISABLE_WORD_BASE: usize = 0x180;
 const PRIORITY_BYTE_BASE: usize = 0x400;
@@ -46,10 +51,10 @@ impl GicV2 {
         GICC_IAR.validate(&cpu)?;
         GICC_EOIR.validate(&cpu)?;
 
-        // Group 0 forwarding is the only group a GICv2 driver can rely on
-        // without banked security-state setup.
-        let ctlr = GICD_CTLR.read(&distributor)?;
-        GICD_CTLR.write(&distributor, ctlr | 1)?;
+        // Match Linux drivers/irqchip/irq-gic.c gic_dist_init(): write only the
+        // forwarding enable bit and never program GICD_IGROUPR. Grouping is
+        // firmware policy, and the GICD_CTLR bit is banked per security view.
+        GICD_CTLR.write(&distributor, GICD_CTLR_FORWARD_ENABLE)?;
         GICC_PMR.write(&cpu, 0xff)?;
         GICC_CTLR.write(&cpu, 1)?;
         Ok(Self { distributor, cpu })

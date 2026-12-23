@@ -112,16 +112,35 @@ fn probe_rejects_too_small_cpu_interface() {
 }
 
 #[test]
-fn probe_initializes_distributor_and_cpu_interface() -> Result<(), TestError> {
+fn probe_secure_view_enables_only_group0_forwarding() -> Result<(), TestError> {
     let (distributor, fake_distributor) = fake_mmio(0x10000);
     let (cpu, fake_cpu) = fake_mmio(0x1000);
     assert!(fake_distributor.write_u32(0x000, 0x2));
+    assert!(fake_distributor.write_u32(0x080, 0xdead_beef));
     GicV2::probe(Resources {
         mmio: Some(distributor),
         mmio2: Some(cpu),
         irq: None,
     })?;
-    assert_eq!(fake_distributor.read_u32(0x000), Some(0x3));
+    assert_eq!(fake_distributor.read_u32(0x000), Some(1));
+    assert_eq!(fake_distributor.read_u32(0x080), Some(0xdead_beef));
+    assert_eq!(fake_cpu.read_u32(0x004), Some(0xff));
+    assert_eq!(fake_cpu.read_u32(0x000), Some(1));
+    Ok(())
+}
+
+#[test]
+fn probe_non_secure_view_enables_only_group1_forwarding_alias() -> Result<(), TestError> {
+    let (distributor, fake_distributor) = fake_mmio(0x10000);
+    let (cpu, fake_cpu) = fake_mmio(0x1000);
+    assert!(fake_distributor.write_u32(0x080, 0x55aa_55aa));
+    GicV2::probe(Resources {
+        mmio: Some(distributor),
+        mmio2: Some(cpu),
+        irq: None,
+    })?;
+    assert_eq!(fake_distributor.read_u32(0x000), Some(1));
+    assert_eq!(fake_distributor.read_u32(0x080), Some(0x55aa_55aa));
     assert_eq!(fake_cpu.read_u32(0x004), Some(0xff));
     assert_eq!(fake_cpu.read_u32(0x000), Some(1));
     Ok(())

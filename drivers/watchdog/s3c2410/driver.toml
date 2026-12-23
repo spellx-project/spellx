@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+name = "s3c2410-wdt"
+class = "watchdog"
+resources = ["mmio"]
+status = "experimental"
+
+# The Galaxy A30s live firmware devicetree (watchdog@10060000) uses
+# "samsung,exynos8-wdt". That compatible is not in the current upstream
+# s3c2410_wdt match table or binding, so it is bound here only because the
+# live devicetree is an authoritative source for this board. The core
+# registers are the same Samsung watchdog block; this driver does not access
+# PMU syscon registers or clocks.
+[[match]]
+compatible = "samsung,exynos8-wdt"
+
+[[sources]]
+document = "Galaxy A30s live firmware devicetree"
+section = "watchdog@10060000: compatible samsung,exynos8-wdt, reg <0x0 0x10060000 0x100>, interrupts <0x0 0xe9 0x0>, timeout-sec 30, samsung,syscon-phandle"
+
+[[match]]
+compatible = "samsung,s3c6410-wdt"
+
+[[sources]]
+document = "Linux kernel drivers/watchdog/s3c2410_wdt.c"
+section = "S3C2410_WTCON, S3C2410_WTDAT, S3C2410_WTCNT and S3C2410_WTCLRINT offsets and fields; s3c2410_wdt_match; s3c2410wdt_set_heartbeat timeout calculation; s3c2410wdt_start, s3c2410wdt_stop and s3c2410wdt_keepalive"
+
+[[sources]]
+document = "Linux kernel Documentation/devicetree/bindings/watchdog/samsung-wdt.yaml"
+section = "compatible strings, reg, clocks, clock-names, interrupts and samsung,syscon-phandle properties"

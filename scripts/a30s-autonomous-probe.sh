@@ -25,13 +25,15 @@ Options:
                       (default: "probe: runtime_base=")
   --selftest          shorthand for --image target/a30s/boot-selftest.img
                       --marker "SELFTEST PASS"
-  --restore           after the loop, reboot to Download mode and restore the
-                      verified Gentoo BOOT backup with scripts/a30s-restore.sh
+  --restore           after the loop, restore the verified original BOOT backup
+                      through TWRP and reboot straight back into TWRP with
+                      scripts/a30s-restore.sh --twrp, leaving the phone in TWRP
   --help              show this help and exit
 
 This script never requests root and never invokes Heimdall to write a partition
-directly. It only flashes BOOT through scripts/a30s-flash.sh and
-scripts/a30s-restore.sh.
+directly. It only flashes BOOT through scripts/a30s-flash.sh and restores the
+original BOOT backup through scripts/a30s-restore.sh --twrp while keeping the
+phone in TWRP.
 EOF
 }
 
@@ -238,14 +240,16 @@ wait_for_recovery() {
 }
 
 restore_boot_backup() {
-    echo "restoring verified Gentoo BOOT backup..."
-    require_ready_device
-    adb -s "$serial" shell reboot download >/dev/null 2>&1 || true
-    if ! wait_for_download_mode; then
-        echo "error: device did not enter Download mode within ${timeout_seconds}s for restore" >&2
+    echo "restoring verified original BOOT backup through TWRP..."
+    local state
+    state="$(adb_state)"
+    if [[ "$state" != "recovery" && "$state" != "device" ]]; then
+        echo "error: restore requires the phone in TWRP; adb state is '${state:-none}'" >&2
+        echo "hint: power off, hold Volume Up + Power to start TWRP, connect USB, then run:" >&2
+        echo "      scripts/a30s-restore.sh --twrp --serial $serial --yes" >&2
         return 1
     fi
-    "$restore_script" --yes
+    "$restore_script" --twrp --serial "$serial" --yes
     restore_done=true
 }
 
@@ -254,8 +258,12 @@ cleanup_after_failure() {
     trap - EXIT
     if [[ "$status" -ne 0 && "$flash_attempted" == true \
         && "$restore_after" == true && "$restore_done" == false ]]; then
-        echo "error: run failed after flashing; restoring verified Gentoo BOOT backup" >&2
-        restore_boot_backup || true
+        echo "error: run failed after flashing; restoring the verified original BOOT backup" >&2
+        if ! restore_boot_backup; then
+            echo "error: automatic restore did not complete; do not boot the restored image" >&2
+            echo "hint: start TWRP with Volume Up + Power, connect USB, and run:" >&2
+            echo "      scripts/a30s-restore.sh --twrp --serial $serial --yes" >&2
+        fi
     fi
     exit "$status"
 }

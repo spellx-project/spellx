@@ -114,6 +114,9 @@ fn a30s_flashing_scripts_only_target_boot_partition() {
     let restore = read_script(&repo_root, "a30s-restore.sh");
     assert!(restore.contains("Type \"restore\" to confirm"));
     assert!(restore.contains("--save-backup"));
+    assert!(restore.contains("--twrp"));
+    assert!(restore.contains("/dev/block/by-name/boot"));
+    assert!(restore.contains("adb -s \"$serial\" reboot recovery"));
 }
 
 #[test]
@@ -132,6 +135,7 @@ fn autonomous_script_supports_probe_and_selftest_selection() {
         "a30s-flash.sh",
         "a30s-read-log.sh",
         "a30s-restore.sh",
+        "--twrp",
         "rev-parse --show-toplevel",
         "trap cleanup_after_failure EXIT",
         "restore_done=true",

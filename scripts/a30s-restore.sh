@@ -5,15 +5,18 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-usage: scripts/a30s-restore.sh [--check] [--yes]
+usage: scripts/a30s-restore.sh [--check] [--yes] [--twrp] [--serial SERIAL]
        scripts/a30s-restore.sh --save-backup <original-boot.img> [--backup PATH]
 
-Restore the saved original boot image to the BOOT partition only over Heimdall.
+Restore the saved original boot image to the BOOT partition.
 
 Normal restore refuses to run unless both the saved original boot image and its
 SHA-256 file exist and match. It also requires the image to parse as a boot
-image. It only ever runs `heimdall flash --BOOT <saved-image>` after an
-interactive confirmation. Use --yes to skip the prompt, and --check to verify
+image. In Download mode it only ever runs `heimdall flash --BOOT <saved-image>`
+after an interactive confirmation. With --twrp it verifies the same backup,
+pushes it to a TWRP adb device, verifies the on-device SHA-256, writes only the
+BOOT block device with dd, syncs, and reboots straight back into TWRP without
+booting the restored image. Use --yes to skip the prompt, and --check to verify
 the backup and device detection without flashing.
 
 --save-backup copies an already backed-up original boot image to the backup path
@@ -45,12 +48,25 @@ Next steps:
 EOF
 }
 
+print_twrp_steps() {
+    cat <<'EOF' >&2
+The TWRP restore path needs a phone already running TWRP recovery with adb
+access and the TWRP adb shell uid 0. If the phone is not in TWRP:
+  1. Power the phone off.
+  2. Hold Volume Up + Power until TWRP starts.
+  3. Connect the USB cable and accept the recovery ADB prompt if one appears.
+  4. Run this restore command again.
+EOF
+}
+
 repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 backup="${A30S_BACKUP_IMAGE:-$repo_root/target/a30s/original-boot.img}"
 hash_file="${A30S_BACKUP_SHA256:-}"
 check_only=false
 assume_yes=false
 save_backup=""
+twrp_mode=false
+serial="${A30S_SERIAL:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -64,6 +80,22 @@ while [[ $# -gt 0 ]]; do
             ;;
         --yes)
             assume_yes=true
+            shift
+            ;;
+        --twrp)
+            twrp_mode=true
+            shift
+            ;;
+        --serial)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --serial requires a value" >&2
+                exit 2
+            fi
+            serial="$2"
+            shift 2
+            ;;
+        --serial=*)
+            serial="${1#*=}"
             shift
             ;;
         --backup)
@@ -194,6 +226,124 @@ fi
 if ! "$tool" check "$backup"; then
     echo "error: refusing to restore: saved file failed boot image validation" >&2
     exit 1
+fi
+
+if [[ "$twrp_mode" == true ]]; then
+    if ! command -v adb >/dev/null 2>&1; then
+        echo "error: adb not found; install adb to use the TWRP restore path" >&2
+        exit 1
+    fi
+    resolve_serial() {
+        if [[ -n "$serial" ]]; then
+            return 0
+        fi
+        local line device state _rest
+        while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -z "$line" ]] && continue
+            [[ "$line" == "List of devices attached" ]] && continue
+            [[ "$line" == \** ]] && continue
+            read -r device state _rest <<< "$line"
+            if [[ "$state" == "recovery" || "$state" == "device" ]]; then
+                serial="$device"
+                return 0
+            fi
+        done < <(adb devices 2>/dev/null || true)
+        return 1
+    }
+    if ! resolve_serial; then
+        echo "error: no adb device in TWRP recovery state found" >&2
+        adb devices -l >&2 || true
+        print_twrp_steps
+        exit 1
+    fi
+    state="$(adb -s "$serial" get-state 2>/dev/null || true)"
+    if [[ "$state" != "recovery" && "$state" != "device" ]]; then
+        echo "error: adb device '$serial' is not ready (state: ${state:-none})" >&2
+        print_twrp_steps
+        exit 1
+    fi
+    twrp_version="$(adb -s "$serial" shell getprop ro.twrp.version </dev/null 2>/dev/null | tr -d '\r\n')"
+    if [[ -z "$twrp_version" ]]; then
+        echo "error: adb device '$serial' is not running TWRP recovery" >&2
+        print_twrp_steps
+        exit 1
+    fi
+    shell_uid="$(adb -s "$serial" shell id -u </dev/null 2>/dev/null | tr -d '\r\n')"
+    if [[ "$shell_uid" != "0" ]]; then
+        echo "error: TWRP adb shell uid is '${shell_uid:-unknown}', expected 0; refusing to write BOOT" >&2
+        print_twrp_steps
+        exit 1
+    fi
+    if ! adb -s "$serial" shell 'test -b /dev/block/by-name/boot' </dev/null >/dev/null 2>&1; then
+        echo "error: TWRP did not expose the BOOT block device at /dev/block/by-name/boot" >&2
+        exit 1
+    fi
+    echo "backup SHA-256 verified on host; device $serial runs TWRP $twrp_version"
+    if "$check_only"; then
+        echo "checks passed; not flashing (--check)"
+        exit 0
+    fi
+    if [[ "$assume_yes" == false ]]; then
+        echo "About to write ONLY the BOOT block device from: $backup"
+        echo "The backup SHA-256 is verified before the write and the phone reboots to TWRP, not the restored image."
+        printf 'Type "restore" to confirm: '
+        IFS= read -r reply || reply=""
+        if [[ "$reply" != "restore" ]]; then
+            echo "aborted: not flashing" >&2
+            exit 1
+        fi
+    fi
+    remote_image="/tmp/spellx-original-boot.img"
+    echo "pushing verified backup to TWRP: $remote_image"
+    if ! adb -s "$serial" push "$backup" "$remote_image" >/dev/null; then
+        echo "error: failed to push backup to TWRP" >&2
+        exit 1
+    fi
+    device_hash="$(adb -s "$serial" shell sha256sum "$remote_image" </dev/null 2>/dev/null | tr -d '\r' | awk 'NR == 1 { print $1 }')"
+    device_hash_lc="${device_hash,,}"
+    if [[ "$device_hash_lc" != "$expected_lc" ]]; then
+        echo "error: refusing to write BOOT: on-device backup SHA-256 mismatch" >&2
+        echo "expected: $expected_lc" >&2
+        echo "actual:   $device_hash_lc" >&2
+        adb -s "$serial" shell "rm -f $remote_image" </dev/null >/dev/null 2>&1 || true
+        exit 1
+    fi
+    echo "on-device backup SHA-256 verified"
+    if ! adb -s "$serial" shell "dd if=$remote_image of=/dev/block/by-name/boot bs=4096" </dev/null; then
+        echo "error: writing BOOT through TWRP dd failed" >&2
+        exit 1
+    fi
+    if ! adb -s "$serial" shell 'sync' </dev/null; then
+        echo "error: sync after BOOT restore failed" >&2
+        exit 1
+    fi
+    adb -s "$serial" shell "rm -f $remote_image" </dev/null >/dev/null 2>&1 || true
+    if ! adb -s "$serial" reboot recovery >/dev/null 2>&1; then
+        echo "error: failed to request reboot to TWRP after restore; do not boot the restored image" >&2
+        print_twrp_steps
+        exit 1
+    fi
+    deadline=$((SECONDS + 120))
+    returned=false
+    while (( SECONDS < deadline )); do
+        state="$(adb -s "$serial" get-state 2>/dev/null || true)"
+        if [[ "$state" == "recovery" || "$state" == "device" ]]; then
+            version="$(adb -s "$serial" shell getprop ro.twrp.version </dev/null 2>/dev/null | tr -d '\r\n')"
+            if [[ -n "$version" ]]; then
+                returned=true
+                break
+            fi
+        fi
+        sleep 1
+    done
+    if [[ "$returned" != true ]]; then
+        echo "error: phone did not return to TWRP within 120s after restore" >&2
+        print_twrp_steps
+        exit 1
+    fi
+    echo "restore complete: verified original BOOT flashed through TWRP; phone is in TWRP"
+    exit 0
 fi
 
 if ! command -v heimdall >/dev/null 2>&1; then

@@ -215,8 +215,11 @@ The bench scripts in `scripts/` use the backed-up A30s boot v0 values above:
   is passed. Use `--check` to stop before flashing. A local rebuild has no
   accepted provenance and is not flashable by this script.
 - `scripts/a30s-restore.sh` restores the saved original BOOT image from the
-  backup path with matching SHA-256, only via `heimdall flash --BOOT`, after
-  confirmation. `--save-backup` records an existing backup and its hash.
+  backup path with matching SHA-256, either via `heimdall flash --BOOT` in
+  Download mode or with `--twrp` through TWRP adb (host and on-device SHA-256
+  checks, `dd` to the BOOT block device and a reboot back into TWRP without
+  starting the restored image), after confirmation. `--save-backup` records an
+  existing backup and its hash.
 - `scripts/a30s-read-log.sh` pulls `/sys/fs/pstore` over adb (TWRP or Linux)
   and falls back to capturing a debug UART serial port when adb or pstore files
   are unavailable. It reads selftest and probe ramoops records and never

@@ -71,12 +71,32 @@ for expected in \
     "selftest: irq controller=" \
     "selftest: timer frequency_hz=" \
     "selftest: sleep elapsed_us=" \
+    "selftest: timer interval ticks=" \
     "selftest: echo ready" \
     "selftest: echo Z" \
     "selftest: echo ok=true" \
     "selftest: alloc " \
     "restored=true" \
     "selftest: stack size=" \
+    "user: init started" \
+    "user: init spawned child" \
+    "user: init sent message with handle" \
+    "user: init got reply" \
+    "user: init saw peer close" \
+    "user: init child exited" \
+    "user: init exiting" \
+    "selftest: user init pass=true" \
+    "selftest: rights reduction pass=true" \
+    "selftest: stale handle rejection pass=true" \
+    "selftest: handle transfer pass=true" \
+    "selftest: oversized message rejected pass=true" \
+    "selftest: bad user pointer rejected pass=true" \
+    "selftest: peer closed notice pass=true" \
+    "selftest: ring completion pass=true" \
+    "selftest: user selftests pass=true" \
+    "user fault:" \
+    "selftest: user fault isolation pass=true" \
+    "selftest: user frames total=" \
     "selftest: watchdog " \
     "SELFTEST PASS"; do
     if ! grep -qF -- "$expected" "$log"; then
@@ -92,6 +112,16 @@ fi
 
 if ! grep -qE 'selftest: timer frequency_hz=[1-9][0-9]* interrupts=[1-9][0-9]*' "$log"; then
     echo "error: timer selftest did not report frequency and interrupt firing" >&2
+    exit 1
+fi
+
+if ! grep -qE 'selftest: timer interval ticks=4 observed=4 .*missing=false pass=true' "$log"; then
+    echo "error: timer interval selftest did not report passing statistics" >&2
+    exit 1
+fi
+
+if ! grep -qE 'selftest: user frames total=[1-9][0-9]* free=[1-9][0-9]* reserved=[1-9][0-9]* restored=true pass=true' "$log"; then
+    echo "error: userspace frame accounting did not report full restoration" >&2
     exit 1
 fi
 

@@ -194,10 +194,7 @@ wait_for_recovery() {
 restore_boot_backup() {
     echo "restoring verified Gentoo BOOT backup..."
     require_ready_device
-    if ! adb -s "$serial" shell reboot download; then
-        echo "error: failed to reboot device into Download mode for restore" >&2
-        return 1
-    fi
+    adb -s "$serial" shell reboot download >/dev/null 2>&1 || true
     if ! wait_for_download_mode; then
         echo "error: device did not enter Download mode within ${timeout_seconds}s for restore" >&2
         return 1
@@ -226,10 +223,9 @@ while (( iteration <= iterations )); do
     fi
 
     echo "iteration $iteration/$iterations: rebooting to Download mode"
-    if ! adb -s "$serial" shell reboot download; then
-        echo "error: failed to reboot device into Download mode" >&2
-        exit 1
-    fi
+    # adb returns before the reboot unless the transport closes first; the
+    # Download mode wait below is the success check.
+    adb -s "$serial" shell reboot download >/dev/null 2>&1 || true
     if ! wait_for_download_mode; then
         echo "error: device did not enter Download mode within ${timeout_seconds}s" >&2
         exit 1

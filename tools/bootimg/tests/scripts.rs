@@ -9,9 +9,32 @@ fn a30s_scripts_pass_bash_syntax_check() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scripts = [
         "a30s-boot-image.sh",
+        "a30s-fetch-image.sh",
         "a30s-flash.sh",
         "a30s-read-log.sh",
         "a30s-restore.sh",
+    ];
+    for script in scripts {
+        let path = repo_root.join("scripts").join(script);
+        assert!(path.is_file(), "missing script {}", path.display());
+        let status = Command::new("bash").arg("-n").arg(&path).status();
+        assert!(
+            matches!(status, Ok(value) if value.success()),
+            "bash -n failed or could not run for {}: {:?}",
+            path.display(),
+            status
+        );
+    }
+}
+
+#[test]
+fn qemu_scripts_pass_bash_syntax_check() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scripts = [
+        "run-qemu-aarch64.sh",
+        "run-qemu-aarch64-relocated.sh",
+        "run-qemu-probe.sh",
+        "run-qemu-riscv64.sh",
     ];
     for script in scripts {
         let path = repo_root.join("scripts").join(script);
@@ -100,6 +123,127 @@ fn read_log_script_supports_pstore_and_serial() {
     assert!(script.contains("SPDX-License-Identifier: GPL-2.0-only"));
     assert!(!script.contains("sudo "));
     assert!(!script.contains("heimdall "));
+}
+
+#[test]
+fn fetch_script_verifies_successful_main_ci_artifact_and_provenance() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = read_script(&repo_root, "a30s-fetch-image.sh");
+    for required in [
+        "SPDX-License-Identifier: GPL-2.0-only",
+        "a30s-boot-artifacts",
+        "--workflow CI",
+        "--event push",
+        "--branch main",
+        "--status success",
+        "headSha",
+        "gh auth status",
+        "run download",
+        ".sha256",
+        "ci-verify",
+        ".fetched",
+        "source=github-actions",
+        "artifact=",
+        "image_sha256=",
+        "boot-selftest.img",
+        "boot-probe.img",
+        "--commit",
+        "--run-id",
+        "--output",
+        "--name",
+    ] {
+        assert!(
+            script.contains(required),
+            "a30s-fetch-image.sh is missing {required:?}"
+        );
+    }
+    assert!(
+        !script.contains("ci-mark"),
+        "a30s-fetch-image.sh must not create CI markers"
+    );
+    assert!(
+        !script.contains("sudo "),
+        "a30s-fetch-image.sh must not request root"
+    );
+}
+
+#[test]
+fn flash_script_requires_fetched_image_sidecars_and_current_head() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = read_script(&repo_root, "a30s-flash.sh");
+    for required in [
+        ".sha256",
+        ".fetched",
+        ".ci",
+        "image_sha256",
+        "source",
+        "github-actions",
+        "a30s-boot-artifacts",
+        "run_id",
+        "git -C \"$repo_root\" rev-parse HEAD",
+        "current HEAD",
+        "provenance commit",
+        "ci-verify",
+        "--image-sha256",
+        "--fetched",
+    ] {
+        assert!(
+            script.contains(required),
+            "a30s-flash.sh is missing {required:?}"
+        );
+    }
+}
+
+#[test]
+fn fetch_script_rejects_missing_successful_run_without_network(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let temp = TempDir::new("fetch-no-run")?;
+    let bin_dir = temp.path.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let fake_gh = bin_dir.join("gh");
+    fs::write(
+        &fake_gh,
+        "#!/usr/bin/env bash\nset -euo pipefail\ncase \"$1 $2\" in\n  'auth status') exit 0 ;;\n  'run list') exit 0 ;;\n  *) echo \"unexpected gh call: $*\" >&2; exit 99 ;;\nesac\n",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755))?;
+    }
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new("bash")
+        .arg(repo_root.join("scripts/a30s-fetch-image.sh"))
+        .args([
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--name",
+            "boot",
+            "--output",
+            temp.path.join("out").to_string_lossy().as_ref(),
+        ])
+        .env("PATH", path)
+        .output()?;
+    assert!(
+        !output.status.success(),
+        "fetch should fail without a successful run\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no successful CI workflow run on main found"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !temp.path.join("out").exists(),
+        "fetch must not create the output directory when no run is accepted"
+    );
+    Ok(())
 }
 
 struct TempDir {

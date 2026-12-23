@@ -111,15 +111,63 @@ jobs:
       - run: cargo build --workspace --exclude bootimg --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
 
   a30s-image:
+    needs:
+      - fmt
+      - unsafe-check
+      - wording-check
+      - quirks-check
+      - dts-check
+      - bootimg
+      - clippy
+      - host-clippy
+      - host-test
+      - build
+      - boot-aarch64
+      - boot-riscv64
+      - selftest-aarch64
+      - selftest-riscv64
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
       - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
-      - run: cargo build -p spellx-kernel --target aarch64-unknown-none --bin spellx --features galaxy-a30s
-      - run: cargo run -q -p bootimg -- validate-kernel target/aarch64-unknown-none/debug/spellx
-      - run: scripts/a30s-boot-image.sh --kernel target/aarch64-unknown-none/debug/spellx --output target/a30s/boot.img
+      - run: cargo build -p spellx-kernel --target aarch64-unknown-none --bin spellx --features galaxy-a30s --target-dir target/a30s/build/boot
+      - run: cargo run -q -p bootimg -- validate-kernel target/a30s/build/boot/aarch64-unknown-none/debug/spellx
+      - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/boot/aarch64-unknown-none/debug/spellx --output target/a30s/boot.img
       - run: cargo run -q -p bootimg -- check --require-kernel-header target/a30s/boot.img
+      - run: cargo build -p spellx-kernel --target aarch64-unknown-none --bin spellx --features galaxy-a30s,selftest --target-dir target/a30s/build/selftest
+      - run: cargo run -q -p bootimg -- validate-kernel target/a30s/build/selftest/aarch64-unknown-none/debug/spellx
+      - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/selftest/aarch64-unknown-none/debug/spellx --output target/a30s/boot-selftest.img
+      - run: cargo run -q -p bootimg -- check --require-kernel-header target/a30s/boot-selftest.img
+      - run: cargo build -p spellx-kernel --target aarch64-unknown-none --bin spellx --features galaxy-a30s,a30s-probe --target-dir target/a30s/build/probe
+      - run: cargo run -q -p bootimg -- validate-kernel target/a30s/build/probe/aarch64-unknown-none/debug/spellx
+      - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/probe/aarch64-unknown-none/debug/spellx --output target/a30s/boot-probe.img
+      - run: cargo run -q -p bootimg -- check --require-kernel-header target/a30s/boot-probe.img
+      - name: Write sidecar hashes and CI markers
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          for image in target/a30s/boot.img target/a30s/boot-selftest.img target/a30s/boot-probe.img; do
+            digest="$(cargo run -q -p bootimg -- hash "$image")"
+            printf '%s  %s\n' "$digest" "$(basename "$image")" > "${image}.sha256"
+            cargo run -q -p bootimg -- ci-mark --image "$image" --marker "${image}.ci" --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID"
+            cargo run -q -p bootimg -- ci-verify --image "$image" --marker "${image}.ci"
+          done
+      - name: Upload A30s boot artifacts
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: a30s-boot-artifacts
+          if-no-files-found: error
+          path: |
+            target/a30s/boot.img
+            target/a30s/boot.img.sha256
+            target/a30s/boot.img.ci
+            target/a30s/boot-selftest.img
+            target/a30s/boot-selftest.img.sha256
+            target/a30s/boot-selftest.img.ci
+            target/a30s/boot-probe.img
+            target/a30s/boot-probe.img.sha256
+            target/a30s/boot-probe.img.ci
 
   boot-aarch64:
     runs-on: ubuntu-latest
@@ -128,6 +176,8 @@ jobs:
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
       - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler qemu-system-arm
       - run: scripts/run-qemu-aarch64.sh
+      - run: scripts/run-qemu-aarch64-relocated.sh
+      - run: scripts/run-qemu-probe.sh
 
   boot-riscv64:
     runs-on: ubuntu-latest

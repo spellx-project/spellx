@@ -153,4 +153,4 @@ if ! "$tool" check --require-kernel-header "$output"; then
     exit 1
 fi
 
-echo "boot image built and checked; CI must write its sidecar .ci marker before scripts/a30s-flash.sh will flash it."
+echo "boot image built and checked; only images fetched from a successful main CI run with scripts/a30s-fetch-image.sh have the sidecars scripts/a30s-flash.sh requires before flashing."

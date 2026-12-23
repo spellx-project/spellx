@@ -171,6 +171,20 @@ marker is bound to the exact image bytes by SHA-256; altering the image after
 marking requires a new marker. The marker records CI's result rather than
 acting as a cryptographic signature, so only CI jobs should create it.
 
+The marker records CI status. Where the image came from and which run was
+verified on the host is recorded separately by `scripts/a30s-fetch-image.sh`
+in an `<image>.fetched` provenance sidecar; the fetch script never creates or
+modifies `.ci` markers.
+
+On a push to `main`, the CI `a30s-image` job runs after all other checks and
+builds `boot.img`, `boot-selftest.img` and `boot-probe.img` for
+`galaxy-a30s`. It validates each kernel with `validate-kernel`, validates
+each image with `check --require-kernel-header`, writes an `<image>.sha256`
+sidecar and a `.ci` marker for every image, and uploads the three images and
+their sidecars as the `a30s-boot-artifacts` artifact. Pull-request runs build
+and validate the images but do not write markers or upload artifacts. A local
+rebuild has no accepted provenance and is not flashable.
+
 ## A30s scripts
 
 The bench scripts in `scripts/` use the backed-up A30s boot v0 values above:
@@ -182,16 +196,31 @@ The bench scripts in `scripts/` use the backed-up A30s boot v0 values above:
   kernel is the ELF64 AArch64 SpellX binary at
   `target/aarch64-unknown-none/debug/spellx`, which bootimg converts to raw
   arm64 Image bytes; an explicit `--kernel` may be either an ELF or a raw Image.
+- `scripts/a30s-fetch-image.sh` downloads the `a30s-boot-artifacts` artifact
+  with `gh` from a successful `CI` workflow push run on `main` whose head SHA
+  matches the checked-out commit (or `--commit`); an explicit `--run-id` is
+  verified against the same workflow, event, branch, conclusion and head SHA
+  fields. It verifies each `.sha256` sidecar and `.ci` marker, checks that the
+  marker commit and run id match the selected run, and atomically installs the
+  requested images plus a generated `<image>.fetched` provenance sidecar. It
+  never creates or modifies CI markers. Options:
+  `--name boot|boot-selftest|boot-probe|all` (default `all`) and
+  `--output DIR` (default `target/a30s`).
 - `scripts/a30s-flash.sh` requires a verified original BOOT backup with
-  SHA-256, a verified CI marker, and `bootimg check --require-kernel-header`.
-  It only runs `heimdall flash --BOOT <image>` and prompts for confirmation
-  unless `--yes` is passed. Use `--check` to stop before flashing.
+  SHA-256, the image `.sha256` sidecar, the `.fetched` provenance sidecar, a
+  verified CI marker whose commit matches both the provenance and the current
+  git HEAD and whose run id and image digest match, and
+  `bootimg check --require-kernel-header`. It only runs
+  `heimdall flash --BOOT <image>` and prompts for confirmation unless `--yes`
+  is passed. Use `--check` to stop before flashing. A local rebuild has no
+  accepted provenance and is not flashable by this script.
 - `scripts/a30s-restore.sh` restores the saved original BOOT image from the
   backup path with matching SHA-256, only via `heimdall flash --BOOT`, after
   confirmation. `--save-backup` records an existing backup and its hash.
 - `scripts/a30s-read-log.sh` pulls `/sys/fs/pstore` over adb (TWRP or Linux)
   and falls back to capturing a debug UART serial port when adb or pstore files
-  are unavailable. It never writes to the phone.
+  are unavailable. It reads selftest and probe ramoops records and never
+  writes to the phone.
 
 None of the scripts request root; only Heimdall may need udev permissions or
 explicit user elevation on the host. No script flashes automatically, and no
@@ -201,8 +230,10 @@ script flashes any partition other than `BOOT`.
 
 ```sh
 cargo test -p bootimg
-bash -n scripts/a30s-boot-image.sh scripts/a30s-flash.sh \
-    scripts/a30s-read-log.sh scripts/a30s-restore.sh
+bash -n scripts/a30s-boot-image.sh scripts/a30s-fetch-image.sh \
+    scripts/a30s-flash.sh scripts/a30s-read-log.sh scripts/a30s-restore.sh \
+    scripts/run-qemu-aarch64.sh scripts/run-qemu-aarch64-relocated.sh \
+    scripts/run-qemu-probe.sh scripts/run-qemu-riscv64.sh
 ```
 
 The crate tests cover synthetic version 0, 1 and 2 images, appended and
@@ -210,4 +241,5 @@ separate DTBs, reproducible builds, arm64 header validation and generation,
 ELF64 AArch64 kernel layout conversion and rejection cases, repack comparison,
 SHA-1 id verification, CI marker verification and `[boot_image]` parsing.
 `tests/scripts.rs` runs `bash -n` and checks the bench scripts for the
-authoritative values, BOOT-only flashing and read-only logging.
+authoritative values, BOOT-only flashing, CI marker and fetch provenance sidecar
+requirements, read-only logging and the QEMU boot script syntax.

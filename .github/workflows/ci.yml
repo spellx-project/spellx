@@ -44,9 +44,9 @@ jobs:
       - name: Restore apt package cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/apt-cache/dtc
-          key: apt-${{ runner.os }}-dtc-${{ hashFiles('ci/apt-packages.txt') }}
-      - run: bash ci/install-apt-packages.sh dtc "${{ runner.temp }}/apt-cache/dtc"
+          path: target/ci-apt/dtc
+          key: apt-linux-dtc-${{ hashFiles('ci/apt-packages.txt') }}
+      - run: bash ci/install-apt-packages.sh dtc target/ci-apt/dtc
       - run: |
           for dts in devices/*/devicetree.dts; do
             dtc -I dts -O dtb -o /dev/null "$dts"
@@ -78,9 +78,9 @@ jobs:
       - name: Restore apt package cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/apt-cache/dtc
-          key: apt-${{ runner.os }}-dtc-${{ hashFiles('ci/apt-packages.txt') }}
-      - run: bash ci/install-apt-packages.sh dtc "${{ runner.temp }}/apt-cache/dtc"
+          path: target/ci-apt/dtc
+          key: apt-linux-dtc-${{ hashFiles('ci/apt-packages.txt') }}
+      - run: bash ci/install-apt-packages.sh dtc target/ci-apt/dtc
       # Bare-metal targets ship no libtest and Cargo still builds the library
       # test target under --all-targets (rust-lang/cargo#14571).
       # tools/bootimg is a host-only standard-library tool.
@@ -119,9 +119,9 @@ jobs:
       - name: Restore apt package cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/apt-cache/dtc
-          key: apt-${{ runner.os }}-dtc-${{ hashFiles('ci/apt-packages.txt') }}
-      - run: bash ci/install-apt-packages.sh dtc "${{ runner.temp }}/apt-cache/dtc"
+          path: target/ci-apt/dtc
+          key: apt-linux-dtc-${{ hashFiles('ci/apt-packages.txt') }}
+      - run: bash ci/install-apt-packages.sh dtc target/ci-apt/dtc
       # tools/bootimg is a host-only standard-library tool.
       - run: cargo build --workspace --exclude bootimg --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
 
@@ -148,9 +148,9 @@ jobs:
       - name: Restore apt package cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/apt-cache/dtc
-          key: apt-${{ runner.os }}-dtc-${{ hashFiles('ci/apt-packages.txt') }}
-      - run: bash ci/install-apt-packages.sh dtc "${{ runner.temp }}/apt-cache/dtc"
+          path: target/ci-apt/dtc
+          key: apt-linux-dtc-${{ hashFiles('ci/apt-packages.txt') }}
+      - run: bash ci/install-apt-packages.sh dtc target/ci-apt/dtc
       - run: cargo build -p spellx-kernel --target aarch64-unknown-none --bin spellx --features galaxy-a30s --target-dir target/a30s/build/boot
       - run: cargo run -q -p bootimg -- validate-kernel target/a30s/build/boot/aarch64-unknown-none/debug/spellx
       - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/boot/aarch64-unknown-none/debug/spellx --output target/a30s/boot.img
@@ -197,9 +197,9 @@ jobs:
       - name: Restore apt package cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/apt-cache/qemu-arm
-          key: apt-${{ runner.os }}-qemu-arm-${{ hashFiles('ci/apt-packages.txt') }}
-      - run: bash ci/install-apt-packages.sh qemu-arm "${{ runner.temp }}/apt-cache/qemu-arm"
+          path: target/ci-apt/qemu-arm
+          key: apt-linux-qemu-arm-${{ hashFiles('ci/apt-packages.txt') }}
+      - run: bash ci/install-apt-packages.sh qemu-arm target/ci-apt/qemu-arm
       - run: scripts/run-qemu-aarch64.sh
       - run: scripts/run-qemu-aarch64-relocated.sh
       - run: scripts/run-qemu-probe.sh
@@ -212,9 +212,9 @@ jobs:
       - name: Restore apt package cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/apt-cache/qemu-riscv
-          key: apt-${{ runner.os }}-qemu-riscv-${{ hashFiles('ci/apt-packages.txt') }}
-      - run: bash ci/install-apt-packages.sh qemu-riscv "${{ runner.temp }}/apt-cache/qemu-riscv"
+          path: target/ci-apt/qemu-riscv
+          key: apt-linux-qemu-riscv-${{ hashFiles('ci/apt-packages.txt') }}
+      - run: bash ci/install-apt-packages.sh qemu-riscv target/ci-apt/qemu-riscv
       - run: scripts/run-qemu-riscv64.sh
 
   selftest-aarch64:
@@ -225,9 +225,9 @@ jobs:
       - name: Restore apt package cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/apt-cache/qemu-arm
-          key: apt-${{ runner.os }}-qemu-arm-${{ hashFiles('ci/apt-packages.txt') }}
-      - run: bash ci/install-apt-packages.sh qemu-arm "${{ runner.temp }}/apt-cache/qemu-arm"
+          path: target/ci-apt/qemu-arm
+          key: apt-linux-qemu-arm-${{ hashFiles('ci/apt-packages.txt') }}
+      - run: bash ci/install-apt-packages.sh qemu-arm target/ci-apt/qemu-arm
       - run: scripts/run-qemu-selftest.sh aarch64
       - run: scripts/run-qemu-selftest-wx.sh aarch64
 
@@ -239,8 +239,8 @@ jobs:
       - name: Restore apt package cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/apt-cache/qemu-riscv
-          key: apt-${{ runner.os }}-qemu-riscv-${{ hashFiles('ci/apt-packages.txt') }}
-      - run: bash ci/install-apt-packages.sh qemu-riscv "${{ runner.temp }}/apt-cache/qemu-riscv"
+          path: target/ci-apt/qemu-riscv
+          key: apt-linux-qemu-riscv-${{ hashFiles('ci/apt-packages.txt') }}
+      - run: bash ci/install-apt-packages.sh qemu-riscv target/ci-apt/qemu-riscv
       - run: scripts/run-qemu-selftest.sh riscv64
       - run: scripts/run-qemu-selftest-wx.sh riscv64

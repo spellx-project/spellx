@@ -135,10 +135,14 @@ Build the selftest variant with both features:
 cargo build --workspace --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s,spellx-kernel/selftest
 ```
 
-The selftest checks the timer, allocation counters and serial echo when a
-serial console is present, writes `SELFTEST PASS` or `SELFTEST FAIL` to the
-ramoops dmesg record, and resets the phone through PSCI when no serial console
-is present.
+The selftest records the runtime boot fields, memory-map summary, interrupt
+controller name, version and grouping, timer frequency and fired interrupt
+count, watchdog state, measured peak kernel stack use, and per-test results for
+timer sleep, serial echo when a console is present, allocation restoration,
+stack bound and CPU parking. It writes `SELFTEST PASS` or `SELFTEST FAIL` to
+the TWRP pmsg record, sets the recovery reason, keeps the S3C2410 watchdog armed
+and resets through PMU `SWRESET` with a PSCI fallback, so the phone returns to
+TWRP where `scripts/a30s-read-log.sh` can capture the record.
 
 Build the probe variant with both features:
 
@@ -199,13 +203,17 @@ Normal images without that feature halt instead.
 
 ### Autonomous probe loop
 
-`scripts/a30s-autonomous-probe.sh` drives the userless loop over a phone that
-is already in TWRP and connected over adb. It runs `adb shell reboot download`,
-waits for Heimdall, runs `scripts/a30s-flash.sh target/a30s/boot-probe.img
---yes` (which verifies the backup, image, CI marker and current HEAD and
-flashes BOOT only), waits for the probe image to boot and auto-reboot back to
-TWRP, pulls `/sys/fs/pstore` with `scripts/a30s-read-log.sh`, and checks the
-newest log directory for `probe: runtime_base=`. Options include `--serial`,
+`scripts/a30s-autonomous-probe.sh` drives the userless probe or selftest loop
+over a phone that is already in TWRP and connected over adb. It runs
+`adb shell reboot download`, waits for Heimdall, runs
+`scripts/a30s-flash.sh` on the selected image with `--yes` (which verifies the
+backup, image, CI marker and current HEAD and flashes BOOT only), waits for
+the image to boot and auto-reboot back to TWRP, pulls `/sys/fs/pstore` with
+`scripts/a30s-read-log.sh`, and checks the newest log directory for the
+selected marker. By default it flashes `target/a30s/boot-probe.img` and looks
+for `probe: runtime_base=`. `--selftest` selects
+`target/a30s/boot-selftest.img` and `SELFTEST PASS`; `--image PATH` and
+`--marker TEXT` select custom values. Other options include `--serial`,
 `--iterations N`, `--timeout SECONDS` and `--restore`; `--restore` reboots to
 Download mode and runs `scripts/a30s-restore.sh --yes` to put the verified
 Gentoo BOOT backup back after the loop.
@@ -451,11 +459,14 @@ recovery kernel does configure pmsg and exposes `pmsg-ramoops-0` from its own
 region at `0x92400000`. The probe writes its TWRP pmsg record at `0x92404000`
 so TWRP's `pmsg-ramoops-0` contains the probe line and early boot log. The
 kernel writes early console output into the console zone at the end of the
-SpellX region and writes panic, fault and selftest records into the dmesg
-record zone, both in the Linux pstore ramoops format, so read them from
-`/sys/fs/pstore` first. The selftest build writes `SELFTEST PASS` or
-`SELFTEST FAIL` to the dmesg record and resets through PSCI when no serial
-console is present. No UART driver is required for this board.
+SpellX region and writes panic and fault records into the dmesg record zone,
+both in the Linux pstore ramoops format, so read them from `/sys/fs/pstore`
+first. On the A30s the selftest build, like the probe build, installs the TWRP
+pmsg region as its current record target after final mappings, writes
+`SELFTEST PASS` or `SELFTEST FAIL` and the early boot log there, and returns to
+TWRP through the recovery reason and PMU `SWRESET` while the watchdog remains
+armed. On QEMU selftest images without a serial console, the selftest resets
+through PSCI. No UART driver is required for this board.
 
 ### After a crash or a failed boot
 

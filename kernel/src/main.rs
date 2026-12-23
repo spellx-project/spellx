@@ -23,7 +23,10 @@ mod board {
     include!(concat!(env!("OUT_DIR"), "/board.rs"));
 }
 
-#[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+#[cfg(all(
+    feature = "galaxy-a30s",
+    any(feature = "a30s-probe", feature = "selftest")
+))]
 mod a30s_recovery {
     use core::sync::atomic::{fence, Ordering};
 
@@ -61,16 +64,11 @@ mod a30s_recovery {
     const TWRP_RAMOOPS_PMSG_BASE: usize = 0x9240_0000 + TWRP_RAMOOPS_RECORD_SIZE;
     const TWRP_RAMOOPS_PMSG_SIZE: usize = 0x4000;
 
-    // Fdt values are large enough that parsing one on the kernel stack during
-    // recovery setup overflows the stack; keep the parsed node table in BSS.
-    static RECOVERY_FDT: framework::spin::SpinLock<Fdt<'static>> =
-        framework::spin::SpinLock::new(Fdt::empty());
-
     fn with_recovery_fdt<T>(
         dtb: &'static [u8],
         inspect: impl FnOnce(&Fdt<'static>) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
-        let mut fdt = RECOVERY_FDT.lock();
+        let mut fdt: Fdt<'static> = Fdt::empty();
         fdt.parse_into(dtb).map_err(|_| "invalid devicetree")?;
         inspect(&fdt)
     }
@@ -79,7 +77,6 @@ mod a30s_recovery {
         with_recovery_fdt(dtb, |fdt| {
             let reboot = fdt
                 .nodes()
-                .iter()
                 .find(|node| {
                     node.compatibles()
                         .any(|compatible| compatible == "exynos,reboot")
@@ -88,7 +85,6 @@ mod a30s_recovery {
             let pmu_base = reboot.u32_property("pmu_base").ok_or("missing pmu_base")? as usize;
             let pmu = fdt
                 .nodes()
-                .iter()
                 .find(|node| {
                     node.compatibles()
                         .any(|compatible| compatible == "samsung,exynos7885-pmu")
@@ -126,11 +122,10 @@ mod a30s_recovery {
         Ok(())
     }
 
-    pub fn arm_watchdog(dtb: &'static [u8]) -> Result<(), &'static str> {
+    pub fn arm_watchdog(dtb: &'static [u8]) -> Result<u32, &'static str> {
         let (resources, timeout_sec) = with_recovery_fdt(dtb, |fdt| {
             let watchdog = fdt
                 .nodes()
-                .iter()
                 .find(|node| {
                     node.compatibles()
                         .any(|compatible| compatible == "samsung,exynos8-wdt")
@@ -144,7 +139,7 @@ mod a30s_recovery {
             .configure(OSCCLK_HZ, timeout_sec)
             .map_err(|_| "watchdog configure failed")?;
         framework::executor::block_on(driver.start()).map_err(|_| "watchdog start failed")?;
-        Ok(())
+        Ok(timeout_sec)
     }
 
     pub fn write_twrp_pmsg(message: &[u8], log: &[u8]) -> Result<(), PstoreError> {
@@ -340,20 +335,30 @@ async fn selftest_echo() -> bool {
 #[cfg(feature = "selftest")]
 async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     let sleep_ok = if timer_ready {
+        let frequency_hz = Timer::frequency_hz();
+        let interrupts_before = Timer::interrupt_count();
         let before_sleep = Timer::now();
         Timer::sleep(Duration::from_millis(100)).await;
         let after_sleep = Timer::now();
         let elapsed = after_sleep.saturating_sub(before_sleep);
-        let sleep_ok =
-            elapsed >= Duration::from_millis(95) && elapsed <= Duration::from_millis(1500);
+        let interrupts = Timer::interrupt_count().saturating_sub(interrupts_before);
+        let sleep_ok = elapsed >= Duration::from_millis(95)
+            && elapsed <= Duration::from_millis(1500)
+            && interrupts > 0;
         print_args(format_args!(
-            "selftest: sleep elapsed_us={}\n",
-            elapsed.as_micros()
+            "selftest: timer frequency_hz={frequency_hz} interrupts={interrupts}\n"
+        ));
+        print_args(format_args!(
+            "selftest: sleep elapsed_us={} pass={sleep_ok}\n",
+            elapsed.as_micros(),
         ));
         sleep_ok
     } else {
         print_args(format_args!(
-            "selftest: sleep skipped (timer unavailable)\n"
+            "selftest: timer frequency_hz=0 interrupts=0\n"
+        ));
+        print_args(format_args!(
+            "selftest: sleep skipped (timer unavailable) pass=false\n"
         ));
         false
     };
@@ -364,7 +369,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         print_args(format_args!("selftest: echo skipped (no serial)\n"));
         true
     };
-    print_args(format_args!("selftest: echo ok={}\n", echo_ok));
+    print_args(format_args!(
+        "selftest: echo ok={} skipped={} pass={}\n",
+        echo_ok, !has_serial, echo_ok
+    ));
 
     let before = framework::mm::frame::GLOBAL.stats();
     for iteration in 0u8..16 {
@@ -377,14 +385,26 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && before.reserved == after.reserved
         && before.free == after.free;
     print_args(format_args!(
-        "selftest: alloc total={} free={} reserved={} restored={}\n",
-        after.total, after.free, after.reserved, alloc_ok
+        "selftest: alloc total={} free={} reserved={} restored={} pass={}\n",
+        after.total, after.free, after.reserved, alloc_ok, alloc_ok
     ));
 
-    sleep_ok && echo_ok && alloc_ok
+    let stack_size = framework::stack::size();
+    let stack_peak = framework::stack::peak_used();
+    let stack_ok =
+        stack_size > 0 && stack_size <= 64 * 1024 && stack_peak > 0 && stack_peak <= stack_size;
+    print_args(format_args!(
+        "selftest: stack size={} peak={} pass={}\n",
+        stack_size, stack_peak, stack_ok
+    ));
+
+    sleep_ok && echo_ok && alloc_ok && stack_ok
 }
 
-#[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+#[cfg(all(
+    feature = "galaxy-a30s",
+    any(feature = "a30s-probe", feature = "selftest")
+))]
 fn probe_checkpoint(context: &framework::BootContext, label: &[u8]) {
     let mut line = [0u8; 128];
     let Some(len) = framework::boot::format_probe_line(
@@ -416,10 +436,19 @@ fn kmain(context: framework::BootContext) -> ! {
         }
     };
 
-    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]
+    let mut watchdog_timeout: Option<u32> = None;
+
+    #[cfg(all(
+        feature = "galaxy-a30s",
+        any(feature = "a30s-probe", feature = "selftest")
+    ))]
     probe_checkpoint(&context, b"\ncheckpoint: mm_ready\n");
 
-    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    #[cfg(all(
+        feature = "galaxy-a30s",
+        any(feature = "a30s-probe", feature = "selftest")
+    ))]
     {
         if let Some(region) = context.board.probe_pmsg {
             framework::pstore::install_current_ramoops(Some(region));
@@ -431,12 +460,23 @@ fn kmain(context: framework::BootContext) -> ! {
         }
         probe_checkpoint(&context, b"\ncheckpoint: reason_done\n");
         match a30s_recovery::arm_watchdog(context.devicetree()) {
-            Ok(()) => log.error(format_args!("a30s recovery: watchdog armed")),
+            Ok(timeout_sec) => {
+                log.error(format_args!(
+                    "a30s recovery: watchdog armed timeout_sec={timeout_sec}"
+                ));
+                #[cfg(feature = "selftest")]
+                {
+                    watchdog_timeout = Some(timeout_sec);
+                }
+            }
             Err(error) => log.error(format_args!("a30s watchdog setup failed: {error}")),
         }
         probe_checkpoint(&context, b"\ncheckpoint: watchdog_done\n");
     }
-    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    #[cfg(all(
+        feature = "galaxy-a30s",
+        any(feature = "a30s-probe", feature = "selftest")
+    ))]
     probe_checkpoint(&context, b"\ncheckpoint: prepare_ready\n");
 
     // The stock firmware devicetree hands over the display through
@@ -450,10 +490,14 @@ fn kmain(context: framework::BootContext) -> ! {
             framework::console::set_writer(console_write);
         }
     }
-    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    #[cfg(all(
+        feature = "galaxy-a30s",
+        any(feature = "a30s-probe", feature = "selftest")
+    ))]
     probe_checkpoint(&context, b"\ncheckpoint: framebuffer_ready\n");
 
     let (mut board, required_failure) = board::probe(context.devicetree(), log);
+    let watchdog_bound = board.watchdog.is_some();
     let has_serial = board.serial.is_some();
     #[cfg(not(feature = "selftest"))]
     let _ = has_serial;
@@ -461,7 +505,7 @@ fn kmain(context: framework::BootContext) -> ! {
         *CONSOLE.lock() = Some(device);
         framework::console::set_writer(console_write);
     }
-    if board.watchdog.is_some() {
+    if watchdog_bound {
         // Leave the S-Boot watchdog active: a hang still resets and ramoops survives.
         print_args(format_args!("watchdog: bound\n"));
     }
@@ -517,25 +561,104 @@ fn kmain(context: framework::BootContext) -> ! {
 
             #[cfg(feature = "selftest")]
             {
-                match framework::psci::park_secondaries(context.devicetree()) {
-                    Ok(report) => print_args(format_args!(
-                        "selftest: park requested={} parked={} already_on={} failed={}\n",
-                        report.requested, report.parked, report.already_on, report.failed
-                    )),
-                    Err(error) => print_args(format_args!("selftest: park skipped: {error}\n")),
+                print_args(format_args!(
+                    "selftest: boot runtime_base=0x{:x} entry_el={} dtb_pointer=0x{:x}\n",
+                    context.kernel_physical_base, context.entry_el, context.boot_dtb_pointer
+                ));
+                print_args(format_args!(
+                    "selftest: memory regions={}\n",
+                    context.memory_map.len()
+                ));
+                for region in context.memory_map.regions() {
+                    print_args(format_args!(
+                        "selftest: memory base=0x{:x} len=0x{:x}\n",
+                        region.base, region.len
+                    ));
                 }
-                let passed = executor::block_on(run_selftest(has_serial, timer_ready));
+                let controller_ready = framework::irq::controller_ready();
+                match framework::irq::controller_info() {
+                    Some(info) => print_args(format_args!(
+                        "selftest: irq controller={} version={} grouping={} pass={}\n",
+                        info.name, info.version, info.grouping, controller_ready
+                    )),
+                    None => print_args(format_args!(
+                        "selftest: irq controller=none version=0 grouping=none pass=false\n"
+                    )),
+                }
+
+                let mut platform_ok = controller_ready;
+                match framework::psci::park_secondaries(context.devicetree()) {
+                    Ok(report) => {
+                        let park_ok = report.failed == 0
+                            && report.requested == report.parked + report.already_on;
+                        print_args(format_args!(
+                            "selftest: park requested={} parked={} already_on={} failed={} pass={}\n",
+                            report.requested,
+                            report.parked,
+                            report.already_on,
+                            report.failed,
+                            park_ok
+                        ));
+                        platform_ok &= park_ok;
+                    }
+                    Err(error) => {
+                        print_args(format_args!("selftest: park skipped: {error} pass=false\n"));
+                        platform_ok = false;
+                    }
+                }
+                let mut passed = executor::block_on(run_selftest(has_serial, timer_ready));
+                passed &= platform_ok;
+                #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]
+                {
+                    let armed = watchdog_timeout.is_some();
+                    let timeout_sec = watchdog_timeout.unwrap_or_default();
+                    print_args(format_args!(
+                        "selftest: watchdog bound={} armed={} timeout_sec={} pass={}\n",
+                        watchdog_bound, armed, timeout_sec, armed
+                    ));
+                    passed &= armed;
+                }
+                #[cfg(not(all(feature = "galaxy-a30s", feature = "selftest")))]
+                print_args(format_args!(
+                    "selftest: watchdog bound={} supported=false armed=false timeout_sec=0\n",
+                    watchdog_bound
+                ));
                 let marker: &[u8] = if passed {
                     b"SELFTEST PASS\n"
                 } else {
                     b"SELFTEST FAIL\n"
                 };
                 framework::console::write(marker);
+                #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]
+                {
+                    if let Err(error) = a30s_recovery::set_recovery_reason(context.devicetree()) {
+                        print_args(format_args!("selftest: recovery reason failed: {error}\n"));
+                    }
+                    print_args(format_args!("selftest: resetting through PMU SWRESET\n"));
+                }
                 if let Err(error) =
                     framework::pstore::write_record(marker, framework::console::early_log())
                 {
                     print_args(format_args!("ramoops: selftest record failed: {error}\n"));
                 }
+                #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]
+                {
+                    if let Err(error) = a30s_recovery::software_reset(context.devicetree()) {
+                        print_args(format_args!(
+                            "selftest: PMU software reset failed: {error}\n"
+                        ));
+                        let _ = framework::pstore::write_record(
+                            b"selftest: PMU reset failed, requesting PSCI reset\n",
+                            framework::console::early_log(),
+                        );
+                        if let Err(error) = framework::psci::system_reset() {
+                            print_args(format_args!("selftest: PSCI reset failed: {error}\n"));
+                            let _ = framework::pstore::write_error_record(marker);
+                        }
+                    }
+                    arch::halt();
+                }
+                #[cfg(not(all(feature = "galaxy-a30s", feature = "selftest")))]
                 if !has_serial {
                     if let Err(error) = framework::psci::system_reset() {
                         print_args(format_args!("psci: system reset failed: {error}\n"));
@@ -544,11 +667,14 @@ fn kmain(context: framework::BootContext) -> ! {
                 }
             }
 
-            #[cfg(feature = "auto-reboot")]
-            auto_reboot("boot");
+            #[cfg(not(all(feature = "galaxy-a30s", feature = "selftest")))]
+            {
+                #[cfg(feature = "auto-reboot")]
+                auto_reboot("boot");
 
-            #[cfg(not(feature = "auto-reboot"))]
-            arch::halt()
+                #[cfg(not(feature = "auto-reboot"))]
+                arch::halt()
+            }
         }
     }
 }

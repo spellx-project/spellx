@@ -140,9 +140,9 @@ fn find_framebuffer_node<'a>(fdt: &Fdt<'a>) -> Result<Node<'a>, FramebufferError
             return Ok(node);
         }
     }
-    for node in fdt.nodes() {
-        if is_descendant(fdt, *node, chosen.index()) && is_simple_framebuffer(*node) {
-            return Ok(*node);
+    for node in fdt.subtree(chosen) {
+        if is_simple_framebuffer(node) {
+            return Ok(node);
         }
     }
     Err(FramebufferError::MissingFramebuffer)
@@ -165,25 +165,6 @@ fn resolve_stdout<'a>(fdt: &Fdt<'a>, chosen: Node<'a>) -> Option<Node<'a>> {
 fn is_simple_framebuffer(node: Node<'_>) -> bool {
     node.compatibles()
         .any(|compatible| compatible == "simple-framebuffer")
-}
-
-fn is_descendant(fdt: &Fdt<'_>, node: Node<'_>, ancestor: usize) -> bool {
-    let mut current = node.parent_index();
-    let mut depth = 0usize;
-    while let Some(index) = current {
-        if index == ancestor {
-            return true;
-        }
-        if depth > 64 {
-            return false;
-        }
-        current = match fdt.node(index) {
-            Some(parent) => parent.parent_index(),
-            None => return false,
-        };
-        depth += 1;
-    }
-    false
 }
 
 fn property_str(value: &[u8]) -> Option<&str> {

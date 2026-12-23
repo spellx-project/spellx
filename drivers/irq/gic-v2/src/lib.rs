@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use framework::{DriverError, MmioError, MmioRegion, Register32, Register8, Resources};
-use irq::{InterruptSpecifier, IrqController, IrqError};
+use irq::{ControllerInfo, InterruptSpecifier, IrqController, IrqError};
 
 const GICD_CTLR: Register32<0x000> = Register32::new();
 const GICD_ISENABLER: Register32<0x100> = Register32::new();
@@ -88,6 +88,14 @@ fn mmio_error(_error: MmioError) -> IrqError {
 }
 
 impl IrqController for GicV2 {
+    fn info(&self) -> ControllerInfo {
+        ControllerInfo {
+            name: "gicv2",
+            version: 2,
+            grouping: "firmware",
+        }
+    }
+
     fn map_interrupt(&self, specifier: InterruptSpecifier) -> Result<u32, IrqError> {
         let cells = specifier.cells();
         if cells.len() != 3 {

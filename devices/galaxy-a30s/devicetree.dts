@@ -11,6 +11,9 @@
  * and exynos7885.dtsi. Watchdog follows the stock live DT dump:
  * ft/dtb.img.fdt0.dtb.dts;
  * the PMU syscon compatible follows the mainline exynos7885.dtsi.
+ * The live stock DT spells the GIC node interrupt-controller@123001000 even
+ * though its first reg entry starts at 0x12301000; keep that node name so
+ * generated probe paths match the firmware tree.
  */
 
 / {
@@ -153,7 +156,7 @@
         cpu_on = <0xc4000003>;
     };
 
-    gic: interrupt-controller@12301000 {
+    gic: interrupt-controller@123001000 {
         compatible = "arm,gic-400";
         #interrupt-cells = <3>;
         #address-cells = <0>;

@@ -65,7 +65,23 @@ impl InterruptSpecifier {
     }
 }
 
+/// Static description reported by an installed interrupt controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerInfo {
+    pub name: &'static str,
+    pub version: u8,
+    pub grouping: &'static str,
+}
+
 pub trait IrqController {
+    fn info(&self) -> ControllerInfo {
+        ControllerInfo {
+            name: "unknown",
+            version: 0,
+            grouping: "unknown",
+        }
+    }
+
     fn map_interrupt(&self, specifier: InterruptSpecifier) -> Result<u32, IrqError>;
 
     fn enable(&mut self, number: u32) -> Result<(), IrqError>;

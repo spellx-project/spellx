@@ -397,8 +397,14 @@ fn map_devices<A: PageTableArch, S: TableStorage>(
     }
     let mut regions: [(usize, usize); MAX_DEVICE_REGIONS] = [(0, 0); MAX_DEVICE_REGIONS];
     let mut count = 0usize;
+    let mut ancestors: [&str; crate::fdt::MAX_DEPTH] = [""; crate::fdt::MAX_DEPTH];
     for node in fdt.nodes() {
-        if skip_device_node(&fdt, *node) {
+        let depth = node.depth();
+        if let Some(slot) = ancestors.get_mut(depth) {
+            *slot = node.name();
+        }
+        let path = ancestors.get(..depth).unwrap_or(&[]);
+        if skip_device_node(node, path) {
             continue;
         }
         for region in node.regions() {
@@ -498,7 +504,7 @@ fn sort_regions(regions: &mut [(usize, usize)]) {
     }
 }
 
-fn skip_device_node(fdt: &Fdt<'_>, node: crate::fdt::Node<'_>) -> bool {
+fn skip_device_node(node: crate::fdt::Node<'_>, ancestors: &[&str]) -> bool {
     let name = node.name();
     if name.is_empty()
         || name.starts_with("memory")
@@ -516,27 +522,9 @@ fn skip_device_node(fdt: &Fdt<'_>, node: crate::fdt::Node<'_>) -> bool {
             return true;
         }
     }
-    let mut ancestor = node.parent_index();
-    let mut depth = 0usize;
-    while let Some(index) = ancestor {
-        if depth > 16 {
-            break;
-        }
-        let parent = match fdt.node(index) {
-            Some(parent) => parent,
-            None => break,
-        };
-        let parent_name = parent.name();
-        if parent_name.starts_with("reserved-memory")
-            || parent_name.starts_with("cpus")
-            || parent_name == "chosen"
-        {
-            return true;
-        }
-        ancestor = parent.parent_index();
-        depth += 1;
-    }
-    false
+    ancestors.iter().any(|name| {
+        name.starts_with("reserved-memory") || name.starts_with("cpus") || *name == "chosen"
+    })
 }
 
 fn overlaps_ram(context: &BootContext, base: usize, len: usize) -> bool {

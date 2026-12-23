@@ -147,7 +147,7 @@ fn main() -> Result<(), io::Error> {
 
     let resolved_drivers: BTreeSet<String> = bindings.values().cloned().collect();
 
-    let has_match = fdt.nodes().iter().any(|node| {
+    let has_match = fdt.nodes().any(|node| {
         node.compatibles()
             .any(|compatible| bindings.contains_key(compatible))
     });
@@ -188,7 +188,8 @@ fn main() -> Result<(), io::Error> {
     let prefer_firmware_dtb = prefer_firmware_dtb(&fdt);
     let auto_reboot_seconds = resolve_auto_reboot_seconds(device_meta.auto_reboot_seconds)?;
     let probe_pmsg = if board_name == "galaxy-a30s"
-        && env::var_os("CARGO_FEATURE_A30S_PROBE").is_some()
+        && (env::var_os("CARGO_FEATURE_A30S_PROBE").is_some()
+            || env::var_os("CARGO_FEATURE_SELFTEST").is_some())
     {
         String::from(
             "Some(framework::pstore::RamoopsRegion { base: 0x92404000, len: 0x4000, record_size: 0x4000, console_size: 0 })",
@@ -451,17 +452,17 @@ fn probe_order(
     fdt: &Fdt<'_>,
     resolved: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, io::Error> {
-    let nodes = fdt.nodes();
+    let nodes: Vec<Node<'_>> = fdt.nodes().collect();
     let mut by_index: HashMap<usize, Node<'_>> = HashMap::new();
     let mut indegree: HashMap<usize, usize> = HashMap::new();
     let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
 
-    for node in nodes {
+    for node in &nodes {
         by_index.insert(node.index(), *node);
         indegree.insert(node.index(), 0);
     }
 
-    for node in nodes {
+    for node in &nodes {
         let mut dependencies = Vec::new();
         if let Some(phandle) = node.u32_property("interrupt-parent") {
             push_phandle_dependency(fdt, phandle, &mut dependencies);
@@ -488,7 +489,7 @@ fn probe_order(
     }
 
     let mut queue = VecDeque::new();
-    for node in nodes {
+    for node in &nodes {
         if indegree.get(&node.index()) == Some(&0) {
             queue.push_back(node.index());
         }
@@ -584,7 +585,7 @@ fn is_bound(node: &Node<'_>, resolved: &BTreeMap<String, String>) -> bool {
 }
 
 fn tree_matches(fdt: &Fdt<'_>, compatibles: &[String]) -> bool {
-    fdt.nodes().iter().any(|node| {
+    fdt.nodes().any(|node| {
         node.compatibles()
             .any(|compatible| compatibles.iter().any(|item| item == compatible))
     })
@@ -642,15 +643,10 @@ fn crate_ident(name: &str) -> String {
 fn collect_reserved_memory(fdt: &Fdt<'_>) -> Vec<MemoryRegion> {
     let mut regions = Vec::new();
     for node in fdt.nodes() {
-        let parent_index = match node.parent_index() {
-            Some(index) => index,
-            None => continue,
-        };
-        let parent = match fdt.node(parent_index) {
-            Some(parent) => parent,
-            None => continue,
-        };
-        if !parent.name().starts_with("reserved-memory") {
+        if !node
+            .parent_name()
+            .is_some_and(|name| name.starts_with("reserved-memory"))
+        {
             continue;
         }
         for region in node.regions() {

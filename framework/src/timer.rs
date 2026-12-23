@@ -17,6 +17,7 @@ const INVALID_IRQ: u32 = u32::MAX;
 static TIMER_IRQ: AtomicU32 = AtomicU32::new(INVALID_IRQ);
 static PROGRAMMED: AtomicU64 = AtomicU64::new(u64::MAX);
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
+static INTERRUPT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 struct Waiter {
     active: AtomicBool,
@@ -59,6 +60,14 @@ impl core::fmt::Display for TimerError {
 pub struct Timer;
 
 impl Timer {
+    pub fn frequency_hz() -> u64 {
+        frequency()
+    }
+
+    pub fn interrupt_count() -> u64 {
+        INTERRUPT_COUNT.load(Ordering::Acquire)
+    }
+
     pub fn now() -> Duration {
         ticks_to_duration(counter(), frequency())
     }
@@ -123,7 +132,7 @@ fn init_aarch64(fdt: &Fdt<'_>) -> Result<(), TimerError> {
             .compatibles()
             .any(|compatible| compatible == "arm,armv8-timer")
         {
-            timer_node = Some(*node);
+            timer_node = Some(node);
             break;
         }
     }
@@ -376,6 +385,7 @@ pub(crate) fn handle_timer_trap() {
 }
 
 pub(crate) fn timer_expired() {
+    INTERRUPT_COUNT.fetch_add(1, Ordering::AcqRel);
     let now = counter();
     for waiter in &WAITERS {
         if waiter.active.load(Ordering::Acquire) && now >= waiter.deadline.load(Ordering::Acquire) {

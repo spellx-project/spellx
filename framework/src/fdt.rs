@@ -16,8 +16,11 @@ const FDT_END: u32 = 9;
 
 const HEADER_LEN: usize = 40;
 
-// The live A30s firmware devicetree has 839 nodes.
-pub const MAX_NODES: usize = 1024;
+/// Maximum nesting depth accepted while validating or walking a devicetree.
+///
+/// The live firmware trees and QEMU trees are much shallower; this only bounds
+/// iterator state so tree walking does not need allocation or a node table.
+pub const MAX_DEPTH: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FdtError {
@@ -31,7 +34,7 @@ pub enum FdtError {
     UnexpectedEnd,
     MissingRoot,
     MultipleRoots,
-    TooManyNodes,
+    TooDeep,
     MissingEnd,
 }
 
@@ -48,7 +51,7 @@ impl fmt::Display for FdtError {
             Self::UnexpectedEnd => "unexpected devicetree node end",
             Self::MissingRoot => "devicetree has no root node",
             Self::MultipleRoots => "devicetree has multiple root nodes",
-            Self::TooManyNodes => "devicetree has too many nodes",
+            Self::TooDeep => "devicetree nesting is too deep",
             Self::MissingEnd => "devicetree is missing its end token",
         })
     }
@@ -56,23 +59,17 @@ impl fmt::Display for FdtError {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Node<'a> {
-    struct_block: &'a [u8],
-    strings: &'a [u8],
+    fdt: Fdt<'a>,
     name: &'a str,
     index: usize,
     parent: Option<usize>,
-    phandle: Option<u32>,
+    parent_name: Option<&'a str>,
+    token_offset: usize,
     props_start: usize,
-    props_end: usize,
-    addr_cells: u32,
-    size_cells: u32,
     parent_addr_cells: u32,
     parent_size_cells: u32,
-    mmio_base: Option<usize>,
-    mmio_len: Option<usize>,
-    irq_number: Option<u32>,
-    interrupt_cells: [u32; 4],
-    interrupt_cell_count: u8,
+    inherited_interrupt_parent: Option<u32>,
+    depth: usize,
 }
 
 impl<'a> Node<'a> {
@@ -88,38 +85,48 @@ impl<'a> Node<'a> {
         self.parent
     }
 
+    pub fn parent_name(&self) -> Option<&'a str> {
+        self.parent_name
+    }
+
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
     pub fn phandle(&self) -> Option<u32> {
-        self.phandle
+        self.u32_property("phandle")
+            .or_else(|| self.u32_property("linux,phandle"))
     }
 
     pub fn property(&self, name: &str) -> Option<&'a [u8]> {
+        let struct_block = self.fdt.struct_block;
+        let strings = self.fdt.strings;
         let mut pos = self.props_start;
-        let end = self.props_end;
-        while pos < end {
-            if pos.checked_add(4)? > end {
-                return None;
-            }
-            let token = be32_at(self.struct_block, pos)?;
+        while pos.checked_add(4)? <= struct_block.len() {
+            let token = be32_at(struct_block, pos)?;
             pos += 4;
             match token {
                 FDT_PROP => {
-                    if pos.checked_add(8)? > end {
+                    if pos.checked_add(8)? > struct_block.len() {
                         return None;
                     }
-                    let len = be32_at(self.struct_block, pos)? as usize;
+                    let len = be32_at(struct_block, pos)? as usize;
                     pos += 4;
-                    let nameoff = be32_at(self.struct_block, pos)? as usize;
+                    let nameoff = be32_at(struct_block, pos)? as usize;
                     pos += 4;
                     let value_end = pos.checked_add(len)?;
-                    if value_end > end || value_end > self.struct_block.len() {
+                    if value_end > struct_block.len() {
                         return None;
                     }
-                    let prop_name = cstr_at(self.strings, nameoff)?;
-                    let value = &self.struct_block[pos..value_end];
+                    let prop_name = cstr_at(strings, nameoff)?;
+                    let value = struct_block.get(pos..value_end)?;
                     if prop_name == name {
                         return Some(value);
                     }
                     pos = align4(value_end)?;
+                    if pos > struct_block.len() {
+                        return None;
+                    }
                 }
                 FDT_NOP => {}
                 _ => return None,
@@ -140,9 +147,8 @@ impl<'a> Node<'a> {
     }
 
     pub fn mmio(&self) -> Option<MmioRegion> {
-        let base = self.mmio_base?;
-        let len = self.mmio_len?;
-        Some(MmioRegion::device(base, len))
+        let region = self.regions().next()?;
+        Some(MmioRegion::device(region.base, region.len))
     }
 
     pub fn regions(&self) -> Regions<'a> {
@@ -154,16 +160,40 @@ impl<'a> Node<'a> {
         }
     }
 
+    fn interrupt_parent_node(&self) -> Option<Node<'a>> {
+        let phandle = self
+            .u32_property("interrupt-parent")
+            .or(self.inherited_interrupt_parent)?;
+        self.fdt.node_by_phandle(phandle)
+    }
+
+    fn interrupt_number(&self) -> Option<u32> {
+        let interrupts = self.property("interrupts")?;
+        let controller = self.interrupt_parent_node()?;
+        let cells = controller.u32_property("#interrupt-cells").unwrap_or(1);
+        parse_interrupt(interrupts, cells)
+    }
+
     pub fn interrupt_specifier(&self) -> Option<class_irq::InterruptSpecifier> {
-        class_irq::InterruptSpecifier::new(
-            self.interrupt_cells
-                .get(..usize::from(self.interrupt_cell_count))?,
-        )
-        .ok()
+        let controller = self.interrupt_parent_node()?;
+        let cells = controller.u32_property("#interrupt-cells").unwrap_or(1);
+        let cell_count = usize::try_from(cells).ok()?.min(4);
+        if cell_count == 0 {
+            return None;
+        }
+        let interrupts = self.property("interrupts")?;
+        let byte_len = cell_count.checked_mul(4)?;
+        let value = interrupts.get(..byte_len)?;
+        let mut parsed = [0u32; 4];
+        for (index, chunk) in value.as_chunks::<4>().0.iter().enumerate() {
+            let slot = parsed.get_mut(index)?;
+            *slot = u32::from_be_bytes(*chunk);
+        }
+        class_irq::InterruptSpecifier::new(parsed.get(..cell_count)?).ok()
     }
 
     pub fn irq(&self) -> Option<Irq> {
-        crate::irq::from_specifier(self.interrupt_specifier(), self.irq_number)
+        crate::irq::from_specifier(self.interrupt_specifier(), self.interrupt_number())
     }
 
     pub fn resources(&self) -> Resources {
@@ -191,8 +221,12 @@ impl<'a> Iterator for Compatibles<'a> {
                 return None;
             }
             let (chunk, rest) = match self.bytes.iter().position(|&byte| byte == 0) {
-                Some(index) => (&self.bytes[..index], &self.bytes[index + 1..]),
-                None => (self.bytes, &self.bytes[..0]),
+                Some(index) => {
+                    let chunk = self.bytes.get(..index)?;
+                    let rest = self.bytes.get(index + 1..).unwrap_or(&[]);
+                    (chunk, rest)
+                }
+                None => (self.bytes, &[] as &[u8]),
             };
             self.bytes = rest;
             if chunk.is_empty() {
@@ -218,7 +252,7 @@ pub struct Regions<'a> {
     offset: usize,
 }
 
-impl<'a> Iterator for Regions<'a> {
+impl Iterator for Regions<'_> {
     type Item = Reg;
 
     fn next(&mut self) -> Option<Reg> {
@@ -230,7 +264,7 @@ impl<'a> Iterator for Regions<'a> {
     }
 }
 
-impl<'a> Regions<'a> {
+impl Regions<'_> {
     fn parse_next(&mut self) -> Option<Reg> {
         let addr_bytes = usize::try_from(self.addr_cells).ok()?.checked_mul(4)?;
         let size_bytes = usize::try_from(self.size_cells).ok()?.checked_mul(4)?;
@@ -252,55 +286,225 @@ impl<'a> Regions<'a> {
     }
 }
 
-#[derive(Debug)]
-pub struct Fdt<'a> {
-    nodes: [Node<'a>; MAX_NODES],
-    node_count: usize,
+#[derive(Clone, Copy, Debug)]
+struct DepthEntry<'a> {
+    name: &'a str,
+    index: usize,
+    addr_cells: u32,
+    size_cells: u32,
+    interrupt_parent: Option<u32>,
 }
 
-const fn empty_node<'a>() -> Node<'a> {
-    Node {
-        struct_block: &[],
-        strings: &[],
+impl<'a> DepthEntry<'a> {
+    const EMPTY: Self = Self {
         name: "",
         index: 0,
-        parent: None,
-        phandle: None,
-        props_start: 0,
-        props_end: 0,
         addr_cells: 2,
         size_cells: 1,
-        parent_addr_cells: 2,
-        parent_size_cells: 1,
-        mmio_base: None,
-        mmio_len: None,
-        irq_number: None,
-        interrupt_cells: [0; 4],
-        interrupt_cell_count: 0,
+        interrupt_parent: None,
+    };
+}
+
+/// Iterates nodes in pre-order directly from the flattened devicetree token
+/// stream, keeping only the state for the current ancestor chain.
+pub struct Nodes<'a> {
+    fdt: Fdt<'a>,
+    pos: usize,
+    depth: usize,
+    node_count: usize,
+    stack: [DepthEntry<'a>; MAX_DEPTH],
+    finished: bool,
+}
+
+impl<'a> Nodes<'a> {
+    fn new(fdt: Fdt<'a>, pos: usize) -> Self {
+        Self {
+            fdt,
+            pos,
+            depth: 0,
+            node_count: 0,
+            stack: [DepthEntry::EMPTY; MAX_DEPTH],
+            finished: false,
+        }
     }
+
+    fn stop(&mut self) -> Option<Node<'a>> {
+        self.finished = true;
+        None
+    }
+}
+
+impl<'a> Iterator for Nodes<'a> {
+    type Item = Node<'a>;
+
+    fn next(&mut self) -> Option<Node<'a>> {
+        if self.finished {
+            return None;
+        }
+        let data = self.fdt.struct_block;
+        loop {
+            if self.pos.checked_add(4)? > data.len() {
+                return self.stop();
+            }
+            let token_pos = self.pos;
+            let token = be32_at(data, self.pos)?;
+            self.pos += 4;
+            match token {
+                FDT_PROP => {
+                    if self.depth == 0 || self.pos.checked_add(8)? > data.len() {
+                        return self.stop();
+                    }
+                    let len = be32_at(data, self.pos)? as usize;
+                    self.pos += 4;
+                    let nameoff = be32_at(data, self.pos)? as usize;
+                    self.pos += 4;
+                    let value_end = self.pos.checked_add(len)?;
+                    if value_end > data.len() {
+                        return self.stop();
+                    }
+                    let Some(name) = cstr_at(self.fdt.strings, nameoff) else {
+                        return self.stop();
+                    };
+                    let Some(value) = data.get(self.pos..value_end) else {
+                        return self.stop();
+                    };
+                    if let Some(entry) = self.stack.get_mut(self.depth - 1) {
+                        match name {
+                            "#address-cells" => {
+                                if let Some(cells) = be32_at(value, 0) {
+                                    entry.addr_cells = cells;
+                                }
+                            }
+                            "#size-cells" => {
+                                if let Some(cells) = be32_at(value, 0) {
+                                    entry.size_cells = cells;
+                                }
+                            }
+                            "interrupt-parent" => {
+                                if let Some(phandle) = be32_at(value, 0) {
+                                    entry.interrupt_parent = Some(phandle);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let Some(next) = align4(value_end) else {
+                        return self.stop();
+                    };
+                    if next > data.len() {
+                        return self.stop();
+                    }
+                    self.pos = next;
+                }
+                FDT_NOP => {}
+                FDT_BEGIN_NODE => {
+                    if self.depth >= MAX_DEPTH {
+                        return self.stop();
+                    }
+                    let name_start = self.pos;
+                    let Some(name_end) = data
+                        .get(name_start..)?
+                        .iter()
+                        .position(|&byte| byte == 0)
+                        .map(|offset| name_start + offset)
+                    else {
+                        return self.stop();
+                    };
+                    let Some(name_bytes) = data.get(name_start..name_end) else {
+                        return self.stop();
+                    };
+                    let Ok(name) = str::from_utf8(name_bytes) else {
+                        return self.stop();
+                    };
+                    let Some(props_start) = align4(name_end + 1) else {
+                        return self.stop();
+                    };
+                    if props_start > data.len() {
+                        return self.stop();
+                    }
+                    let level = self.depth;
+                    let (parent, parent_name, parent_addr_cells, parent_size_cells, inherited) =
+                        if level > 0 {
+                            let Some(entry) = self.stack.get(level - 1) else {
+                                return self.stop();
+                            };
+                            (
+                                Some(entry.index),
+                                Some(entry.name),
+                                entry.addr_cells,
+                                entry.size_cells,
+                                entry.interrupt_parent,
+                            )
+                        } else {
+                            (None, None, 2, 1, None)
+                        };
+                    let index = self.node_count;
+                    self.node_count += 1;
+                    if let Some(entry) = self.stack.get_mut(level) {
+                        *entry = DepthEntry {
+                            name,
+                            index,
+                            addr_cells: 2,
+                            size_cells: 1,
+                            interrupt_parent: inherited,
+                        };
+                    }
+                    self.depth = level + 1;
+                    self.pos = props_start;
+                    return Some(Node {
+                        fdt: self.fdt,
+                        name,
+                        index,
+                        parent,
+                        parent_name,
+                        token_offset: token_pos,
+                        props_start,
+                        parent_addr_cells,
+                        parent_size_cells,
+                        inherited_interrupt_parent: inherited,
+                        depth: level,
+                    });
+                }
+                FDT_END_NODE => {
+                    if self.depth == 0 {
+                        return self.stop();
+                    }
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        return self.stop();
+                    }
+                }
+                FDT_END => return self.stop(),
+                _ => return self.stop(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Fdt<'a> {
+    struct_block: &'a [u8],
+    strings: &'a [u8],
 }
 
 impl<'a> Fdt<'a> {
     pub const fn empty() -> Self {
         Self {
-            nodes: [empty_node(); MAX_NODES],
-            node_count: 0,
+            struct_block: &[],
+            strings: &[],
         }
     }
 
-    // Host tools and tests use this wrapper; kernel boot paths call
-    // parse_into with storage outside the stack.
-    #[allow(clippy::large_unopt_stack_frames)]
     pub fn parse(data: &'a [u8]) -> Result<Self, FdtError> {
         let mut fdt = Self::empty();
         fdt.parse_into(data)?;
         Ok(fdt)
     }
 
-    /// Parses `data` directly into this value so the node table is not copied
-    /// through several by-value return temporaries on the kernel stack.
+    /// Validates `data` and records its blocks without copying a node table.
     pub fn parse_into(&mut self, data: &'a [u8]) -> Result<(), FdtError> {
-        self.node_count = 0;
+        self.struct_block = &[];
+        self.strings = &[];
         if data.len() < HEADER_LEN {
             return Err(FdtError::Truncated);
         }
@@ -331,11 +535,14 @@ impl<'a> Fdt<'a> {
         if strings_end > totalsize || strings_end > data.len() {
             return Err(FdtError::InvalidOffset);
         }
-        let struct_block = &data[off_struct..struct_end];
-        let strings = &data[off_strings..strings_end];
+        let struct_block = data
+            .get(off_struct..struct_end)
+            .ok_or(FdtError::InvalidOffset)?;
+        let strings = data
+            .get(off_strings..strings_end)
+            .ok_or(FdtError::InvalidOffset)?;
 
         let mut node_count = 0usize;
-        let mut stack = [0usize; MAX_NODES];
         let mut depth = 0usize;
         let mut pos = 0usize;
 
@@ -343,7 +550,6 @@ impl<'a> Fdt<'a> {
             if pos.checked_add(4).ok_or(FdtError::Truncated)? > struct_block.len() {
                 return Err(FdtError::MissingEnd);
             }
-            let token_pos = pos;
             let token = be32_at(struct_block, pos).ok_or(FdtError::Truncated)?;
             pos += 4;
 
@@ -352,48 +558,24 @@ impl<'a> Fdt<'a> {
                     if depth == 0 && node_count > 0 {
                         return Err(FdtError::MultipleRoots);
                     }
-                    if node_count >= MAX_NODES {
-                        return Err(FdtError::TooManyNodes);
+                    if depth >= MAX_DEPTH {
+                        return Err(FdtError::TooDeep);
                     }
-                    if let Some(parent) = depth.checked_sub(1).map(|slot| stack[slot]) {
-                        if self.nodes[parent].props_end == usize::MAX {
-                            self.nodes[parent].props_end = token_pos;
-                        }
-                    }
-                    let name_end = struct_block[pos..]
+                    let tail = struct_block.get(pos..).ok_or(FdtError::Truncated)?;
+                    let name_end = tail
                         .iter()
                         .position(|&byte| byte == 0)
                         .map(|offset| pos + offset)
                         .ok_or(FdtError::InvalidString)?;
-                    let name = str::from_utf8(&struct_block[pos..name_end])
-                        .map_err(|_| FdtError::InvalidUtf8)?;
+                    let name_bytes = struct_block
+                        .get(pos..name_end)
+                        .ok_or(FdtError::InvalidString)?;
+                    str::from_utf8(name_bytes).map_err(|_| FdtError::InvalidUtf8)?;
                     pos = align4(name_end + 1).ok_or(FdtError::Truncated)?;
                     if pos > struct_block.len() {
                         return Err(FdtError::Truncated);
                     }
-                    let parent = depth.checked_sub(1).map(|slot| stack[slot]);
-                    let index = node_count;
-                    self.nodes[index] = Node {
-                        struct_block,
-                        strings,
-                        name,
-                        index,
-                        parent,
-                        phandle: None,
-                        props_start: pos,
-                        props_end: usize::MAX,
-                        addr_cells: 2,
-                        size_cells: 1,
-                        parent_addr_cells: 2,
-                        parent_size_cells: 1,
-                        mmio_base: None,
-                        mmio_len: None,
-                        irq_number: None,
-                        interrupt_cells: [0; 4],
-                        interrupt_cell_count: 0,
-                    };
                     node_count += 1;
-                    stack[depth] = index;
                     depth += 1;
                 }
                 FDT_END_NODE => {
@@ -401,10 +583,6 @@ impl<'a> Fdt<'a> {
                         return Err(FdtError::UnexpectedEnd);
                     }
                     depth -= 1;
-                    let index = stack[depth];
-                    if self.nodes[index].props_end == usize::MAX {
-                        self.nodes[index].props_end = token_pos;
-                    }
                 }
                 FDT_PROP => {
                     if depth == 0 {
@@ -421,27 +599,7 @@ impl<'a> Fdt<'a> {
                     if value_end > struct_block.len() {
                         return Err(FdtError::Truncated);
                     }
-                    let value = &struct_block[pos..value_end];
-                    let name = cstr_at(strings, nameoff).ok_or(FdtError::InvalidString)?;
-                    let index = stack[depth - 1];
-                    match name {
-                        "phandle" | "linux,phandle" => {
-                            if let Some(phandle) = be32_at(value, 0) {
-                                self.nodes[index].phandle = Some(phandle);
-                            }
-                        }
-                        "#address-cells" => {
-                            if let Some(cells) = be32_at(value, 0) {
-                                self.nodes[index].addr_cells = cells;
-                            }
-                        }
-                        "#size-cells" => {
-                            if let Some(cells) = be32_at(value, 0) {
-                                self.nodes[index].size_cells = cells;
-                            }
-                        }
-                        _ => {}
-                    }
+                    cstr_at(strings, nameoff).ok_or(FdtError::InvalidString)?;
                     pos = align4(value_end).ok_or(FdtError::Truncated)?;
                     if pos > struct_block.len() {
                         return Err(FdtError::Truncated);
@@ -461,120 +619,60 @@ impl<'a> Fdt<'a> {
             }
         }
 
-        for index in 0..node_count {
-            compute_mmio(&mut self.nodes[..node_count], index);
-            compute_irq(&mut self.nodes[..node_count], index);
-        }
-
-        self.node_count = node_count;
+        self.struct_block = struct_block;
+        self.strings = strings;
         Ok(())
     }
 
-    pub fn root(&self) -> Node<'a> {
-        self.nodes[0]
+    pub fn root(&self) -> Option<Node<'a>> {
+        self.nodes().next()
     }
 
-    pub fn nodes(&self) -> &[Node<'a>] {
-        &self.nodes[..self.node_count]
+    pub fn nodes(&self) -> Nodes<'a> {
+        Nodes::new(*self, 0)
+    }
+
+    /// Walks the node at `root` and its descendants without visiting earlier
+    /// siblings or ancestors.
+    pub fn subtree(&self, root: Node<'a>) -> Nodes<'a> {
+        Nodes::new(*self, root.token_offset)
     }
 
     pub fn node(&self, index: usize) -> Option<Node<'a>> {
-        if index < self.node_count {
-            Some(self.nodes[index])
-        } else {
-            None
-        }
+        self.nodes().find(|node| node.index() == index)
     }
 
     pub fn find_by_path(&self, path: &str) -> Option<Node<'a>> {
-        if self.node_count == 0 {
-            return None;
-        }
-        let mut current = 0usize;
+        let mut segments = [""; MAX_DEPTH];
+        let mut count = 0usize;
         for segment in path.split('/').filter(|segment| !segment.is_empty()) {
-            let mut found = None;
-            for (index, node) in self.nodes[..self.node_count].iter().enumerate() {
-                if node.parent == Some(current) && node.name == segment {
-                    found = Some(index);
-                    break;
-                }
-            }
-            current = found?;
+            let slot = segments.get_mut(count)?;
+            *slot = segment;
+            count += 1;
         }
-        Some(self.nodes[current])
+        if count == 0 {
+            return self.root();
+        }
+        let mut path_names = [""; MAX_DEPTH];
+        for node in self.nodes() {
+            if node.depth() == 0 {
+                continue;
+            }
+            let slot = path_names.get_mut(node.depth())?;
+            *slot = node.name();
+            if node.depth() != count {
+                continue;
+            }
+            if path_names.get(1..=count)? == segments.get(..count)? {
+                return Some(node);
+            }
+        }
+        None
     }
 
     pub fn node_by_phandle(&self, phandle: u32) -> Option<Node<'a>> {
-        find_by_phandle(&self.nodes[..self.node_count], phandle)
+        self.nodes().find(|node| node.phandle() == Some(phandle))
     }
-}
-
-fn compute_mmio(nodes: &mut [Node<'_>], index: usize) {
-    let (addr_cells, size_cells) = match nodes[index].parent {
-        Some(parent) => (nodes[parent].addr_cells, nodes[parent].size_cells),
-        None => (2, 1),
-    };
-    nodes[index].parent_addr_cells = addr_cells;
-    nodes[index].parent_size_cells = size_cells;
-    let first = nodes[index].regions().next();
-    if let Some(region) = first {
-        nodes[index].mmio_base = Some(region.base);
-        nodes[index].mmio_len = Some(region.len);
-    }
-}
-
-fn compute_irq(nodes: &mut [Node<'_>], index: usize) {
-    let interrupts = match nodes[index].property("interrupts") {
-        Some(value) => value,
-        None => return,
-    };
-    let mut parent_phandle = None;
-    let mut current = Some(index);
-    while let Some(node_index) = current {
-        if let Some(phandle) = nodes[node_index].u32_property("interrupt-parent") {
-            parent_phandle = Some(phandle);
-            break;
-        }
-        current = nodes[node_index].parent;
-    }
-    let phandle = match parent_phandle {
-        Some(phandle) => phandle,
-        None => return,
-    };
-    let controller = match find_by_phandle(&nodes[..index], phandle)
-        .or_else(|| find_by_phandle(&nodes[index + 1..], phandle))
-    {
-        Some(controller) => controller,
-        None => return,
-    };
-    let cells = controller.u32_property("#interrupt-cells").unwrap_or(1);
-    if let Some(number) = parse_interrupt(interrupts, cells) {
-        nodes[index].irq_number = Some(number);
-    }
-    let cell_count = usize::try_from(cells).unwrap_or(0).min(4);
-    let byte_len = cell_count.saturating_mul(4);
-    if let Some(value) = interrupts.get(..byte_len) {
-        let mut parsed = [0u32; 4];
-        let mut valid = true;
-        for (slot, chunk) in parsed.iter_mut().zip(value.as_chunks::<4>().0) {
-            if chunk.len() != 4 {
-                valid = false;
-                break;
-            }
-            *slot = u32::from_be_bytes(*chunk);
-        }
-        if valid {
-            nodes[index].interrupt_cells = parsed;
-            nodes[index].interrupt_cell_count = u8::try_from(cell_count).unwrap_or(0);
-        }
-    }
-}
-
-fn find_by_phandle<'a>(nodes: &[Node<'a>], phandle: u32) -> Option<Node<'a>> {
-    nodes
-        .iter()
-        .copied()
-        .find(|node| node.phandle == Some(phandle))
 }
 
 fn read_cells(value: &[u8], offset: usize, cells: u32) -> Option<u64> {
@@ -589,7 +687,8 @@ fn read_cells(value: &[u8], offset: usize, cells: u32) -> Option<u64> {
     }
     let mut result = 0u128;
     for cell_index in 0..cells_usize {
-        let cell = be32_at(value, offset + cell_index * 4)?;
+        let cell_offset = offset.checked_add(cell_index.checked_mul(4)?)?;
+        let cell = be32_at(value, cell_offset)?;
         result = (result << 32) | u128::from(cell);
     }
     u64::try_from(result).ok()
@@ -614,15 +713,9 @@ fn parse_interrupt(value: &[u8], cells: u32) -> Option<u32> {
 
 fn be32_at(bytes: &[u8], offset: usize) -> Option<u32> {
     let end = offset.checked_add(4)?;
-    if end > bytes.len() {
-        return None;
-    }
-    Some(u32::from_be_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ]))
+    let value = bytes.get(offset..end)?;
+    let array: [u8; 4] = value.try_into().ok()?;
+    Some(u32::from_be_bytes(array))
 }
 
 fn align4(value: usize) -> Option<usize> {
@@ -632,5 +725,5 @@ fn align4(value: usize) -> Option<usize> {
 fn cstr_at(strings: &[u8], offset: usize) -> Option<&str> {
     let tail = strings.get(offset..)?;
     let len = tail.iter().position(|&byte| byte == 0)?;
-    str::from_utf8(&tail[..len]).ok()
+    str::from_utf8(tail.get(..len)?).ok()
 }

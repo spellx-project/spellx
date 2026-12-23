@@ -54,9 +54,9 @@ impl RamoopsRegion {
     }
 
     pub fn from_fdt(fdt: &Fdt<'_>) -> Option<Self> {
-        let node = fdt.nodes().iter().copied().find(|node| {
+        let node = fdt.nodes().find(|node| {
             node.compatibles().any(|compatible| compatible == "ramoops")
-                && is_reserved_memory_child(fdt, *node)
+                && is_reserved_memory_child(*node)
         })?;
 
         let record_size = usize::try_from(node.u32_property("record-size")?).ok()?;
@@ -425,15 +425,9 @@ fn write_u32_mmio(region: &MmioRegion, offset: usize, value: u32) -> Result<(), 
     Ok(())
 }
 
-fn is_reserved_memory_child(fdt: &Fdt<'_>, node: Node<'_>) -> bool {
-    let parent_index = match node.parent_index() {
-        Some(index) => index,
-        None => return false,
-    };
-    match fdt.node(parent_index) {
-        Some(parent) => parent.name().starts_with("reserved-memory"),
-        None => false,
-    }
+fn is_reserved_memory_child(node: Node<'_>) -> bool {
+    node.parent_name()
+        .is_some_and(|name| name.starts_with("reserved-memory"))
 }
 
 #[cfg(test)]

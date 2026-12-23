@@ -166,7 +166,7 @@ fn fdt_parses_tree_properties_and_resources() {
     let dtb = test_dtb();
     let fdt = Fdt::parse(&dtb).expect("valid devicetree");
 
-    let root = fdt.root();
+    let root = fdt.root().expect("root node");
     assert_eq!(root.name(), "");
     assert_eq!(root.index(), 0);
     assert_eq!(root.parent_index(), None);
@@ -175,13 +175,15 @@ fn fdt_parses_tree_properties_and_resources() {
         root.compatibles().collect::<Vec<_>>(),
         vec!["spellx,test", "simple-bus"]
     );
-    assert_eq!(fdt.nodes().len(), 6);
+    assert_eq!(fdt.nodes().count(), 6);
     assert_eq!(fdt.node(0).unwrap().index(), 0);
     assert!(fdt.node(99).is_none());
     assert_eq!(fdt.find_by_path("/").unwrap().index(), 0);
 
     let uart = fdt.find_by_path("/uart@9000000").unwrap();
     assert_eq!(uart.parent_index(), Some(0));
+    assert_eq!(uart.parent_name(), Some(""));
+    assert_eq!(uart.depth(), 1);
     assert_eq!(
         uart.compatibles().collect::<Vec<_>>(),
         vec!["arm,pl011", "arm,primecell"]
@@ -210,6 +212,23 @@ fn fdt_parses_tree_properties_and_resources() {
     assert_eq!(serial.irq().unwrap().number(), 10);
     let timer = fdt.find_by_path("/timer@0").unwrap();
     assert_eq!(timer.irq().unwrap().number(), 29);
+    assert_eq!(fdt.subtree(root).count(), 6);
+}
+
+#[test]
+fn fdt_rejects_excessive_nesting() {
+    let mut builder = DtbBuilder::new();
+    builder.begin_node("");
+    for _ in 0..crate::fdt::MAX_DEPTH {
+        builder.begin_node("nested");
+    }
+    for _ in 0..crate::fdt::MAX_DEPTH {
+        builder.end_node();
+    }
+    builder.end_node();
+    builder.end();
+    let dtb = builder.finish();
+    assert_eq!(Fdt::parse(&dtb).unwrap_err(), FdtError::TooDeep);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
+pub use class_irq::ControllerInfo;
 use class_irq::{InterruptSpecifier, IrqController, IrqError};
 
 use crate::spin::SpinLock;
@@ -150,6 +151,10 @@ pub fn install_controller(controller: impl IrqController + 'static) {
 
 pub fn controller_ready() -> bool {
     crate::arch::without_interrupts(|| CONTROLLER.lock().is_some())
+}
+
+pub fn controller_info() -> Option<ControllerInfo> {
+    crate::arch::without_interrupts(|| CONTROLLER.lock().as_ref().map(|holder| holder.0.info()))
 }
 
 #[cfg(test)]

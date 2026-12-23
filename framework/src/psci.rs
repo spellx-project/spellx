@@ -167,7 +167,7 @@ fn psci_node<'a>(fdt: &Fdt<'a>) -> Option<Node<'a>> {
     if let Some(node) = fdt.find_by_path("/psci") {
         return Some(node);
     }
-    fdt.nodes().iter().copied().find(|node| {
+    fdt.nodes().find(|node| {
         node.compatibles()
             .any(|compatible| matches!(compatible, "arm,psci" | "arm,psci-0.2" | "arm,psci-1.0"))
     })
@@ -206,7 +206,7 @@ pub fn park_secondaries(dtb: &[u8]) -> Result<ParkReport, PsciError> {
             if node.parent_index() != Some(cpus.index()) {
                 continue;
             }
-            if !is_cpu_node(*node) {
+            if !is_cpu_node(node) {
                 continue;
             }
             let Some(region) = node.regions().next() else {

@@ -311,11 +311,10 @@ impl BootContext {
         }
 
         for node in fdt.nodes() {
-            let parent = match node.parent_index().and_then(|index| fdt.node(index)) {
-                Some(parent) => parent,
-                None => continue,
-            };
-            if !parent.name().starts_with("reserved-memory") {
+            if !node
+                .parent_name()
+                .is_some_and(|name| name.starts_with("reserved-memory"))
+            {
                 continue;
             }
             for region in node.regions() {
@@ -406,6 +405,7 @@ pub fn start(
     board: BoardDescription,
     handler: fn(BootContext) -> !,
 ) -> ! {
+    crate::stack::paint();
     let mut probe_line = [0u8; 128];
     let probe_len = format_probe_line(&mut probe_line, kernel_physical_base, entry_el, dtb_pointer)
         .unwrap_or(0);
@@ -632,7 +632,7 @@ pub(crate) fn current_dtb() -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(pointer as *const u8, len) })
 }
 
-fn is_memory_node(node: &Node<'_>) -> bool {
+fn is_memory_node(node: Node<'_>) -> bool {
     if node.name().starts_with("memory") {
         return true;
     }
@@ -1162,7 +1162,7 @@ mod tests {
     fn fdt_parses_large_firmware_tree() {
         let mut builder = DtbBuilder::new();
         builder.begin_node("");
-        for index in 0..900u32 {
+        for index in 0..1500u32 {
             builder.begin_node(&format!("node{index}"));
             builder.end_node();
         }
@@ -1170,6 +1170,6 @@ mod tests {
         builder.end();
         let dtb = builder.finish();
         let fdt = crate::fdt::Fdt::parse(&dtb).expect("large firmware tree parses");
-        assert_eq!(fdt.nodes().len(), 901);
+        assert_eq!(fdt.nodes().count(), 1501);
     }
 }

@@ -32,6 +32,7 @@ pub mod pstore;
 pub mod resources;
 pub mod sbi;
 pub mod spin;
+pub mod stack;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 pub mod timer;

@@ -93,6 +93,7 @@ pub struct BoardDescription {
     pub reserved_memory: &'static [MemoryRegion],
     pub ramoops: Option<pstore::RamoopsRegion>,
     pub prefer_firmware_dtb: bool,
+    pub probe_pmsg: Option<pstore::RamoopsRegion>,
 }
 
 impl BoardDescription {
@@ -100,6 +101,7 @@ impl BoardDescription {
         reserved_memory: &[],
         ramoops: None,
         prefer_firmware_dtb: true,
+        probe_pmsg: None,
     };
 
     pub const fn new(
@@ -110,6 +112,7 @@ impl BoardDescription {
             reserved_memory,
             ramoops,
             prefer_firmware_dtb: true,
+            probe_pmsg: None,
         }
     }
 }
@@ -403,9 +406,25 @@ pub fn start(
     board: BoardDescription,
     handler: fn(BootContext) -> !,
 ) -> ! {
+    let mut probe_line = [0u8; 128];
+    let probe_len = format_probe_line(&mut probe_line, kernel_physical_base, entry_el, dtb_pointer)
+        .unwrap_or(0);
+    let probe_bytes = probe_line.get(..probe_len).unwrap_or(&[]);
+    let probe_region = board.probe_pmsg;
+    let checkpoint = |label: &[u8]| {
+        if let Some(region) = probe_region {
+            let _ = region.write_panic_record(probe_bytes, label);
+        }
+    };
+    checkpoint(b"\ncheckpoint: entry\n");
     crate::trap::init();
+    checkpoint(b"\ncheckpoint: trap\n");
     let (mut dtb, mut dtb_bytes) =
         select_dtb_with_policy(dtb_pointer, embedded_dtb, board.prefer_firmware_dtb);
+    match dtb {
+        DtbSource::Firmware(_) => checkpoint(b"\ncheckpoint: dtb_firmware\n"),
+        DtbSource::Embedded => checkpoint(b"\ncheckpoint: dtb_embedded\n"),
+    }
     if matches!(dtb, DtbSource::Firmware(_)) {
         match copy_firmware_dtb(dtb_bytes) {
             Ok(copied) => dtb_bytes = copied,
@@ -424,6 +443,7 @@ pub fn start(
         dtb = DtbSource::Embedded;
         dtb_bytes = embedded_dtb;
     }
+    checkpoint(b"\ncheckpoint: dtb_copied\n");
     store_current_dtb(dtb_bytes);
     store_current_board(board);
     let ramoops = pstore::select_ramoops(Some(dtb_bytes), board.ramoops);
@@ -433,6 +453,7 @@ pub fn start(
     context.entry_el = entry_el;
     context.boot_dtb_pointer = dtb_pointer;
     pstore::install_current_ramoops(context.ramoops);
+    checkpoint(b"\ncheckpoint: context\n");
     handler(context)
 }
 
@@ -928,6 +949,7 @@ mod tests {
                 console_size: 0x4000,
             }),
             prefer_firmware_dtb: true,
+            probe_pmsg: None,
         };
         let context = crate::boot::BootContext::from_dtb_slice_with_board(
             crate::boot::DtbSource::Embedded,

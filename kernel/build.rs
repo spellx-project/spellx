@@ -186,6 +186,15 @@ fn main() -> Result<(), io::Error> {
         .or_else(|| RamoopsRegion::from_fdt(&fdt));
     let prefer_firmware_dtb = prefer_firmware_dtb(&fdt);
     let auto_reboot_seconds = resolve_auto_reboot_seconds(device_meta.auto_reboot_seconds)?;
+    let probe_pmsg = if board_name == "galaxy-a30s"
+        && env::var_os("CARGO_FEATURE_A30S_PROBE").is_some()
+    {
+        String::from(
+            "Some(framework::pstore::RamoopsRegion { base: 0x92404000, len: 0x4000, record_size: 0x4000, console_size: 0 })",
+        )
+    } else {
+        String::from("None")
+    };
 
     let classes: BTreeMap<String, String> = drivers
         .iter()
@@ -201,6 +210,7 @@ fn main() -> Result<(), io::Error> {
         &reserved_memory,
         ramoops,
         prefer_firmware_dtb,
+        &probe_pmsg,
         auto_reboot_seconds,
     );
     fs::write(path, generated)?;
@@ -664,6 +674,7 @@ fn generate_board(
     reserved_memory: &[MemoryRegion],
     ramoops: Option<RamoopsRegion>,
     prefer_firmware_dtb: bool,
+    probe_pmsg: &str,
     auto_reboot_seconds: u64,
 ) -> String {
     let mut drivers: Vec<String> = Vec::new();
@@ -704,6 +715,7 @@ fn generate_board(
     out.push_str(&format!(
         "    prefer_firmware_dtb: {prefer_firmware_dtb},\n"
     ));
+    out.push_str(&format!("    probe_pmsg: {probe_pmsg},\n"));
     out.push_str("};\n\n");
 
     for driver in unused_drivers {

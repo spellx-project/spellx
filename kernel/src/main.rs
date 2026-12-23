@@ -377,6 +377,23 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     sleep_ok && echo_ok && alloc_ok
 }
 
+#[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+fn probe_checkpoint(context: &framework::BootContext, label: &[u8]) {
+    let mut line = [0u8; 128];
+    let Some(len) = framework::boot::format_probe_line(
+        &mut line,
+        context.kernel_physical_base,
+        context.entry_el,
+        context.boot_dtb_pointer,
+    ) else {
+        return;
+    };
+    let Some(bytes) = line.get(..len) else {
+        return;
+    };
+    let _ = a30s_recovery::write_twrp_pmsg(bytes, label);
+}
+
 fn kmain(context: framework::BootContext) -> ! {
     framework::trap::init();
     let log = framework::log::global();
@@ -393,10 +410,15 @@ fn kmain(context: framework::BootContext) -> ! {
     };
 
     #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    probe_checkpoint(&context, b"\ncheckpoint: mm_ready\n");
+
+    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
     match a30s_recovery::prepare(context.devicetree()) {
         Ok(()) => log.error(format_args!("a30s recovery: reason and watchdog armed")),
         Err(error) => log.error(format_args!("a30s recovery setup failed: {error}")),
     }
+    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    probe_checkpoint(&context, b"\ncheckpoint: prepare_ready\n");
 
     // The stock firmware devicetree hands over the display through
     // exynos,dpu_fb_handover, so fall back to the board devicetree geometry.
@@ -409,6 +431,8 @@ fn kmain(context: framework::BootContext) -> ! {
             framework::console::set_writer(console_write);
         }
     }
+    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    probe_checkpoint(&context, b"\ncheckpoint: framebuffer_ready\n");
 
     let (mut board, required_failure) = board::probe(context.devicetree(), log);
     let has_serial = board.serial.is_some();

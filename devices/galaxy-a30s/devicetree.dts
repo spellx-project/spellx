@@ -17,6 +17,7 @@
     #address-cells = <2>;
     #size-cells = <1>;
     compatible = "samsung,a30s", "samsung,exynos7904", "samsung,exynos7885";
+    interrupt-parent = <&gic>;
 
     aliases {
         display0 = &framebuffer0;

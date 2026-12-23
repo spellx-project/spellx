@@ -151,7 +151,7 @@ Per-section mappings are:
 - `.text`: read and execute.
 - `.rodata` and `.got`: read-only, non-executable.
 - `.data` and `.bss`: read-write, non-executable.
-- Kernel stack: 256 KiB read-write, non-executable, with an unmapped 4 KiB guard page below it.
+- Kernel stack: 512 KiB read-write, non-executable, with an unmapped 4 KiB guard page below it.
 - Exception stack: 32 KiB read-write, non-executable, with an unmapped 4 KiB guard page below it.
 - Device regions: AArch64 uses MAIR Attr1 `Device-nGnRE`; RISC-V uses Svpbmt `PBMT=2` (I/O) when the devicetree advertises `svpbmt`, otherwise normal read-write non-executable mappings.
 

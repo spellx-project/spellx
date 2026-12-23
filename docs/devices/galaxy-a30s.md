@@ -137,9 +137,13 @@ cargo build --workspace --exclude bootimg --target aarch64-unknown-none --featur
 
 The selftest records the runtime boot fields, memory-map summary, interrupt
 controller name, version and grouping, timer frequency and fired interrupt
-count, watchdog state, measured peak kernel stack use, and per-test results for
-timer sleep, serial echo when a console is present, allocation restoration,
-stack bound and CPU parking. It writes `SELFTEST PASS` or `SELFTEST FAIL` to
+count, timer interval statistics, watchdog state, measured peak kernel stack
+use, and per-test results for timer sleep, timer intervals, serial echo when a
+console is present, allocation restoration, userspace init and child
+execution, handle rights reduction, stale handle rejection, handle transfer,
+oversized message rejection, bad user pointer rejection, peer closure, ring
+completion, user fault isolation, userspace frame restoration, stack bound
+and CPU parking. It writes `SELFTEST PASS` or `SELFTEST FAIL` to
 the TWRP pmsg record, sets the recovery reason, keeps the S3C2410 watchdog armed
 and resets through PMU `SWRESET` with a PSCI fallback, so the phone returns to
 TWRP where `scripts/a30s-read-log.sh` can capture the record.
@@ -215,8 +219,13 @@ for `probe: runtime_base=`. `--selftest` selects
 `target/a30s/boot-selftest.img` and `SELFTEST PASS`; `--image PATH` and
 `--marker TEXT` select custom values. Other options include `--serial`,
 `--iterations N`, `--timeout SECONDS` and `--restore`; `--restore` reboots to
-Download mode and runs `scripts/a30s-restore.sh --yes` to put the verified
-Gentoo BOOT backup back after the loop.
+`scripts/a30s-restore.sh --twrp --serial <serial> --yes` while the phone is in
+TWRP. That command verifies the backup SHA-256 on the host and on the phone,
+writes only the BOOT block device through TWRP, syncs and reboots straight
+back into TWRP without starting the restored boot image, leaving the phone in
+TWRP. If the phone is not in TWRP when restore is needed, the script stops and
+prints the Volume Up + Power instructions instead of rebooting the restored
+image.
 
 `scripts/a30s-boot-image.sh` builds the Android boot v0 image using defaults
 matching the backed-up `[boot_image]` values recorded in `device.toml` (page
@@ -482,6 +491,19 @@ TWRP may need `/sys` mounted read-write for `pstore` to be visible. Do not read
 or overwrite the `0xba400000` ramoops region with `dd`.
 
 ## 7. Restore the saved BOOT backup
+
+To restore without starting the restored boot image, use the TWRP path while
+the phone is in TWRP recovery with adb:
+
+```sh
+scripts/a30s-restore.sh --twrp --serial <serial> --check
+scripts/a30s-restore.sh --twrp --serial <serial> --yes
+```
+
+It verifies the backup and its SHA-256 on the host, pushes it to TWRP,
+verifies the on-device SHA-256, writes `/dev/block/by-name/boot` with `dd`,
+syncs and runs `adb reboot recovery`, so the phone never boots the restored
+image and ends in TWRP.
 
 1. Enter Download mode with **Volume Down + Volume Up** while connecting USB,
    then press **Volume Up** to accept.

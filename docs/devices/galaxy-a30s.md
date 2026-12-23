@@ -156,12 +156,24 @@ the console and framebuffer console when available:
 probe: runtime_base=0x... entry_el=... dtb_pointer=0x...
 ```
 
-The probe then calls PSCI `SYSTEM_RESET`. If the ramoops record write fails,
+The probe then prints `probe: auto-reboot in <seconds>s`, waits for
+`auto_reboot_seconds` from `devices/galaxy-a30s/device.toml` (currently 10
+seconds), prints `probe: resetting through PSCI`, and calls PSCI
+`SYSTEM_RESET`. The wait uses `Timer::busy_wait` on the architected counter
+without timer interrupts, keeping the probe line visible on the framebuffer
+before reset. Build the probe with `SPELLX_AUTO_REBOOT_SECONDS=<seconds>` to
+override the metadata value for a local QEMU or image build; the QEMU probe
+script uses `SPELLX_AUTO_REBOOT_SECONDS=1`. If the ramoops record write fails,
 the probe prints the error and halts without resetting. If PSCI reset is
 unavailable or returns, it prints the reset failure and halts so the
 framebuffer output remains visible. The bound S3C2410 watchdog is left in
 whatever state S-Boot configured, so a halted probe can still be reset later
 by the watchdog.
+
+Building a normal image with the `auto-reboot` feature
+(`--features spellx-kernel/galaxy-a30s,spellx-kernel/auto-reboot`) applies the
+same configured delay and PSCI reset after normal kernel initialisation.
+Normal images without that feature halt instead.
 
 `scripts/a30s-boot-image.sh` builds the Android boot v0 image using defaults
 matching the backed-up `[boot_image]` values recorded in `device.toml` (page

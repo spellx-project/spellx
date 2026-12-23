@@ -58,11 +58,17 @@ probe: runtime_base=0x... entry_el=... dtb_pointer=0x...
 
 The line is also printed to the console and framebuffer console when
 available. The record includes the early boot log after that line. If the
-ramoops write fails, the probe prints the error and halts. Otherwise it calls
-PSCI `SYSTEM_RESET`; if reset is unavailable or returns, it prints the failure
-and halts. PSCI `SYSTEM_RESET` requests a firmware warm reset rather than a
-power-off, but retention across this phone's S-Boot reset path has not been
-verified on hardware, and a power loss clears the record.
+ramoops write fails, the probe prints the error and halts. Otherwise it prints
+`probe: auto-reboot in <seconds>s`, waits for `auto_reboot_seconds` from
+`device.toml` (default 5 seconds, overridden by `SPELLX_AUTO_REBOOT_SECONDS` at
+build time), prints `probe: resetting through PSCI`, and calls PSCI
+`SYSTEM_RESET`; if reset is unavailable or returns, it prints the failure and
+halts. The delay uses `Timer::busy_wait` on the architected counter without
+timer init or interrupts. The `auto-reboot` feature applies the same delay and
+PSCI reset after normal kernel initialisation when enabled. PSCI
+`SYSTEM_RESET` requests a firmware warm reset rather than a power-off, but
+retention across this phone's S-Boot reset path has not been verified on
+hardware, and a power loss clears the record.
 
 `format_probe_line` in the framework keeps the probe text and its fixed buffer
 logic host-testable. The existing pstore record writer provides the Linux
@@ -77,7 +83,8 @@ pstore `persistent_ram_buffer` header and `====0.000000-D\n` prefix.
   the entry ABI is internal and the three values are already in caller-saved
   registers.
 - Making the probe a boot argument was rejected because the embedded devicetree
-  path has no kernel command line; test behavior uses kernel features.
+  path has no kernel command line; test behavior uses kernel features and board
+  metadata, with `SPELLX_AUTO_REBOOT_SECONDS` as a build-time override.
 - Printing the probe values only to the framebuffer was rejected because the
   handover display may not be readable or present; ramoops persists the values
   for TWRP or Linux to read.
@@ -86,8 +93,9 @@ pstore `persistent_ram_buffer` header and `====0.000000-D\n` prefix.
 
 The early high mapping now builds 4 KiB L3 tables instead of one 1 GiB block,
 adding a small amount of boot assembly and 17 L3 table pages reserved in
-`.bss.boot`. The probe can boot repeatedly because the BOOT partition still
-contains the probe image after a reset, and ramoops retention across S-Boot
+`.bss.boot`. With a successful reset, the probe can boot repeatedly after the
+configured delay because the BOOT partition still contains the probe image,
+and ramoops retention across S-Boot
 reset on the A30s remains unverified until hardware testing.
 
 ## Migration

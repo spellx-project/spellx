@@ -1,18 +1,66 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/spellx-readme-light.svg">
+    <img src="docs/assets/spellx-readme-dark.svg" alt="SpellX" width="100%">
+  </picture>
+</p>
+
 # SpellX
 
-SpellX is an operating system kernel for ARM and RISC-V devices, written in Rust.
+SpellX is an operating system kernel for ARM and RISC-V devices, written in Rust. A device stays off unless a driver holds it on, and all `unsafe` code lives in one framework.
 
-> **Status:** early development. The kernel boots on QEMU `virt` for AArch64 and RISC-V at EL1 and S-mode, initialises frame and page-table memory, runs an interrupt-driven executor with tickless timers and serial, reports faults to the console and ramoops, and passes timer, echo, allocation and text-write selftests. The Galaxy A30s board description, `galaxy-a30s` kernel feature, boot image tooling and bench scripts are in the tree; the board has not been validated on physical hardware. Interfaces, layout and plans in this repository will change.
+> **Status:** early development. SpellX boots in QEMU on AArch64 and RISC-V. It has not been validated on a physical device, there is no userspace yet, and interfaces will change.
 
-## Goals
+[Try it](#try-it) · [What works](#what-works) · [How it is built](#how-it-is-built) · [Add a device](#add-a-device) · [Roadmap](#roadmap) · [Contributing](#contributing)
 
-- **Performance:** low latency and fast boot on mobile and embedded hardware.
-- **Power efficiency:** devices stay off unless a driver holds them on. Idle is the default state.
-- **Portability:** a new board is one directory and a description file.
-- **Maintainability:** small, readable code with documentation kept next to it.
-- **Compatibility:** a native ABI, plus a Linux compatibility layer for existing programs.
+## Try it
 
-## Architecture
+You need the Rust toolchain pinned in `rust-toolchain.toml`, `dtc` and QEMU. Each script builds the kernel, boots it and checks the serial output:
+
+```sh
+scripts/run-qemu-aarch64.sh
+scripts/run-qemu-riscv64.sh
+```
+
+To run the selftests inside the kernel:
+
+```sh
+scripts/run-qemu-selftest.sh aarch64
+scripts/run-qemu-selftest.sh riscv64
+```
+
+## What works
+
+| Part | QEMU `virt`, AArch64 | QEMU `virt`, RISC-V | Galaxy A30s |
+|---|---|---|---|
+| Boot | Yes, at EL1 | Yes, in S-mode | Image builds, not tested on the phone |
+| Frame and page-table memory | Yes | Yes | Not tested |
+| Interrupts | GICv3 | PLIC | GIC-400 driver, not tested |
+| Executor and tickless timers | Yes | Yes | Not tested |
+| Console | Serial | Serial | Framebuffer text, not tested |
+| Fault reports in ramoops | Yes | Yes | Region described, not tested |
+| Selftests: timer, echo, allocation, text write | Pass | Pass | Not run |
+
+Not there yet: userspace, handles and channels, a shell, the Linux compatibility layer, USB and PCIe.
+
+## Why another kernel
+
+- **Power:** idle is the default state. Hardware that nobody holds on is off.
+- **Safety:** drivers are safe Rust. They can only use the typed objects the framework gives them.
+- **Porting:** a new board is one directory and a description file, not a fork.
+- **Clarity:** small, readable code with its documentation next to it.
+- **Compatibility:** a native ABI, and later a Linux layer for existing programs.
+
+## How it is built
+
+```mermaid
+flowchart TD
+    D["Drivers<br/>safe Rust"] --> H
+    C["Driver classes<br/>safe Rust"] --> H
+    K["Kernel services<br/>safe Rust"] --> H
+    H["Typed objects: MMIO, interrupts, memory"] --> F
+    F["Framework<br/>the only place for unsafe code"] --> HW["Hardware"]
+```
 
 SpellX is a framekernel. The kernel runs in a single address space, and all `unsafe` code is confined to the framework. The framework wraps every hardware and memory primitive in typed objects, and everything above it, drivers included, is written in safe Rust and uses only the objects it is given. Framework `unsafe` may be split across multiple crates under `framework/`, each listed in `ci/unsafe-allowlist` and checked by CI.
 
@@ -25,17 +73,52 @@ SpellX is a framekernel. The kernel runs in a single address space, and all `uns
 - **Discovery and buses:** SoC devices bind through the devicetree at build time. USB and PCIe will enumerate at runtime later through separate bus cores under `bus/`, with controller and device drivers in separate crates.
 - **GPU:** `class/gpu/` is the kernel interface. Kernel GPU drivers cover memory, DMA ownership, submission, scheduling and sync. Userspace GPU drivers get buffers only as handles, never MMIO or DMA control, and the GPU MMU confines device access.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for details.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for details. The USB, PCIe, IPC, GPU and Linux parts describe the design; they are not implemented yet.
 
-## Supported architectures
+## Add a device
 
-| Architecture | Target | Status |
+A board is a folder under `devices/` with two files:
+
+```
+devices/galaxy-a30s/
+  device.toml       chip, load address, crash log area, boot image layout
+  devicetree.dts    the hardware blocks
+```
+
+Part of the Galaxy A30s description:
+
+```toml
+name = "galaxy-a30s"
+architecture = "aarch64"
+chip = "exynos7904"
+devicetree = "devicetree.dts"
+kernel_load_address = 0x10008000
+
+[ramoops]
+address = 0xba400000
+size = 0x200000
+```
+
+Drivers bind through the `compatible` strings in the devicetree. Each one is a crate with a `driver.toml` that lists what it matches and which documents it was written from:
+
+```toml
+name = "pl011"
+class = "serial"
+resources = ["mmio", "irq"]
+
+[[match]]
+compatible = "arm,pl011"
+```
+
+Drivers in the tree:
+
+| Class | Drivers | Documentation |
 |---|---|---|
-| AArch64 | QEMU `virt` | Boots |
-| RISC-V (RV64GC) | QEMU `virt` | Boots |
-| AArch64 | Samsung Galaxy A30s (Exynos 7904) | Board and boot image tooling in tree; not hardware-validated |
+| Serial | PL011, NS16550 | [`docs/drivers/serial`](docs/drivers/serial) |
+| Interrupts | GICv2, GICv3, PLIC | [`docs/drivers/irq`](docs/drivers/irq) |
+| Watchdog | S3C2410 | [`docs/drivers/watchdog`](docs/drivers/watchdog) |
 
-The Galaxy A30s is the first physical board target. Its build, image checks and bench scripts do not require a phone or Heimdall, but physical boot has not been validated yet.
+There is also PSCI support and a [text console on a simple framebuffer](docs/framebuffer.md).
 
 ## Repository layout
 
@@ -123,11 +206,9 @@ scripts/run-qemu-selftest-wx.sh riscv64
 7. Power management and public benchmarks against Linux.
 8. First physical boards. The Galaxy A30s board description, kernel feature, GIC-400 and S3C2410 watchdog drivers, PSCI reset and CPU parking, framebuffer text console, boot image tool, bench scripts and CI image checks are in the tree; the board still needs hardware validation.
 
-The driver framework provides device and driver descriptions, build-time driver tables and probe ordering, framework MMIO and interrupt abstractions, host fakes, serial drivers for PL011 and NS16550, interrupt controllers for GICv2, GICv3 and PLIC, an S3C2410 watchdog driver, PSCI support and a simple-framebuffer text console.
-
 ## Contributing
 
-The project is not yet accepting large contributions. Issues with questions and design feedback are welcome.
+Questions and design feedback are welcome as issues. The project is not yet accepting large contributions, so please open an issue before you start one. [`CONTRIBUTING.md`](CONTRIBUTING.md) lists the checks to run, and [`SECURITY.md`](SECURITY.md) says how to report a security problem.
 
 Commits must be signed off under the [Developer Certificate of Origin](https://developercertificate.org/) (`git commit -s`).
 
@@ -136,4 +217,4 @@ Commits must be signed off under the [Developer Certificate of Origin](https://d
 - Kernel, framework and drivers: GPL-2.0-only
 - IDL, SDK and client libraries: MIT OR Apache-2.0
 
-Each source file carries an SPDX license identifier. See [`LICENSES/`](LICENSES/) for the full texts.
+Each source file carries an SPDX license identifier. See [`LICENSE`](LICENSE).

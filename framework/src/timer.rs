@@ -18,6 +18,7 @@ static TIMER_IRQ: AtomicU32 = AtomicU32::new(INVALID_IRQ);
 static PROGRAMMED: AtomicU64 = AtomicU64::new(u64::MAX);
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT_COUNT: AtomicU64 = AtomicU64::new(0);
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 struct Waiter {
     active: AtomicBool,
@@ -36,6 +37,139 @@ impl Waiter {
 }
 
 static WAITERS: [Waiter; MAX_TIMER_WAITERS] = [const { Waiter::new() }; MAX_TIMER_WAITERS];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerIntervals {
+    pub ticks: u32,
+    pub observed: u32,
+    pub period_ticks: u64,
+    pub min_ticks: u64,
+    pub max_ticks: u64,
+    pub mean_ticks: u64,
+    pub spread_ticks: u64,
+    pub off_count: u32,
+    pub missing: bool,
+    pub pass: bool,
+}
+
+impl TimerIntervals {
+    fn failed(ticks: u32, period_ticks: u64) -> Self {
+        Self {
+            ticks,
+            observed: 0,
+            period_ticks,
+            min_ticks: 0,
+            max_ticks: 0,
+            mean_ticks: 0,
+            spread_ticks: 0,
+            off_count: 0,
+            missing: false,
+            pass: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IntervalStats {
+    ticks: u32,
+    observed: u32,
+    period_ticks: u64,
+    min_ticks: u64,
+    max_ticks: u64,
+    total_ticks: u64,
+    off_count: u32,
+    missing: bool,
+}
+
+impl IntervalStats {
+    const fn new(ticks: u32, period_ticks: u64) -> Self {
+        Self {
+            ticks,
+            observed: 0,
+            period_ticks,
+            min_ticks: 0,
+            max_ticks: 0,
+            total_ticks: 0,
+            off_count: 0,
+            missing: false,
+        }
+    }
+
+    fn record(&mut self, interval: u64, missing: bool) {
+        if self.observed == 0 {
+            self.min_ticks = interval;
+            self.max_ticks = interval;
+        } else {
+            self.min_ticks = self.min_ticks.min(interval);
+            self.max_ticks = self.max_ticks.max(interval);
+        }
+        self.observed = self.observed.saturating_add(1);
+        self.total_ticks = self.total_ticks.saturating_add(interval);
+        let tolerance = core::cmp::max(self.period_ticks / 2, 1);
+        let low = self.period_ticks.saturating_sub(tolerance);
+        let high = self.period_ticks.saturating_add(tolerance);
+        if interval < low || interval > high {
+            self.off_count = self.off_count.saturating_add(1);
+        }
+        if missing {
+            self.missing = true;
+        }
+    }
+
+    fn result(&self) -> TimerIntervals {
+        let mean_ticks = if self.observed == 0 {
+            0
+        } else {
+            self.total_ticks / u64::from(self.observed)
+        };
+        let spread_ticks = if self.observed == 0 {
+            0
+        } else {
+            self.max_ticks.saturating_sub(self.min_ticks)
+        };
+        let pass = self.observed == self.ticks && !self.missing && self.off_count == 0;
+        TimerIntervals {
+            ticks: self.ticks,
+            observed: self.observed,
+            period_ticks: self.period_ticks,
+            min_ticks: self.min_ticks,
+            max_ticks: self.max_ticks,
+            mean_ticks,
+            spread_ticks,
+            off_count: self.off_count,
+            missing: self.missing,
+            pass,
+        }
+    }
+}
+
+struct IntervalState {
+    active: bool,
+    done: bool,
+    owner: u64,
+    last: u64,
+    scheduled: u64,
+    stats: IntervalStats,
+    waker: Option<Waker>,
+    result: Option<TimerIntervals>,
+}
+
+impl IntervalState {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            done: false,
+            owner: 0,
+            last: 0,
+            scheduled: 0,
+            stats: IntervalStats::new(0, 0),
+            waker: None,
+            result: None,
+        }
+    }
+}
+
+static INTERVAL: SpinLock<IntervalState> = SpinLock::new(IntervalState::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerError {
@@ -98,6 +232,156 @@ impl Timer {
         // Wrapping subtraction keeps the comparison correct across counter wrap.
         while counter().wrapping_sub(start) < ticks {
             core::hint::spin_loop();
+        }
+    }
+}
+
+/// Exposes the architected timer counter in hardware ticks.
+pub fn counter_ticks() -> u64 {
+    counter()
+}
+
+fn validate_period(ticks: u32, frequency_hz: u64, period: Duration) -> Option<u64> {
+    if ticks == 0 || frequency_hz == 0 {
+        return None;
+    }
+    let period_ticks = duration_to_ticks(frequency_hz, period);
+    if period_ticks == 0 {
+        return None;
+    }
+    Some(period_ticks)
+}
+
+fn has_active_waiters() -> bool {
+    WAITERS
+        .iter()
+        .any(|waiter| waiter.active.load(Ordering::Acquire))
+}
+
+fn interval_active() -> bool {
+    let state = INTERVAL.lock();
+    state.active
+}
+
+pub struct IntervalTest {
+    ticks: u32,
+    period: Duration,
+    started: bool,
+    owner: u64,
+    result: Option<TimerIntervals>,
+}
+
+pub fn interval_test(ticks: u32, period: Duration) -> IntervalTest {
+    IntervalTest {
+        ticks,
+        period,
+        started: false,
+        owner: 0,
+        result: None,
+    }
+}
+
+impl Future for IntervalTest {
+    type Output = TimerIntervals;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TimerIntervals> {
+        let this = self.get_mut();
+        if let Some(result) = this.result {
+            return Poll::Ready(result);
+        }
+        if !this.started {
+            let frequency_hz = frequency();
+            let period_ticks = validate_period(this.ticks, frequency_hz, this.period);
+            let period_ticks = match period_ticks {
+                Some(ticks) => ticks,
+                None => {
+                    let result = TimerIntervals::failed(
+                        this.ticks,
+                        duration_to_ticks(frequency_hz, this.period),
+                    );
+                    this.result = Some(result);
+                    return Poll::Ready(result);
+                }
+            };
+            if has_active_waiters() {
+                let result = TimerIntervals::failed(this.ticks, period_ticks);
+                this.result = Some(result);
+                return Poll::Ready(result);
+            }
+            let mut state = INTERVAL.lock();
+            if state.owner != 0 || state.active || state.done {
+                drop(state);
+                let result = TimerIntervals::failed(this.ticks, period_ticks);
+                this.result = Some(result);
+                return Poll::Ready(result);
+            }
+            let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+            let now = counter_ticks();
+            let scheduled = now.wrapping_add(period_ticks);
+            state.active = true;
+            state.done = false;
+            state.owner = owner;
+            state.last = now;
+            state.scheduled = scheduled;
+            state.stats = IntervalStats::new(this.ticks, period_ticks);
+            state.waker = Some(cx.waker().clone());
+            state.result = None;
+            drop(state);
+            this.started = true;
+            this.owner = owner;
+            PROGRAMMED.store(scheduled, Ordering::Release);
+            crate::arch::timer_program(scheduled);
+            return Poll::Pending;
+        }
+
+        let mut state = INTERVAL.lock();
+        if state.owner != this.owner {
+            drop(state);
+            this.started = false;
+            let result = TimerIntervals::failed(this.ticks, 0);
+            this.result = Some(result);
+            return Poll::Ready(result);
+        }
+        if !state.done {
+            state.waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let period_ticks = state.stats.period_ticks;
+        let result = match state.result.take() {
+            Some(result) => result,
+            None => TimerIntervals::failed(this.ticks, period_ticks),
+        };
+        state.active = false;
+        state.done = false;
+        state.owner = 0;
+        state.waker = None;
+        drop(state);
+        this.started = false;
+        this.result = Some(result);
+        Poll::Ready(result)
+    }
+}
+
+impl Drop for IntervalTest {
+    fn drop(&mut self) {
+        if !self.started {
+            return;
+        }
+        let mut disarm = false;
+        {
+            let mut state = INTERVAL.lock();
+            if state.owner == self.owner {
+                state.active = false;
+                state.done = false;
+                state.owner = 0;
+                state.waker = None;
+                state.result = None;
+                disarm = true;
+            }
+        }
+        if disarm {
+            PROGRAMMED.store(u64::MAX, Ordering::Release);
+            crate::arch::timer_disable();
         }
     }
 }
@@ -337,6 +621,9 @@ fn release_slot(slot: Option<usize>) {
 }
 
 fn reprogram_next() {
+    if interval_active() {
+        return;
+    }
     let now = counter();
     let mut earliest: Option<u64> = None;
     for waiter in &WAITERS {
@@ -386,6 +673,48 @@ pub(crate) fn handle_timer_trap() {
 
 pub(crate) fn timer_expired() {
     INTERRUPT_COUNT.fetch_add(1, Ordering::AcqRel);
+
+    let mut interval_next: Option<u64> = None;
+    let mut interval_finished = false;
+    let mut interval_waker: Option<Waker> = None;
+    {
+        let mut state = INTERVAL.lock();
+        if state.active {
+            let now = counter();
+            let interval = now.wrapping_sub(state.last);
+            state.last = now;
+            let scheduled = state.scheduled;
+            let period_ticks = state.stats.period_ticks;
+            let missing = now >= scheduled && now.wrapping_sub(scheduled) >= period_ticks;
+            state.stats.record(interval, missing);
+            if state.stats.missing || state.stats.observed >= state.stats.ticks {
+                let result = state.stats.result();
+                state.active = false;
+                state.done = true;
+                state.result = Some(result);
+                interval_waker = state.waker.take();
+                interval_finished = true;
+            } else {
+                let next = scheduled.wrapping_add(period_ticks);
+                state.scheduled = next;
+                interval_next = Some(next);
+            }
+        }
+    }
+    if interval_finished {
+        PROGRAMMED.store(u64::MAX, Ordering::Release);
+        crate::arch::timer_disable();
+        if let Some(waker) = interval_waker {
+            waker.wake();
+        }
+        return;
+    }
+    if let Some(next) = interval_next {
+        PROGRAMMED.store(next, Ordering::Release);
+        crate::arch::timer_program(next);
+        return;
+    }
+
     let now = counter();
     for waiter in &WAITERS {
         if waiter.active.load(Ordering::Acquire) && now >= waiter.deadline.load(Ordering::Acquire) {
@@ -402,7 +731,9 @@ pub(crate) fn timer_expired() {
 
 #[cfg(test)]
 mod tests {
-    use super::{duration_to_ticks, ticks_to_duration};
+    use super::{
+        duration_to_ticks, ticks_to_duration, validate_period, IntervalStats, TimerIntervals,
+    };
     use core::time::Duration;
 
     #[test]
@@ -418,5 +749,81 @@ mod tests {
         );
         assert_eq!(duration_to_ticks(0, Duration::from_millis(1)), 0);
         assert_eq!(ticks_to_duration(5, 0), Duration::ZERO);
+    }
+
+    #[test]
+    fn interval_stats_accepts_regular_ticks() {
+        let mut stats = IntervalStats::new(4, 1000);
+        for interval in [1000, 1001, 999, 1000] {
+            stats.record(interval, false);
+        }
+        let result = stats.result();
+        assert_eq!(result.ticks, 4);
+        assert_eq!(result.observed, 4);
+        assert_eq!(result.period_ticks, 1000);
+        assert_eq!(result.min_ticks, 999);
+        assert_eq!(result.max_ticks, 1001);
+        assert_eq!(result.mean_ticks, 1000);
+        assert_eq!(result.spread_ticks, 2);
+        assert_eq!(result.off_count, 0);
+        assert!(!result.missing);
+        assert!(result.pass);
+    }
+
+    #[test]
+    fn interval_stats_counts_out_of_tolerance_ticks() {
+        let mut stats = IntervalStats::new(3, 1000);
+        stats.record(1000, false);
+        stats.record(400, false);
+        stats.record(1600, false);
+        let result = stats.result();
+        assert_eq!(result.observed, 3);
+        assert_eq!(result.min_ticks, 400);
+        assert_eq!(result.max_ticks, 1600);
+        assert_eq!(result.mean_ticks, 1000);
+        assert_eq!(result.spread_ticks, 1200);
+        assert_eq!(result.off_count, 2);
+        assert!(!result.pass);
+    }
+
+    #[test]
+    fn interval_stats_marks_missing_and_incomplete() {
+        let mut missing = IntervalStats::new(3, 1000);
+        missing.record(1000, false);
+        missing.record(2000, true);
+        let result = missing.result();
+        assert_eq!(result.observed, 2);
+        assert!(result.missing);
+        assert!(!result.pass);
+
+        let mut incomplete = IntervalStats::new(3, 1000);
+        incomplete.record(1000, false);
+        let result = incomplete.result();
+        assert_eq!(result.observed, 1);
+        assert_eq!(result.off_count, 0);
+        assert!(!result.pass);
+    }
+
+    #[test]
+    fn interval_validation_rejects_bad_inputs() {
+        assert_eq!(
+            validate_period(4, 1_000_000, Duration::from_millis(1)),
+            Some(1000)
+        );
+        assert_eq!(
+            validate_period(0, 1_000_000, Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(validate_period(4, 0, Duration::from_millis(1)), None);
+        assert_eq!(validate_period(4, 1_000_000, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn failed_intervals_never_pass() {
+        let result = TimerIntervals::failed(4, 1000);
+        assert_eq!(result.observed, 0);
+        assert_eq!(result.period_ticks, 1000);
+        assert!(!result.missing);
+        assert!(!result.pass);
     }
 }

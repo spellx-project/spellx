@@ -120,6 +120,16 @@ has no clock provider wired for this node, so `devices/galaxy-a30s/devicetree.dt
 omits `clocks`. The mainline `samsung-wdt.yaml` binding has no Exynos 7885
 specific compatible; the board node uses the stock `samsung,exynos8-wdt` value.
 
+## Pin controller and keys
+
+The pin controller ALIVE block is `pinctrl@11cb0000` with compatible
+`samsung,exynos7885-pinctrl`. In the Exynos 7885 bank layout the GPA1 bank
+starts at offset `0x60`; with the alive bank register layout (`CON` at `0x00`,
+`DAT` at `0x04`, `PUD` at `0x08`, `DRV` at `0x0c`) the GPA1 data register is at
+offset `0x64`. The mainline Exynos 7885 GPIO keys devicetree binding places
+Volume Up, Volume Down and Power active-low on GPA1 pins 5, 6 and 7. The
+SpellX console shell reads this data register without changing the pinmux.
+
 ## Memory controller
 
 The working A30s board tree and mainline `exynos7885.dtsi` do not describe a

@@ -21,6 +21,7 @@ GICC). `irq` is not used by this controller driver.
 | `GICD_ICENABLER` | `0x180 + (intid / 32) * 4` | 32-bit write | Write the interrupt bit to clear it |
 | `GICD_IPRIORITYR` | `0x400 + intid` | 8-bit write | Set the interrupt priority byte |
 | `GICD_ITARGETSR` | `0x800 + intid` | 8-bit write | Route SPI to CPU interface 0 on enable |
+| `GICD_SGIR` | `0xf00` | 32-bit write | Send a software-generated interrupt to the target CPU list |
 | `GICC_CTLR` | `0x000` | 32-bit write | Enable the CPU interface |
 | `GICC_PMR` | `0x004` | 32-bit write | Set priority mask to `0xff` |
 | `GICC_IAR` | `0x00c` | 32-bit read | Claim the highest-priority interrupt |
@@ -61,6 +62,13 @@ security view are not preserved or modified.
   IDs 1020 and above.
 - `eoi` writes the interrupt ID to `GICC_EOIR`. Numbers above 1019 return
   `IrqError::InvalidNumber`.
+- `init_cpu` initialises the calling CPU's interface by writing `GICC_PMR` to
+  `0xff` and enabling `GICC_CTLR`, so each secondary CPU can bring up its own
+  interface. It is a no-op in the default controller trait.
+- `send_ipi` validates a target CPU below 8 and interrupt number below 16 and
+  writes `GICD_SGIR` with the SGI number and target list `0xff` (all CPUs).
+  The devicetree does not describe how target-list bits map to CPU
+  interfaces, so broadcasting guarantees the target receives the IPI.
 
 MMIO errors from controller accesses are reported as `IrqError::Device`.
 

@@ -171,7 +171,15 @@ Details:
 - `ring_enter` consumes pending submissions, completes channel reads whose
   messages are available, and blocks while a submitted channel read has no
   message yet. It resumes with the number of completions currently available;
-  `min_complete` is the caller's requested lower bound.
+  `min_complete` is the caller's requested lower bound. The ring handle must
+  carry `RIGHT_WRITE`, must refer to a MemoryObject backed by frames and at
+  least `RING_SIZE` bytes, and must contain a valid header with `RING_MAGIC`
+  and `RING_VERSION`; otherwise it fails with `ERR_INVALID_ARGUMENT`. Invalid
+  ring handles, static memory objects and malformed rings are rejected without
+  touching any other object or the rest of the submission/completion queue.
+  `ERR_BAD_HANDLE` is returned for a stale handle, `ERR_ACCESS_DENIED` when
+  the handle lacks `RIGHT_WRITE`, and `ERR_INVALID_ARGUMENT` when the handle
+  names a non-memory object or the ring header is invalid.
 - A write to the kernel log endpoint copies the bytes to the kernel log and
   returns the byte count. The log endpoint has no receive queue and rejects
   handle transfer with `ERR_UNSUPPORTED`.
@@ -185,10 +193,12 @@ Details:
 
 ## Ring ABI
 
-A ring is a 960-byte structure in user memory, mapped writable and shared with
-the kernel. It has a 64-byte header, 8 submission entries of 48 bytes starting
-at offset 64, and 8 completion entries of 64 bytes starting at offset 448. All
-values are little endian.
+A ring is a 960-byte structure in user memory, created as a MemoryObject,
+mapped writable and shared with the kernel. The MemoryObject must be backed by
+allocated frames; a static memory object is rejected by `ring_enter`. It has a
+64-byte header, 8 submission entries of 48 bytes starting at offset 64, and 8
+completion entries of 64 bytes starting at offset 448. All values are little
+endian.
 
 Ring header fields:
 
@@ -221,8 +231,46 @@ Submission entry at `RING_SUBMIT_OFFSET + (index % 8) * 48`:
 | 32 | 8 | `length` |
 | 40 | 8 | `reserved` |
 
-The only defined opcode is `RING_OP_CHANNEL_READ` = 1. It reads from the
-channel handle into the user buffer and posts a completion.
+Defined opcodes:
+
+| Opcode | Name | Operation |
+|---|---|---|
+| 1 | `RING_OP_CHANNEL_READ` | Read one message from the channel into the user buffer and post a completion |
+| 2 | `RING_OP_CHANNEL_WRITE` | Copy the user buffer and optional handles and write them to the channel, then post a completion |
+
+For `RING_OP_CHANNEL_READ`, `channel` is the receiving endpoint handle,
+`buffer` points to the writable user buffer and `length` is its length;
+`flags` and `reserved` are unused. The read completes immediately with
+`status = 0`, `length` bytes received and any handles moved into the caller's
+table when a message is available. If the channel queue is empty the read
+stays pending until a message arrives or the peer closes; a closed peer
+completes the read with `ERR_PEER_CLOSED`.
+
+For `RING_OP_CHANNEL_WRITE`, `channel` is the sending endpoint handle,
+`buffer` points to readable user bytes, `length` is the byte count, `flags`
+is the number of handles (`0..4`) and `reserved` is the user address of a
+handle array of that many 64-bit handles. Each handle must carry
+`RIGHT_TRANSFER`; successful writes move the handles out of the caller's table
+into the channel message. A write completion has `status = 0` and `length`
+bytes accepted, and carries no handles.
+
+Submissions are consumed in ring order. Completion posting can fail with
+`ERR_NO_SPACE` when the completion ring has no free slot; in that case
+`ring_enter` returns `ERR_NO_SPACE` (or leaves the submission queued when the
+ring was already full before the submission was taken, see below).
+
+Invalid or unsupported entries still produce one error completion with the
+submission's `id` and do not stop later entries from being processed. Unknown
+opcodes complete with `ERR_UNSUPPORTED`; a channel handle that is stale or of
+the wrong type completes with `ERR_BAD_HANDLE`; a handle without the required
+read, write or transfer right completes with `ERR_ACCESS_DENIED`; a bad user
+buffer or handle array completes with `ERR_BAD_POINTER`; an oversized write
+buffer or handle count completes with `ERR_MESSAGE_TOO_LARGE`; duplicate or
+malformed handle lists complete with `ERR_INVALID_ARGUMENT`; a closed peer
+completes with `ERR_PEER_CLOSED`; and a full channel queue or insufficient
+handle slots completes with `ERR_NO_SPACE`. A malformed ring header or
+version is rejected by `ring_enter` with `ERR_INVALID_ARGUMENT` instead of
+posting a completion.
 
 Completion entry at `RING_COMPLETE_OFFSET + (index % 8) * 64`:
 
@@ -239,10 +287,50 @@ Completion entry at `RING_COMPLETE_OFFSET + (index % 8) * 64`:
 | 56 | 8 | `handles[3]` |
 
 A completion reports the submission result in `status` and up to 4 handles
-received from the channel. The channel read completion path moves those
-handles into the caller's table and reports them here. `ring_enter` consumes
-submissions and blocks while an asynchronous channel read is waiting for a
-peer message.
+received from the channel. Channel read completions move those handles into
+the caller's table and report them here; channel write completions do not
+carry handles. The `id` field matches the submission that produced the
+completion, which lets callers correlate asynchronous results.
+
+### Pending, out-of-order and full rings
+
+`ring_enter` consumes queued submissions in order. A channel read whose message
+is not available yet is recorded as pending for the calling process and does
+not block the consumption of later submissions. When a message later arrives
+on that channel, the pending read is retried and its completion is posted with
+the original submission `id`. Therefore a later write submission can complete
+before an earlier pending read, and completions may be returned out of
+submission order. Pending reads are retried on channel activity and on later
+`ring_enter` calls, and are discarded when the process dies.
+
+The completion ring holds at most 8 unread completions. If the user has not
+popped completions and the completion ring is full (`ring_free_completions`
+returns 0), the kernel stops consuming submissions before taking the next one,
+leaving it at `submit_head`, and returns the currently available completion
+count. The submission becomes processable again after the user pops
+completions with `ring_pop_completion` and calls `ring_enter` again. This is
+backpressure: a full completion ring never overwrites or drops an unconsumed
+completion. If a completion still cannot be posted after a submission has been
+taken, `ring_enter` returns `ERR_NO_SPACE`; pending reads that did not complete
+remain queued for a later retry.
+
+If `min_complete` is greater than the number of available completions and the
+process still has pending submissions for the ring, `ring_enter` blocks until
+enough completions are available, then returns the available count. Without
+pending submissions it returns the available count immediately.
+
+### Ring helpers and runtime API
+
+The public ring ABI in `framework/src/user_abi.rs` provides `ring_init`,
+`ring_push_submission`, `ring_take_submission`, `ring_push_completion`,
+`ring_pop_completion`, `ring_available_completions` and
+`ring_free_completions`, together with `RingHeader`, `Submission`,
+`Completion` and `Completion::EMPTY`. `ring_free_completions` returns the
+number of free completion slots or `None` for an invalid header. The userspace
+runtime wraps these in `Ring::new`, `Ring::init`, `Ring::push_read`,
+`Ring::push_write` (setting `flags` to the handle count and `reserved` to the
+handle array address), `Ring::push_raw`, `Ring::enter` and
+`Ring::pop_completion`.
 
 ## Error and exit codes
 
@@ -265,11 +353,12 @@ fault reports 254.
 
 ## Current status
 
-Once this change is merged, the framework provides the constants and ring
-helpers in `framework/src/user_abi.rs`, the generation-checked slab and the
-W^X user paging primitives. The kernel implements per-process handle tables,
-typed objects and rights, channels with moved handles, events, memory objects,
-`spawn` and `process_wait`, ring submission and completion for channel reads,
-EL0/U-mode system call entry, separate user page tables and user-fault process
-kill with a single log line. There are no file descriptors, no fork, no
-signals, no demand paging and no device access from userspace.
+The framework provides the constants and ring helpers in
+`framework/src/user_abi.rs`, the generation-checked slab and the W^X user
+paging primitives. The kernel implements per-process handle tables, typed
+objects and rights, channels with moved handles, events, memory objects,
+`spawn` and `process_wait`, ring submissions and completions for channel read
+and write operations including moved handles, pending out-of-order completions
+and full-ring backpressure, EL0/U-mode system call entry, separate user page tables and
+user-fault process kill with a single log line. There are no file descriptors,
+no fork, no signals, no demand paging and no device access from userspace.

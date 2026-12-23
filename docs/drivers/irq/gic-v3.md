@@ -10,7 +10,8 @@ Class: `irq`.
 Compatible string: `arm,gic-v3`.
 
 Resources: `mmio` (distributor frame, GICD), `mmio2` (redistributor frame,
-GICR, at least `0x20000` bytes for the RD base and SGI base frames of CPU 0).
+GICR, at least `0x20000` bytes for the RD base and SGI base frames; per-CPU
+frames are accessed at `current_id * 0x20000`).
 
 ## Registers used
 
@@ -23,10 +24,16 @@ GICR, at least `0x20000` bytes for the RD base and SGI base frames of CPU 0).
 | `GICD_IPRIORITYR` | `0x0400 + intid` | 8-bit write | SPI priority byte |
 | `GICD_IROUTER` | `0x6000 + intid * 8` | two 32-bit writes | Route an SPI to affinity 0, CPU interface 0 |
 | `GICR_WAKER` | `0x0014` | 32-bit read-modify-write | Clear `ProcessorSleep` (bit 1), poll `ChildrenAsleep` (bit 2) |
-| `GICR_IGROUPR0` | `0x10080` | 32-bit read-modify-write | Move an SGI or PPI to group 1 before enabling it |
-| `GICR_ISENABLER0` | `0x10100` | 32-bit read-modify-write | Enable an SGI or PPI on CPU 0 |
-| `GICR_ICENABLER0` | `0x10180` | 32-bit write | Clear an SGI or PPI enable bit |
-| `GICR_IPRIORITYR0` | `0x10400 + intid` | 8-bit write | SGI or PPI priority byte |
+| `GICR_IGROUPR0` | `rd_base + 0x10080` | 32-bit read-modify-write | Move an SGI or PPI to group 1 before enabling it |
+| `GICR_ISENABLER0` | `rd_base + 0x10100` | 32-bit read-modify-write | Enable an SGI or PPI on the current CPU |
+| `GICR_ICENABLER0` | `rd_base + 0x10180` | 32-bit write | Clear an SGI or PPI enable bit |
+| `GICR_IPRIORITYR0` | `rd_base + 0x10400 + intid` | 8-bit write | SGI or PPI priority byte |
+
+`rd_base` is `framework::cpu::current_id() * 0x20000`, so SGI and PPI
+configuration on each CPU targets that CPU's own redistributor. The same
+stride is used by `init_cpu`, which clears that CPU's `ProcessorSleep` bit in
+`GICR_WAKER`, waits for `ChildrenAsleep` to clear and enables the CPU
+interface.
 
 The CPU interface is accessed through safe framework wrappers in
 `framework::gicv3`, which set `ICC_SRE_EL1.SRE`, `ICC_PMR_EL1 = 0xff` and
@@ -58,10 +65,15 @@ to INTID `16 + number`, and invalid types, ranges or cell counts return
 - `disable` writes only the target bit to `GICD_ICENABLER` or
   `GICR_ICENABLER0`, which are write-one-to-clear.
 - `set_priority` writes the priority byte to the distributor for SPIs or to
-  the redistributor SGI frame for SGIs and PPIs.
+  the current CPU's redistributor SGI frame for SGIs and PPIs.
 - `claim` returns the CPU interface claim result, mapping IDs 1020 and above
   to `Ok(None)`. `eoi` validates the INTID and writes the end-of-interrupt
   register.
+- `init_cpu` wakes and enables the current CPU's redistributor and CPU
+  interface.
+- `send_ipi` sends a GIC SGI to the target CPU's `hardware_id` affinity with
+  the requested SGI number below 16, using the framework's GICv3 system
+  register helper.
 
 MMIO and CPU interface failures are reported as `IrqError::Device`.
 

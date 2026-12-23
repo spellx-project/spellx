@@ -25,6 +25,42 @@ Read the whole guide before connecting the phone. Flashing a boot image can
 prevent the phone from booting. Back up the current BOOT partition first, or use
 the existing backup above with `scripts/a30s-restore.sh --save-backup`.
 
+## CPU topology and capacity
+
+The Exynos 7885 is an eight-core, three-cluster design with six Cortex-A53 cores
+and two Cortex-A73 cores. In `exynos7885.dtsi` the six Cortex-A53 cores use
+MPIDR affinity values `0x100`..`0x103` and `0x200`..`0x201` (two A53 clusters),
+while the two Cortex-A73 cores use `0x0` and `0x1`. The devicetree `cpu-map`
+groups the six A53 cores under `cluster0` and the two A73 cores under
+`cluster1`, which is the grouping the board devicetree mirrors and the one the
+framework reports as `clusters=2`.
+
+The board devicetree declares eight CPUs under `/cpus`: six Cortex-A53 cores
+(`cpu@100`, `cpu@101`, `cpu@102`, `cpu@103`, `cpu@200`, `cpu@201`) and two
+Cortex-A73 cores (`cpu@0`, `cpu@1`). `reg` holds each core's MPIDR affinity
+value and `enable-method = "psci"` selects PSCI `CPU_ON` for secondary
+bring-up.
+
+The board devicetree does not provide `capacity-dmips-mhz`. The framework's
+compatible-string fallback therefore assigns capacity 1000 to each Cortex-A73
+and 400 to each Cortex-A53, with `source=compatible`; if a firmware devicetree
+supplies `capacity-dmips-mhz`, that property takes precedence and is reported
+as `source=capacity-dmips-mhz`. An unknown CPU type falls back to 1000 with
+`source=default`.
+
+At CPU init the boot core, identified from `MPIDR_EL1`, is moved to logical
+id 0, so the logical ids and `hardware_id` field in the boot log need not match
+the devicetree labels. Boot prints:
+
+```text
+cpu: count=8 boot=0 clusters=2 capacity_property=0
+cpu: id=0 hardware_id=0x... cluster=... kind=... capacity=... source=...
+```
+
+Selftest starts all seven secondaries, reports
+`selftest: smp cpus=8 online=8 started=7 already_online=0 failed=0 pass=true`
+and measures an IPI round trip to each online secondary.
+
 ## Boot image facts
 
 The current BOOT backup is the working Linux/uniLoader droidloom boot image,
@@ -135,15 +171,18 @@ Build the selftest variant with both features:
 cargo build --workspace --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s,spellx-kernel/selftest
 ```
 
-The selftest records the runtime boot fields, memory-map summary, interrupt
-controller name, version and grouping, timer frequency and fired interrupt
-count, timer interval statistics, watchdog state, measured peak kernel stack
-use, and per-test results for timer sleep, timer intervals, serial echo when a
-console is present, allocation restoration, userspace init and child
-execution, handle rights reduction, stale handle rejection, handle transfer,
-oversized message rejection, bad user pointer rejection, peer closure, ring
-completion, user fault isolation, userspace frame restoration, stack bound
-and CPU parking. It writes `SELFTEST PASS` or `SELFTEST FAIL` to
+The selftest records the runtime boot fields, memory-map summary, CPU topology
+and capacity lines, interrupt controller name, version and grouping, timer
+frequency and fired interrupt count, timer interval statistics including a
+background-load run, watchdog state, measured peak kernel stack use, SMP and
+IPI latency lines, and per-test results for timer sleep, timer intervals,
+serial echo when a console is present, allocation restoration, userspace init
+and child execution, handle rights reduction, stale handle rejection, handle
+transfer, oversized message rejection, bad user pointer rejection, peer
+closure, ring completion, ring write/read, ring out-of-order completion, ring
+full backpressure, ring handle transfer, user fault isolation, user preemption, placement and
+promotion, scheduler statistics, userspace frame restoration and stack bound.
+It writes `SELFTEST PASS` or `SELFTEST FAIL` to
 the TWRP pmsg record, sets the recovery reason, keeps the S3C2410 watchdog armed
 and resets through PMU `SWRESET` with a PSCI fallback, so the phone returns to
 TWRP where `scripts/a30s-read-log.sh` can capture the record.
@@ -196,14 +235,16 @@ phone; the early recovery reason is intended to make that reset land in TWRP. Bu
 with `SPELLX_AUTO_REBOOT_SECONDS=<seconds>` to override the metadata delay for
 a local QEMU or image build; the QEMU probe script uses
 `SPELLX_AUTO_REBOOT_SECONDS=1`. If the SpellX ramoops record write fails, the
-probe prints the error and halts without resetting. The watchdog remains in
-whatever state S-Boot configured for normal images; only the probe arms it
-explicitly.
+probe prints the error and halts without resetting. The probe, selftest and
+console-shell images arm the watchdog explicitly; other normal images leave
+it in whatever state S-Boot configured.
 
-Building a normal image with the `auto-reboot` feature
-(`--features spellx-kernel/galaxy-a30s,spellx-kernel/auto-reboot`) applies the
-same configured delay and PSCI reset after normal kernel initialisation.
-Normal images without that feature halt instead.
+The normal `galaxy-a30s` image includes `console-shell`: it runs the userspace
+framebuffer shell for `auto_reboot_seconds`, writes the console pstore record
+and resets through PMU `SWRESET` with a PSCI fallback. The `auto-reboot`
+feature applies the same configured delay and PSCI reset after normal kernel
+initialisation on boards whose normal image does not run the console shell.
+Normal images without either feature halt instead.
 
 ### Autonomous probe loop
 
@@ -216,7 +257,8 @@ the image to boot and auto-reboot back to TWRP, pulls `/sys/fs/pstore` with
 `scripts/a30s-read-log.sh`, and checks the newest log directory for the
 selected marker. By default it flashes `target/a30s/boot-probe.img` and looks
 for `probe: runtime_base=`. `--selftest` selects
-`target/a30s/boot-selftest.img` and `SELFTEST PASS`; `--image PATH` and
+`target/a30s/boot-selftest.img` and `SELFTEST PASS`; `--console` selects
+`target/a30s/boot.img` and `console: shell pass=true`; `--image PATH` and
 `--marker TEXT` select custom values. Other options include `--serial`,
 `--iterations N`, `--timeout SECONDS` and `--restore`; `--restore` reboots to
 `scripts/a30s-restore.sh --twrp --serial <serial> --yes` while the phone is in
@@ -259,6 +301,35 @@ Use `bootimg` on the current BOOT backup to inspect the same fields:
 ```sh
 cargo run -p bootimg -- inspect ../reports/a30s-boot-backup.img
 ```
+
+## Framebuffer console and keys
+
+The normal `galaxy-a30s` BOOT image includes the `console-shell` feature. It
+installs the `simple-framebuffer` text console at `0xec000000` (720x1560,
+`a8r8g8b8`, stride 2880), starts a userspace shell with a write-only log
+channel in handle 0 and a read-only key channel in handle 1, and shows the
+shell output on the framebuffer through the kernel console writer. The shell
+offers `help`, `keys`, `status` and `about`; Volume Up and Volume Down move the
+selection and Power runs the selected command.
+
+The volume and power keys are read from the Exynos 7885 pin controller ALIVE
+block at `0x11cb0000`: the GPA1 data register is at offset `0x64` and pins 5,
+6 and 7 are active-low Volume Up, Volume Down and Power. The board devicetree
+adds the pinctrl node as an embedded fallback and the live firmware devicetree
+supply the same node on the phone. The kernel reads GPA1 DAT without changing
+the pinmux, debounces each press for two 10 ms polls and injects one-byte
+`u`, `d` or `p` messages into the shell key channel. The key source has not
+been validated on physical hardware.
+
+The shell runs for the board `auto_reboot_seconds` delay (10 seconds). The
+kernel arms the S3C2410 watchdog for 30 seconds before starting the shell,
+closes the key channel when the delay expires, waits for the shell to exit,
+prints `console: shell pass=true` or `console: shell pass=false`, writes the
+marker and early boot log to the TWRP pmsg ramoops record at `0x92404000`,
+sets the Samsung recovery reason and resets through PMU `SWRESET` with a PSCI
+fallback. `scripts/a30s-read-log.sh` captures that pmsg record after TWRP
+starts. `scripts/a30s-autonomous-probe.sh --console` can flash the CI-built
+console image and look for the console marker.
 
 Related documentation:
 

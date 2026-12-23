@@ -53,20 +53,60 @@ FramebufferError>`; MMIO failures propagate as `FramebufferError::Mmio`.
 ## Kernel console wiring
 
 `TextConsole` implements `core::fmt::Write` and exposes
-`write_bytes(&mut self, bytes: &[u8]) -> Result<(), FramebufferError>`. Kernel
-bring-up can install it as the global console with the same pattern as the
-serial console:
+`write_bytes(&mut self, bytes: &[u8]) -> Result<(), FramebufferError>`. The
+kernel installs it before board probe using the selected firmware devicetree,
+falling back to the embedded board devicetree when the firmware handover does
+not contain a `simple-framebuffer` node. If the framebuffer clears, the kernel
+stores the console in the framebuffer spin lock and registers a writer that
+forwards console output to it. A discovered serial driver replaces that writer
+with the serial console. Framework console writes are serialized and also
+appended to the ramoops console zone.
 
-```rust
-let info = framework::framebuffer::FramebufferInfo::from_dtb(context.devicetree())?;
-let console = framework::framebuffer::TextConsole::open(info)?;
-// Store `console` in a static spin lock and register a fn(&[u8]) that locks
-// it and calls `write_bytes`. `fmt::Write::write_str` forwards to the same
-// path for formatted output.
-```
+## Userspace shell
 
-The framework module is not wired into `kernel/src/main.rs` or
-`kernel/build.rs`; bring-up owns that integration.
+The `console-shell` kernel feature runs a small userspace program after normal
+kernel initialisation. The `galaxy-a30s` feature enables it, so the normal A30s
+BOOT image starts the shell; the QEMU console script enables it explicitly.
+The kernel creates two channels for the shell process: handle 0 is the log
+channel with write rights, and handle 1 is the key channel with read rights.
+The shell writes its menu, selection changes and command results to the log
+channel. The kernel copies every log line to the framework console, which
+reaches the framebuffer on the A30s and the serial console on QEMU virt.
+
+The built-in commands are `help`, `keys`, `status` and `about`. Volume Up and
+Volume Down move the selection through the command list with wrap-around, and
+Power runs the selected command. The shell blocks on its key channel between
+events, so it consumes no processor time while idle.
+
+The kernel supervisor polls keys every 10 ms, injects one-byte messages into
+the key channel and wakes the blocked reader. On the A30s the key source is the
+Exynos 7885 pin controller ALIVE block at `0x11cb0000`: the GPA1 data register
+is at offset `0x64` and pins 5, 6 and 7 are active-low Volume Up, Volume Down
+and Power. The kernel reads GPA1 DAT without changing the pinmux, debounces
+pressed transitions with two stable polls and reports each press once. The
+pinctrl register layout comes from the mainline Exynos 7885 pinctrl driver and
+the active-low GPA1 key pins follow the Exynos 7885 GPIO keys devicetree
+binding used by the Galaxy A20e and Galaxy A8 2018; the Galaxy A30s live
+devicetree provides the pinctrl ALIVE node. The A30s board devicetree carries
+the same pinctrl node as the embedded fallback. The key path has not been
+validated on physical A30s hardware.
+
+On QEMU the supervisor injects a fixed key sequence (`p d p d p u p d p`) into
+the same key channel, closes the channel and expects the shell to process every
+event and exit cleanly. `scripts/run-qemu-console.sh <aarch64|riscv64>` checks
+the resulting `shell: ready`, `shell: run=...`, command output,
+`shell: input closed` and `console: shell pass=true` lines. QEMU virt has no
+`simple-framebuffer` node, so the QEMU test checks the userspace-to-console
+path through the serial writer while the framebuffer pixel path is covered by
+the host framebuffer tests.
+
+On the A30s the shell runs until the board `auto_reboot_seconds` delay expires
+(10 seconds), then the kernel closes the key channel, waits for the shell to
+exit, prints `console: shell pass=true` or `console: shell pass=false`, writes
+the marker and early log to the TWRP pmsg ramoops record, sets the Samsung
+recovery reset reason and resets through PMU `SWRESET` with a PSCI fallback.
+The S3C2410 watchdog is armed for 30 seconds before the shell starts, so a
+hang still resets into recovery.
 
 ## Source documents
 

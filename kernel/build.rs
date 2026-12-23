@@ -217,6 +217,149 @@ fn main() -> Result<(), io::Error> {
     );
     fs::write(path, generated)?;
 
+    let user_images = build_userspace(&repo_root, &out_dir, &target_arch)?;
+    let images_source = format!(
+        "pub static INIT_IMAGE: &[u8] = include_bytes!(\"{}\");\n\
+         pub static CHILD_IMAGE: &[u8] = include_bytes!(\"{}\");\n",
+        user_images.0.display(),
+        user_images.1.display()
+    );
+    fs::write(out_dir.join("user_images.rs"), images_source)?;
+
+    Ok(())
+}
+
+fn build_userspace(
+    repo_root: &Path,
+    out_dir: &Path,
+    target_arch: &str,
+) -> Result<(PathBuf, PathBuf), io::Error> {
+    let user_dir = repo_root.join("framework").join("userspace");
+    let runtime_source = user_dir.join("runtime").join("src").join("lib.rs");
+    let init_source = user_dir.join("init").join("src").join("main.rs");
+    let child_source = user_dir.join("child").join("src").join("main.rs");
+    let linker_script = user_dir.join("linker.ld");
+    let abi_source = repo_root.join("framework").join("src").join("user_abi.rs");
+    for path in [
+        &runtime_source,
+        &init_source,
+        &child_source,
+        &linker_script,
+        &abi_source,
+    ] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let target = match target_arch {
+        "aarch64" => "aarch64-unknown-none",
+        "riscv64" => "riscv64gc-unknown-none-elf",
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported userspace target architecture: {other}"),
+            ));
+        }
+    };
+    let built = out_dir.join("userspace");
+    fs::create_dir_all(&built)?;
+    let runtime_rlib = built.join("libspx_runtime.rlib");
+    let runtime_output = Command::new(&rustc)
+        .arg("--crate-name")
+        .arg("runtime")
+        .arg("--crate-type")
+        .arg("rlib")
+        .arg("--edition=2021")
+        .arg("--target")
+        .arg(target)
+        .arg("-C")
+        .arg("opt-level=2")
+        .arg("-C")
+        .arg("debuginfo=0")
+        .arg("-C")
+        .arg("panic=abort")
+        .arg("-o")
+        .arg(&runtime_rlib)
+        .arg(&runtime_source)
+        .output()?;
+    if !runtime_output.status.success() {
+        return Err(io::Error::other(format!(
+            "userspace runtime build failed: {}",
+            String::from_utf8_lossy(&runtime_output.stderr)
+        )));
+    }
+    let init_elf = built.join("init.elf");
+    build_user_binary(
+        &rustc,
+        target,
+        &runtime_rlib,
+        &built,
+        &linker_script,
+        "init",
+        &init_source,
+        &init_elf,
+    )?;
+    let child_elf = built.join("child.elf");
+    build_user_binary(
+        &rustc,
+        target,
+        &runtime_rlib,
+        &built,
+        &linker_script,
+        "child",
+        &child_source,
+        &child_elf,
+    )?;
+    Ok((init_elf, child_elf))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_user_binary(
+    rustc: &std::ffi::OsStr,
+    target: &str,
+    runtime_rlib: &Path,
+    built: &Path,
+    linker_script: &Path,
+    name: &str,
+    source: &Path,
+    output: &Path,
+) -> Result<(), io::Error> {
+    let linker_arg = format!("-T{}", linker_script.display());
+    let extern_arg = format!("runtime={}", runtime_rlib.display());
+    let dependency_arg = format!("dependency={}", built.display());
+    let result = Command::new(rustc)
+        .arg("--crate-name")
+        .arg(name)
+        .arg("--crate-type")
+        .arg("bin")
+        .arg("--edition=2021")
+        .arg("--target")
+        .arg(target)
+        .arg("-C")
+        .arg("opt-level=2")
+        .arg("-C")
+        .arg("debuginfo=0")
+        .arg("-C")
+        .arg("panic=abort")
+        .arg("-C")
+        .arg(format!("link-arg={linker_arg}"))
+        .arg("-C")
+        .arg("link-arg=--build-id=none")
+        .arg("-C")
+        .arg("link-arg=-zmax-page-size=0x1000")
+        .arg("--extern")
+        .arg(extern_arg)
+        .arg("-L")
+        .arg(dependency_arg)
+        .arg("-o")
+        .arg(output)
+        .arg(source)
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(format!(
+            "userspace {name} build failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
     Ok(())
 }
 

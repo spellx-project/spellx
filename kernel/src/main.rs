@@ -19,8 +19,18 @@ use framework::framebuffer::{FramebufferInfo, TextConsole};
 use framework::timer::Timer;
 use serial::Serial;
 
+#[cfg(feature = "selftest")]
+mod elf;
+#[cfg(feature = "selftest")]
+mod userland;
+
 mod board {
     include!(concat!(env!("OUT_DIR"), "/board.rs"));
+}
+
+#[cfg(feature = "selftest")]
+mod user_images {
+    include!(concat!(env!("OUT_DIR"), "/user_images.rs"));
 }
 
 #[cfg(all(
@@ -374,6 +384,29 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         echo_ok, !has_serial, echo_ok
     ));
 
+    let intervals_ok = if timer_ready {
+        let intervals = framework::timer::interval_test(4, Duration::from_millis(2)).await;
+        print_args(format_args!(
+            "selftest: timer interval ticks={} observed={} period_ticks={} min_ticks={} max_ticks={} mean_ticks={} spread_ticks={} off_count={} missing={} pass={}\n",
+            intervals.ticks,
+            intervals.observed,
+            intervals.period_ticks,
+            intervals.min_ticks,
+            intervals.max_ticks,
+            intervals.mean_ticks,
+            intervals.spread_ticks,
+            intervals.off_count,
+            intervals.missing,
+            intervals.pass
+        ));
+        intervals.pass
+    } else {
+        print_args(format_args!(
+            "selftest: timer interval skipped (timer unavailable) pass=false\n"
+        ));
+        false
+    };
+
     let before = framework::mm::frame::GLOBAL.stats();
     for iteration in 0u8..16 {
         let value = Box::new([iteration; 1024]);
@@ -389,6 +422,33 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         after.total, after.free, after.reserved, alloc_ok, alloc_ok
     ));
 
+    userland::init_trap_handler();
+    userland::warm_up();
+    let user_frames_before = framework::mm::frame::GLOBAL.stats();
+    let user_init_ok =
+        userland::run_init_scenario(user_images::INIT_IMAGE, user_images::CHILD_IMAGE);
+    print_args(format_args!("selftest: user init pass={user_init_ok}\n"));
+    let user_selftest_ok = userland::run_selftest_child(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: user selftests pass={user_selftest_ok}\n"
+    ));
+    let user_fault_ok = userland::run_fault_child(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: user fault isolation pass={user_fault_ok}\n"
+    ));
+    let user_frames_after = framework::mm::frame::GLOBAL.stats();
+    let user_frames_ok = user_frames_before.total == user_frames_after.total
+        && user_frames_before.reserved == user_frames_after.reserved
+        && user_frames_before.free == user_frames_after.free;
+    print_args(format_args!(
+        "selftest: user frames total={} free={} reserved={} restored={} pass={}\n",
+        user_frames_after.total,
+        user_frames_after.free,
+        user_frames_after.reserved,
+        user_frames_ok,
+        user_frames_ok
+    ));
+
     let stack_size = framework::stack::size();
     let stack_peak = framework::stack::peak_used();
     let stack_ok =
@@ -398,7 +458,15 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         stack_size, stack_peak, stack_ok
     ));
 
-    sleep_ok && echo_ok && alloc_ok && stack_ok
+    sleep_ok
+        && echo_ok
+        && intervals_ok
+        && alloc_ok
+        && stack_ok
+        && user_init_ok
+        && user_selftest_ok
+        && user_fault_ok
+        && user_frames_ok
 }
 
 #[cfg(all(

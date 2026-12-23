@@ -8,6 +8,7 @@
 // Bootloaders enter at the image start and execute the header branch, while
 // QEMU's ELF loader enters at the same symbol because the linker script points
 // ENTRY at the physical image base.
+boot_image_start:
 _start_physical:
     nop
     b _start
@@ -22,6 +23,8 @@ _start_physical:
 
 _start:
     mov x19, x0
+    mrs x21, currentel
+    lsr x21, x21, #2
 
     // Drop from EL2 to EL1 before installing EL1 page tables.
     mrs x0, currentel
@@ -41,6 +44,11 @@ _start:
     eret
 
 el1_entry:
+    // Record the runtime image base. S-Boot placement is not fixed, so the
+    // early high mapping and final kernel mapping both derive from this
+    // address instead of the link-time physical base.
+    adr x20, boot_image_start
+
     mov x0, #0x300000
     msr cpacr_el1, x0
     isb
@@ -61,9 +69,11 @@ el1_entry:
     str xzr, [x1], #8
     b 1b
 2:
-    // Build minimal boot page tables: a 1 GiB identity block in TTBR0 and a
-    // 1 GiB high kernel block in TTBR1. The framework replaces these with
-    // fine-grained final tables and removes the TTBR0 identity map.
+    // Build minimal boot page tables. TTBR0 identity-maps the first 512 GiB
+    // so runtime code, early ramoops writes and the firmware devicetree stay
+    // reachable before the final tables replace this map. TTBR1 maps the
+    // kernel's linked virtual range to the runtime physical base with 4 KiB
+    // pages, because S-Boot's load address need not match the link base.
     adrp x1, __boot_l0_low
     add x1, x1, :lo12:__boot_l0_low
     adrp x2, __boot_l1_low
@@ -71,12 +81,9 @@ el1_entry:
     orr x3, x2, #3
     str x3, [x1, #0]
 
-    // Identity map the first 4 GiB so early pstore writes and the firmware
-    // devicetree pointer stay reachable after the MMU is enabled and before
-    // the final page tables are installed.
     ldr x10, =0x701
     mov x7, #0
-    mov x8, #4
+    mov x8, #512
 4:
     lsl x9, x7, #30
     orr x9, x9, x10
@@ -87,31 +94,73 @@ el1_entry:
     cmp x7, x8
     b.lo 4b
 
-    // Both halves describe the same 1 GiB physical block that contains the
-    // kernel: L1 index is (phys_base >> 30) & 511 and the L0 index for the
-    // high half is (virt_base >> 39) & 511.
-    ldr x6, =__kernel_phys_start
-    lsr x7, x6, #30
-    and x7, x7, #511
-    lsl x8, x7, #3
-    lsr x9, x6, #30
-    lsl x9, x9, #30
-    orr x9, x9, x10
-
+    // High half: L0 entry for the linked kernel virtual window points to the
+    // high L1 table, whose single 1 GiB entry covers the image. The image is
+    // asserted below 32 MiB by the linker and stays within one 1 GiB window
+    // for the supported link bases.
     adrp x4, __boot_l0_high
     add x4, x4, :lo12:__boot_l0_high
     adrp x5, __boot_l1_high
     add x5, x5, :lo12:__boot_l1_high
+    orr x15, x5, #3
     ldr x11, =__kernel_start
     lsr x12, x11, #39
     and x12, x12, #511
     lsl x13, x12, #3
     add x14, x4, x13
-    orr x15, x5, #3
     str x15, [x14]
-    add x15, x5, x8
-    str x9, [x15]
 
+    adrp x6, __boot_l2_high
+    add x6, x6, :lo12:__boot_l2_high
+    orr x15, x6, #3
+    lsr x12, x11, #30
+    and x12, x12, #511
+    lsl x13, x12, #3
+    add x14, x5, x13
+    str x15, [x14]
+
+    // Fill L2/L3 entries for [__kernel_start, __kernel_end), mapping each
+    // virtual page to runtime_base plus the same offset into the image. Each
+    // L3 table covers one 2 MiB window.
+    adrp x24, __boot_l2_high
+    add x24, x24, :lo12:__boot_l2_high
+    adrp x25, __boot_l3_high
+    add x25, x25, :lo12:__boot_l3_high
+    ldr x12, =__kernel_end
+    ldr x30, =0x703
+    mov x22, x11
+    mov x23, x20
+5:
+    cmp x22, x12
+    b.hs 8f
+    lsr x26, x22, #21
+    and x26, x26, #511
+    lsl x26, x26, #3
+    add x26, x24, x26
+    orr x27, x25, #3
+    str x27, [x26]
+
+    lsr x28, x22, #12
+    and x28, x28, #511
+    lsl x27, x28, #3
+    add x27, x25, x27
+    mov x29, #512
+    sub x29, x29, x28
+6:
+    cmp x22, x12
+    b.hs 7f
+    orr x9, x23, x30
+    str x9, [x27], #8
+    add x22, x22, #4096
+    add x23, x23, #4096
+    subs x29, x29, #1
+    b.ne 6b
+7:
+    add x25, x25, #4096
+    b 5b
+8:
+
+    dsb ishst
     ldr x0, =0x04ff
     msr mair_el1, x0
     ldr x0, =0x2b5103510
@@ -132,9 +181,11 @@ el1_entry:
 
     ldr x0, =__stack_top
     mov sp, x0
-    ldr x1, =spellx_entry
+    ldr x3, =spellx_entry
     mov x0, x19
-    br x1
+    mov x1, x20
+    mov x2, x21
+    br x3
 
 3:
     wfi
@@ -152,3 +203,9 @@ __boot_l0_high:
     .skip 4096
 __boot_l1_high:
     .skip 4096
+__boot_l2_high:
+    .skip 4096
+// Seventeen L3 tables cover a 32 MiB image even when the linked kernel base is
+// not aligned to a 2 MiB L3 window, as on the A30s 0x10008000 link address.
+__boot_l3_high:
+    .skip 69632

@@ -42,13 +42,12 @@ unsafe extern "C" {
     static __stack_top: u8;
     static __exception_stack_start: u8;
     static __exception_stack_top: u8;
-    #[cfg(target_arch = "aarch64")]
-    static __kernel_virt_offset: u8;
 }
 
 static MMU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ROOT_PHYSICAL: AtomicUsize = AtomicUsize::new(0);
 static PROTECTION_BITS: AtomicUsize = AtomicUsize::new(0);
+static KERNEL_VIRT_OFFSET_RUNTIME: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Protections {
@@ -181,10 +180,17 @@ pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
     if kernel_end <= kernel_start || kernel_start % FRAME_SIZE != 0 {
         return Err(MmError::InvalidKernelLayout);
     }
-    let virt_offset = kernel_virt_offset();
-    let kernel_phys_start = kernel_start
-        .checked_sub(virt_offset)
+    let kernel_phys_start = context.kernel_physical_base;
+    if kernel_phys_start == 0
+        || !kernel_phys_start.is_multiple_of(FRAME_SIZE)
+        || kernel_phys_start > kernel_start
+    {
+        return Err(MmError::InvalidKernelLayout);
+    }
+    let virt_offset = kernel_start
+        .checked_sub(kernel_phys_start)
         .ok_or(MmError::InvalidKernelLayout)?;
+    KERNEL_VIRT_OFFSET_RUNTIME.store(virt_offset, Ordering::Release);
     let kernel_phys_end = kernel_end
         .checked_sub(virt_offset)
         .ok_or(MmError::InvalidKernelLayout)?;
@@ -333,15 +339,8 @@ fn map_section<A: PageTableArch, S: TableStorage>(
     Ok(())
 }
 
-#[cfg(target_arch = "aarch64")]
 fn kernel_virt_offset() -> usize {
-    symbol!(__kernel_virt_offset)
-}
-
-#[cfg(target_arch = "riscv64")]
-fn kernel_virt_offset() -> usize {
-    const KERNEL_VIRT_OFFSET: usize = 0xffff_ffc0_0000_0000;
-    KERNEL_VIRT_OFFSET
+    KERNEL_VIRT_OFFSET_RUNTIME.load(Ordering::Acquire)
 }
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]

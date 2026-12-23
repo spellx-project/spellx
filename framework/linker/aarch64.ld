@@ -95,6 +95,7 @@ SECTIONS
     __kernel_image_size = __kernel_end - __kernel_start;
     __kernel_phys_start = KERNEL_PHYS_BASE;
     __kernel_virt_offset = KERNEL_VIRT_OFFSET;
+    ASSERT(__kernel_image_size <= 0x02000000, "kernel image exceeds early page table coverage")
 
     /DISCARD/ : {
         *(.comment)

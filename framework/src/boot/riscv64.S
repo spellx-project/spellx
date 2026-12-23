@@ -7,6 +7,7 @@
 
 _start:
     mv s0, a1
+    lla s1, _start
 
     lla sp, __boot_stack_top
     lla t0, __bss_start
@@ -38,6 +39,8 @@ _start:
     lla t0, high_entry_literal
     ld t0, 0(t0)
     mv a0, s0
+    mv a1, s1
+    li a2, 1
     jr t0
 
 high_entry_literal:

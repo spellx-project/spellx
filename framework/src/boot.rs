@@ -2,6 +2,7 @@
 
 use core::cell::UnsafeCell;
 use core::fmt;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fdt::{Fdt, Node};
@@ -64,8 +65,19 @@ impl fmt::Display for FirmwareDtbError {
 macro_rules! entry {
     ($handler:path, $embedded_dtb:path, $board:path) => {
         #[unsafe(no_mangle)]
-        pub extern "C" fn spellx_entry(dtb_pointer: usize) -> ! {
-            $crate::__entry_start(dtb_pointer, $embedded_dtb, $board, $handler)
+        pub extern "C" fn spellx_entry(
+            dtb_pointer: usize,
+            kernel_physical_base: usize,
+            entry_el: usize,
+        ) -> ! {
+            $crate::__entry_start(
+                dtb_pointer,
+                kernel_physical_base,
+                entry_el,
+                $embedded_dtb,
+                $board,
+                $handler,
+            )
         }
     };
 }
@@ -172,7 +184,48 @@ pub struct BootContext {
     pub reserved_memory: MemoryMap,
     pub initramfs: Option<MemoryRegion>,
     pub ramoops: Option<pstore::RamoopsRegion>,
+    pub kernel_physical_base: usize,
+    pub entry_el: usize,
+    pub boot_dtb_pointer: usize,
     dtb_bytes: &'static [u8],
+}
+
+/// Formats the early boot identity values recorded by the A30s probe path.
+pub fn format_probe_line(
+    dest: &mut [u8],
+    kernel_physical_base: usize,
+    entry_el: usize,
+    boot_dtb_pointer: usize,
+) -> Option<usize> {
+    struct Buffer<'a> {
+        bytes: &'a mut [u8],
+        len: usize,
+    }
+
+    impl fmt::Write for Buffer<'_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let remaining = self.bytes.len().saturating_sub(self.len);
+            if text.len() > remaining {
+                return Err(fmt::Error);
+            }
+            let end = self.len.checked_add(text.len()).ok_or(fmt::Error)?;
+            let target = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
+            target.copy_from_slice(text.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    let mut buffer = Buffer {
+        bytes: dest,
+        len: 0,
+    };
+    writeln!(
+        buffer,
+        "probe: runtime_base=0x{kernel_physical_base:x} entry_el={entry_el} dtb_pointer=0x{boot_dtb_pointer:x}"
+    )
+    .ok()?;
+    Some(buffer.len)
 }
 
 impl BootContext {
@@ -199,6 +252,9 @@ impl BootContext {
             reserved_memory: MemoryMap::new(),
             initramfs: None,
             ramoops: board.ramoops,
+            kernel_physical_base: 0,
+            entry_el: 0,
+            boot_dtb_pointer: 0,
             dtb_bytes,
         };
 
@@ -341,6 +397,8 @@ impl BootContext {
 /// the firmware-provided pointer into a slice, stays in the framework.
 pub fn start(
     dtb_pointer: usize,
+    kernel_physical_base: usize,
+    entry_el: usize,
     embedded_dtb: &'static [u8],
     board: BoardDescription,
     handler: fn(BootContext) -> !,
@@ -370,7 +428,10 @@ pub fn start(
     store_current_board(board);
     let ramoops = pstore::select_ramoops(Some(dtb_bytes), board.ramoops);
     pstore::install_current_ramoops(ramoops);
-    let context = BootContext::from_dtb_slice_with_board(dtb, dtb_bytes, board);
+    let mut context = BootContext::from_dtb_slice_with_board(dtb, dtb_bytes, board);
+    context.kernel_physical_base = kernel_physical_base;
+    context.entry_el = entry_el;
+    context.boot_dtb_pointer = dtb_pointer;
     pstore::install_current_ramoops(context.ramoops);
     handler(context)
 }
@@ -877,6 +938,41 @@ mod tests {
         assert_eq!(
             crate::boot::BootContext::from_dtb_slice(crate::boot::DtbSource::Embedded, dtb).board,
             crate::boot::BoardDescription::EMPTY
+        );
+    }
+
+    #[test]
+    fn boot_context_carries_runtime_boot_fields() {
+        let dtb = leaked(test_dtb());
+        let context =
+            crate::boot::BootContext::from_dtb_slice(crate::boot::DtbSource::Embedded, dtb);
+        assert_eq!(context.kernel_physical_base, 0);
+        assert_eq!(context.entry_el, 0);
+        assert_eq!(context.boot_dtb_pointer, 0);
+
+        let mut context = context;
+        context.kernel_physical_base = 0x1000_8000;
+        context.entry_el = 2;
+        context.boot_dtb_pointer = 0x4800_0000;
+        assert_eq!(context.kernel_physical_base, 0x1000_8000);
+        assert_eq!(context.entry_el, 2);
+        assert_eq!(context.boot_dtb_pointer, 0x4800_0000);
+    }
+
+    #[test]
+    fn probe_line_formats_runtime_boot_fields() {
+        let mut buffer = [0u8; 128];
+        let len = crate::boot::format_probe_line(&mut buffer, 0x1000_8000, 2, 0x4800_0000)
+            .expect("probe line fits");
+        assert_eq!(
+            buffer.get(..len).expect("formatted bytes"),
+            b"probe: runtime_base=0x10008000 entry_el=2 dtb_pointer=0x48000000\n"
+        );
+
+        let mut tiny = [0u8; 8];
+        assert_eq!(
+            crate::boot::format_probe_line(&mut tiny, 0x1000_8000, 2, 0x4800_0000),
+            None
         );
     }
 

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Package sets installed by ci/install-apt-packages.sh.
+# Each line is: <set> <package>...
+# An alternative in a package slot is written as a|b; the first package that
+# exists in the configured apt sources is installed.
+dtc device-tree-compiler
+qemu-arm device-tree-compiler qemu-system-arm
+qemu-riscv device-tree-compiler qemu-system-riscv|qemu-system-misc

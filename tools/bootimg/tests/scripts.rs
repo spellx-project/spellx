@@ -8,6 +8,7 @@ use std::{fs, path::Path};
 fn a30s_scripts_pass_bash_syntax_check() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scripts = [
+        "a30s-autonomous-probe.sh",
         "a30s-boot-image.sh",
         "a30s-fetch-image.sh",
         "a30s-flash.sh",

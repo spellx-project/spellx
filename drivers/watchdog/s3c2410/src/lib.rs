@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use framework::{DriverError, MmioRegion, Register32, Resources};
-use watchdog::{Watchdog, WatchdogError};
+pub use watchdog::{Watchdog, WatchdogError};
 
 const WTCON: Register32<0x00> = Register32::new();
 const WTDAT: Register32<0x04> = Register32::new();

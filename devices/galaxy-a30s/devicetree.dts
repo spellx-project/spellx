@@ -130,6 +130,19 @@
             record-size = <0x40000>;
             console-size = <0x100000>;
         };
+
+        /*
+         * TWRP's recovery kernel reports ramoops parameters
+         * mem_address=0x92400000, mem_size=0x8000, record_size=0x4000,
+         * pmsg_size=0x4000 and console_size=0 through
+         * /sys/module/ramoops/parameters. Reserve the same 32 KiB range here
+         * so SpellX does not allocate frame or page-table memory over the
+         * recovery pmsg log before writing the probe record there.
+         */
+        twrp-ramoops@92400000 {
+            reg = <0x0 0x92400000 0x8000>;
+            no-map;
+        };
     };
 
     psci {

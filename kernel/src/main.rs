@@ -23,6 +23,134 @@ mod board {
     include!(concat!(env!("OUT_DIR"), "/board.rs"));
 }
 
+#[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+mod a30s_recovery {
+    use core::sync::atomic::{fence, Ordering};
+
+    use framework::fdt::Fdt;
+    use framework::mmio::{MmioRegion, Register32};
+    use framework::pstore::{PstoreError, RamoopsRegion};
+    use s3c2410_wdt::{S3c2410Wdt, Watchdog};
+
+    // Samsung Exynos 7885 reboot interface, from the Samsung 4.4 kernel tree:
+    // drivers/staging/samsung/sec_reboot.c sets PMU INFORM2 to SEC_POWER_RESET
+    // and PMU INFORM3 to the reset reason for recovery/download; its
+    // include/linux/sec_ext.h defines INFORM2 at 0x0808 and INFORM3 at 0x080c.
+    // drivers/soc/samsung/exynos-reboot.c also writes SYSIP_DAT0 (0x0810) with
+    // REBOOT_MODE_RECOVERY (0xff). arch/arm64/boot/dts/exynos/exynos7885.dtsi
+    // sets pmu_base = <0x11c80000>; the A30s live firmware devicetree exposes
+    // the same base at /reboot/pmu_base and /system-controller@11c80000.
+    const EXYNOS_PMU_INFORM2: Register32<0x0808> = Register32::new();
+    const EXYNOS_PMU_INFORM3: Register32<0x080C> = Register32::new();
+    const EXYNOS_PMU_SYSIP_DAT0: Register32<0x0810> = Register32::new();
+    const EXYNOS_PMU_SWRESET: Register32<0x0400> = Register32::new();
+    const SEC_POWER_RESET: u32 = 0x1234_5678;
+    const SEC_RESET_REASON_RECOVERY: u32 = 0x1234_5674;
+    const REBOOT_MODE_RECOVERY: u32 = 0xFF;
+
+    // Samsung clk-exynos7885.c defines OSCCLK ("fin_pll") as 26 MHz. The
+    // A30s watchdog node names this clock as rate_watchdog and timeout-sec=30.
+    const OSCCLK_HZ: u32 = 26_000_000;
+
+    // TWRP on this phone reports these ramoops parameters through
+    // /sys/module/ramoops/parameters: mem_address=0x92400000,
+    // mem_size=0x8000, record_size=0x4000, pmsg_size=0x4000,
+    // console_size=0. The Samsung 4.4 ramoops layout places the pmsg
+    // persistent_ram zone immediately after the record zone.
+    const TWRP_RAMOOPS_RECORD_SIZE: usize = 0x4000;
+    const TWRP_RAMOOPS_PMSG_BASE: usize = 0x9240_0000 + TWRP_RAMOOPS_RECORD_SIZE;
+    const TWRP_RAMOOPS_PMSG_SIZE: usize = 0x4000;
+
+    fn pmu_region(dtb: &[u8]) -> Result<MmioRegion, &'static str> {
+        let fdt = Fdt::parse(dtb).map_err(|_| "invalid devicetree")?;
+        let reboot = fdt
+            .nodes()
+            .iter()
+            .find(|node| {
+                node.compatibles()
+                    .any(|compatible| compatible == "exynos,reboot")
+            })
+            .ok_or("missing exynos,reboot node")?;
+        let pmu_base = reboot.u32_property("pmu_base").ok_or("missing pmu_base")? as usize;
+        let pmu = fdt
+            .nodes()
+            .iter()
+            .find(|node| {
+                node.compatibles()
+                    .any(|compatible| compatible == "samsung,exynos7885-pmu")
+            })
+            .ok_or("missing exynos7885 PMU node")?;
+        let region = pmu.mmio().ok_or("missing PMU MMIO region")?;
+        if region.base() != pmu_base {
+            return Err("PMU base does not match reboot node");
+        }
+        Ok(region)
+    }
+
+    pub fn set_recovery_reason(dtb: &[u8]) -> Result<(), &'static str> {
+        let region = pmu_region(dtb)?;
+        EXYNOS_PMU_INFORM2
+            .write(&region, SEC_POWER_RESET)
+            .map_err(|_| "PMU INFORM2 write failed")?;
+        EXYNOS_PMU_INFORM3
+            .write(&region, SEC_RESET_REASON_RECOVERY)
+            .map_err(|_| "PMU INFORM3 write failed")?;
+        EXYNOS_PMU_SYSIP_DAT0
+            .write(&region, REBOOT_MODE_RECOVERY)
+            .map_err(|_| "PMU SYSIP_DAT0 write failed")?;
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn software_reset(dtb: &[u8]) -> Result<(), &'static str> {
+        let region = pmu_region(dtb)?;
+        EXYNOS_PMU_SWRESET
+            .write(&region, 1)
+            .map_err(|_| "PMU SWRESET write failed")?;
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn arm_watchdog(dtb: &[u8]) -> Result<(), &'static str> {
+        let fdt = Fdt::parse(dtb).map_err(|_| "invalid devicetree")?;
+        let watchdog = fdt
+            .nodes()
+            .iter()
+            .find(|node| {
+                node.compatibles()
+                    .any(|compatible| compatible == "samsung,exynos8-wdt")
+            })
+            .ok_or("missing watchdog node")?;
+        let timeout_sec = watchdog.u32_property("timeout-sec").unwrap_or(30);
+        let mut driver =
+            S3c2410Wdt::probe(watchdog.resources()).map_err(|_| "watchdog probe failed")?;
+        driver
+            .configure(OSCCLK_HZ, timeout_sec)
+            .map_err(|_| "watchdog configure failed")?;
+        framework::executor::block_on(driver.start()).map_err(|_| "watchdog start failed")?;
+        Ok(())
+    }
+
+    pub fn prepare(dtb: &[u8]) -> Result<(), &'static str> {
+        let reason = set_recovery_reason(dtb);
+        let watchdog = arm_watchdog(dtb);
+        match (reason, watchdog) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    pub fn write_twrp_pmsg(message: &[u8], log: &[u8]) -> Result<(), PstoreError> {
+        let region = RamoopsRegion::new(
+            TWRP_RAMOOPS_PMSG_BASE,
+            TWRP_RAMOOPS_PMSG_SIZE,
+            TWRP_RAMOOPS_PMSG_SIZE,
+            0,
+        );
+        region.write_panic_record(message, log)
+    }
+}
+
 static CONSOLE: framework::spin::SpinLock<Option<board::Device>> =
     framework::spin::SpinLock::new(None);
 static FRAMEBUFFER: framework::spin::SpinLock<Option<TextConsole>> =
@@ -91,7 +219,7 @@ fn print_platform(memory: &framework::mm::MemoryInfo) {
     ));
 }
 
-#[cfg(any(feature = "a30s-probe", feature = "auto-reboot"))]
+#[cfg(all(feature = "auto-reboot", not(feature = "a30s-probe")))]
 fn auto_reboot(prefix: &str) -> ! {
     let seconds = board::AUTO_REBOOT_SECONDS;
     print_args(format_args!("{prefix}: auto-reboot in {seconds}s\n"));
@@ -125,7 +253,54 @@ fn run_probe(context: &framework::BootContext) -> ! {
         arch::halt();
     }
     print_args(format_args!("probe: ramoops record written\n"));
-    auto_reboot("probe");
+    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    match a30s_recovery::write_twrp_pmsg(bytes, framework::console::early_log()) {
+        Ok(()) => print_args(format_args!("probe: TWRP pmsg record written\n")),
+        Err(error) => print_args(format_args!("probe: TWRP pmsg record failed: {error}\n")),
+    }
+    let seconds = board::AUTO_REBOOT_SECONDS;
+    print_args(format_args!("probe: auto-reboot in {seconds}s\n"));
+    Timer::busy_wait(Duration::from_secs(seconds));
+    print_args(format_args!("probe: delay complete\n"));
+    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    {
+        if let Err(error) = a30s_recovery::write_twrp_pmsg(
+            b"probe: delay complete\n",
+            framework::console::early_log(),
+        ) {
+            print_args(format_args!(
+                "probe: TWRP pmsg delay record failed: {error}\n"
+            ));
+        }
+        if let Err(error) = a30s_recovery::set_recovery_reason(context.devicetree()) {
+            print_args(format_args!("probe: recovery reason failed: {error}\n"));
+        }
+    }
+    print_args(format_args!("probe: resetting through PSCI\n"));
+    if let Err(error) = framework::psci::system_reset() {
+        print_args(format_args!("probe: PSCI reset returned: {error}\n"));
+        #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+        {
+            if let Err(error) = a30s_recovery::write_twrp_pmsg(
+                b"probe: PSCI failed, requesting PMU reset\n",
+                framework::console::early_log(),
+            ) {
+                print_args(format_args!(
+                    "probe: TWRP pmsg fallback record failed: {error}\n"
+                ));
+            }
+            if let Err(error) = a30s_recovery::set_recovery_reason(context.devicetree()) {
+                print_args(format_args!(
+                    "probe: fallback recovery reason failed: {error}\n"
+                ));
+            }
+            print_args(format_args!("probe: requesting PMU software reset\n"));
+            if let Err(error) = a30s_recovery::software_reset(context.devicetree()) {
+                print_args(format_args!("probe: PMU software reset failed: {error}\n"));
+            }
+        }
+    }
+    arch::halt()
 }
 
 #[cfg(feature = "selftest")]
@@ -214,6 +389,12 @@ fn kmain(context: framework::BootContext) -> ! {
             arch::halt();
         }
     };
+
+    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    match a30s_recovery::prepare(context.devicetree()) {
+        Ok(()) => log.error(format_args!("a30s recovery: reason and watchdog armed")),
+        Err(error) => log.error(format_args!("a30s recovery setup failed: {error}")),
+    }
 
     // The stock firmware devicetree hands over the display through
     // exynos,dpu_fb_handover, so fall back to the board devicetree geometry.

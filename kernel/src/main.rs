@@ -131,15 +131,6 @@ mod a30s_recovery {
         Ok(())
     }
 
-    pub fn prepare(dtb: &[u8]) -> Result<(), &'static str> {
-        let reason = set_recovery_reason(dtb);
-        let watchdog = arm_watchdog(dtb);
-        match (reason, watchdog) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        }
-    }
-
     pub fn write_twrp_pmsg(message: &[u8], log: &[u8]) -> Result<(), PstoreError> {
         let region = RamoopsRegion::new(
             TWRP_RAMOOPS_PMSG_BASE,
@@ -413,9 +404,21 @@ fn kmain(context: framework::BootContext) -> ! {
     probe_checkpoint(&context, b"\ncheckpoint: mm_ready\n");
 
     #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
-    match a30s_recovery::prepare(context.devicetree()) {
-        Ok(()) => log.error(format_args!("a30s recovery: reason and watchdog armed")),
-        Err(error) => log.error(format_args!("a30s recovery setup failed: {error}")),
+    {
+        if let Some(region) = context.board.probe_pmsg {
+            framework::pstore::install_current_ramoops(Some(region));
+        }
+        probe_checkpoint(&context, b"\ncheckpoint: prepare_start\n");
+        match a30s_recovery::set_recovery_reason(context.devicetree()) {
+            Ok(()) => log.error(format_args!("a30s recovery: reason set")),
+            Err(error) => log.error(format_args!("a30s recovery reason failed: {error}")),
+        }
+        probe_checkpoint(&context, b"\ncheckpoint: reason_done\n");
+        match a30s_recovery::arm_watchdog(context.devicetree()) {
+            Ok(()) => log.error(format_args!("a30s recovery: watchdog armed")),
+            Err(error) => log.error(format_args!("a30s watchdog setup failed: {error}")),
+        }
+        probe_checkpoint(&context, b"\ncheckpoint: watchdog_done\n");
     }
     #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
     probe_checkpoint(&context, b"\ncheckpoint: prepare_ready\n");

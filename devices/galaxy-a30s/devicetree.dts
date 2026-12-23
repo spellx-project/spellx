@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+/*
+ * Galaxy A30s (SM-A307FN) platform devicetree.
+ *
+ * Memory map, reserved-memory, display fetch, PSCI, timer and GIC follow the
+ * working Linux A30s tree:
+ * /run/media/x32db/SASASASASAS/homebox/a30s-port/linux/arch/arm64/boot/dts/exynos/exynos7885-a30s.dts
+ * and exynos7885.dtsi. Watchdog follows the stock live DT dump:
+ * /run/media/x32db/SASASASASAS/homebox/a30s-port/ft/dtb.img.fdt0.dtb.dts;
+ * the PMU syscon compatible follows the mainline exynos7885.dtsi.
+ */
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <1>;
+    compatible = "samsung,a30s", "samsung,exynos7904", "samsung,exynos7885";
+
+    aliases {
+        display0 = &framebuffer0;
+    };
+
+    chosen {
+        #address-cells = <2>;
+        #size-cells = <1>;
+        ranges;
+
+        stdout-path = "display0";
+        spellx,boot-source = "firmware";
+
+        /* Framebuffer left set up by S-Boot (stock fb_handover region). */
+        framebuffer0: framebuffer@ec000000 {
+            compatible = "simple-framebuffer";
+            reg = <0x0 0xec000000 0x448e00>;
+            width = <720>;
+            height = <1560>;
+            stride = <2880>;
+            format = "a8r8g8b8";
+        };
+    };
+
+    /* 4 GiB bank layout from the working Linux A30s devicetree. */
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x3a600000>,
+              <0x0 0xc0000000 0x40000000>,
+              <0x8 0x80000000 0x80000000>;
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <1>;
+        ranges;
+
+        framebuffer@ec000000 {
+            reg = <0x0 0xec000000 0x1400000>;
+            no-map;
+        };
+
+        modem@f5400000 {
+            reg = <0x0 0xf5400000 0x7800000>;
+            no-map;
+        };
+
+        cp-ram-logging@fcc00000 {
+            reg = <0x0 0xfcc00000 0x2000000>;
+            no-map;
+        };
+
+        gnss@ffc00000 {
+            reg = <0x0 0xffc00000 0x400000>;
+            no-map;
+        };
+
+        tima@b8000000 {
+            reg = <0x0 0xb8000000 0x200000>;
+            no-map;
+        };
+
+        sec-debug-magic@80000000 {
+            reg = <0x0 0x80000000 0x1000>;
+            no-map;
+        };
+
+        seclog@c0000000 {
+            reg = <0x0 0xc0000000 0x80000>;
+            no-map;
+        };
+
+        wlbt_reserved: wifibt@e9000000 {
+            reg = <0x0 0xe9000000 0x400000>;
+            no-map;
+        };
+
+        abox@e9400000 {
+            reg = <0x0 0xe9400000 0x400000>;
+            no-map;
+        };
+
+        decon_pool: decon-pool {
+            compatible = "shared-dma-pool";
+            reusable;
+            size = <0x4000000>;
+            alignment = <0x0 0x100000>;
+            alloc-ranges = <0x0 0x80000000 0x80000000>;
+        };
+
+        /*
+         * The A30s working Linux devicetree lacks a ramoops node. We borrowed
+         * the region sizes from the working Galaxy A40 Exynos 7885 reference:
+         * .../a40-gentoo-ref/mainline/kernel/exynos7885-a40.dts, but
+         * deliberately omit pmsg-size so the single early writer layout
+         * matches Linux ramoops: record-size zones from base through
+         * size - console-size, then console-size at the end of the region.
+         * The A40 puts its 2 MiB ramoops at the last 2 MiB of its first memory
+         * bank (bank ends 0xbda00000, ramoops at 0xbd800000). The A30s first
+         * bank ends at 0xba600000, so the same rule puts 2 MiB at
+         * 0xba400000..0xba5fffff. Phone `cat /proc/iomem` reports System RAM
+         * 80000000-ba5fffff, c0000000-ffffffff and 880000000-8fffffff;
+         * 0xba400000..0xba5fffff lies inside 80000000-ba5fffff, below the
+         * 0xba600000 hole. The A40 address 0xbd800000 is in that hole on the
+         * A30s.
+         */
+        ramoops@ba400000 {
+            compatible = "ramoops";
+            reg = <0x0 0xba400000 0x200000>;
+            record-size = <0x40000>;
+            console-size = <0x100000>;
+        };
+    };
+
+    psci {
+        compatible = "arm,psci";
+        method = "smc";
+        cpu_suspend = <0xc4000001>;
+        cpu_off = <0x84000002>;
+        cpu_on = <0xc4000003>;
+    };
+
+    gic: interrupt-controller@12301000 {
+        compatible = "arm,gic-400";
+        #interrupt-cells = <3>;
+        #address-cells = <0>;
+        interrupt-controller;
+        reg = <0x0 0x12301000 0x1000>,
+              <0x0 0x12302000 0x2000>,
+              <0x0 0x12304000 0x2000>,
+              <0x0 0x12306000 0x2000>;
+        interrupts = <1 9 0xff04>;
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupt-parent = <&gic>;
+        interrupts = <1 13 0xff08>, <1 14 0xff08>,
+                     <1 11 0xff08>, <1 10 0xff08>;
+        clock-frequency = <26000000>;
+        always-on;
+    };
+
+    pmu_system_controller: system-controller@11c80000 {
+        compatible = "samsung,exynos7885-pmu", "samsung,exynos7-pmu", "syscon";
+        reg = <0x0 0x11c80000 0x10000>;
+    };
+
+    watchdog@10060000 {
+        compatible = "samsung,exynos8-wdt";
+        reg = <0x0 0x10060000 0x100>;
+        interrupt-parent = <&gic>;
+        interrupts = <0 0xe9 0>;
+        timeout-sec = <30>;
+        samsung,syscon-phandle = <&pmu_system_controller>;
+    };
+
+    serial@13800000 {
+        compatible = "samsung,exynos7885-uart", "samsung,exynos5433-uart";
+        reg = <0x0 0x13800000 0x100>;
+        interrupt-parent = <&gic>;
+        interrupts = <0 246 4>;
+        samsung,uart-fifosize = <64>;
+        status = "disabled";
+    };
+
+    serial@13810000 {
+        compatible = "samsung,exynos7885-uart", "samsung,exynos5433-uart";
+        reg = <0x0 0x13810000 0x100>;
+        interrupt-parent = <&gic>;
+        interrupts = <0 247 4>;
+        samsung,uart-fifosize = <256>;
+        status = "disabled";
+    };
+
+    serial@13820000 {
+        compatible = "samsung,exynos7885-uart", "samsung,exynos5433-uart";
+        reg = <0x0 0x13820000 0x100>;
+        interrupt-parent = <&gic>;
+        interrupts = <0 279 4>;
+        samsung,uart-fifosize = <256>;
+        status = "disabled";
+    };
+};

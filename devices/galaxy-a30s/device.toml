@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+name = "galaxy-a30s"
+architecture = "aarch64"
+chip = "exynos7904"
+devicetree = "devicetree.dts"
+disabled_drivers = []
+
+# Kernel load address from the current BOOT backup header kernel_addr field.
+# Source: a30s-boot-backup.img (SHA-256
+# 39a8fe74f2c29165d6d137b7c6f39e3e4105fb98a97debaa932e9bf9e6f0ee1a), a working
+# Linux/uniLoader droidloom boot image, not stock Android, parsed as an Android
+# boot v0 image; kernel_addr = 0x10008000.
+kernel_load_address = 0x10008000
+
+[overrides]
+
+# The A30s has no required console driver.
+[required]
+
+# The A30s working Linux devicetree has no ramoops node. We borrowed the region
+# sizes from the user's working Exynos 7885 Galaxy A40 reference devicetree at
+# /run/media/x32db/SASASASASAS/homebox/a30s-port/a40-gentoo-ref/mainline/kernel/exynos7885-a40.dts:
+#   ramoops@bd800000: reg <0x0 0xbd800000 0x200000>, record-size <0x40000>,
+#   console-size <0x100000>, pmsg-size <0x40000>.
+# We deliberately omit pmsg-size so the single early writer layout matches Linux
+# ramoops: record-size zones fill base through size - console-size, followed by
+# console-size (0x100000) at the end of the 0x200000 region.
+# The A40 places its 2 MiB ramoops at the last 2 MiB of its first memory bank
+# (A40 first bank ends at 0xbda00000, ramoops runs 0xbd800000..0xbd9fffff).
+# A30s first memory bank ends at 0xba600000, so the same rule gives base
+# 0xba400000 and size 0x200000 (0xba400000..0xba5fffff).
+# Phone evidence: `adb -s RZ8N2126NWA shell 'cat /proc/iomem'` reports A30s
+# System RAM as 80000000-ba5fffff, c0000000-ffffffff and 880000000-8fffffff.
+# 0xba400000..0xba5fffff is the tail of 80000000-ba5fffff, below the hole at
+# 0xba600000..0xbfffffff. The A40 address 0xbd800000 would fall in that hole and
+# is not System RAM on the A30s.
+[ramoops]
+address = 0xba400000
+size = 0x200000
+record_size = 0x40000
+console_size = 0x100000
+
+# Exact Android boot v0 header fields parsed from the current BOOT backup
+# (a working Linux/uniLoader droidloom boot image, not stock Android)
+# /home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img
+# (SHA-256 39a8fe74f2c29165d6d137b7c6f39e3e4105fb98a97debaa932e9bf9e6f0ee1a).
+# Its kernel starts with uniLoader rather than an arm64 Linux Image header.
+# Header v0 has no recovery_dtbo or dtb fields.
+[boot_image]
+format = "android-boot"
+header_version = 0
+page_size = 2048
+base = 0x10000000
+kernel_offset = 0x00008000
+ramdisk_offset = 0x01000000
+second_offset = 0
+tags_offset = 0x00000100
+board = ""
+cmdline = ""
+os_version = 0x1a00017b

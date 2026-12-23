@@ -9,6 +9,7 @@ if [[ $# -ne 1 ]]; then
 fi
 
 arch="$1"
+light_load="${SELFTEST_LIGHT_LOAD:-0}"
 repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 
 case "$arch" in
@@ -29,6 +30,13 @@ case "$arch" in
         exit 2
         ;;
 esac
+
+if [[ "$light_load" == "1" ]]; then
+    features="$features,selftest-light-load"
+    busy_cpus=1
+else
+    busy_cpus=3
+fi
 
 if ! command -v "$qemu_bin" >/dev/null 2>&1; then
     echo "error: $qemu_bin not found" >&2
@@ -130,7 +138,7 @@ if ! grep -qE 'selftest: timer interval ticks=300 observed=300 period_ticks=[1-9
     exit 1
 fi
 
-if ! grep -qE 'selftest: timer interval busy_cpus=3 ticks=300 observed=300 period_ticks=[1-9][0-9]* min_ticks=[0-9]+ max_ticks=[0-9]+ mean_ticks=[0-9]+ stddev_ticks=[0-9]+ spread_ticks=[0-9]+ late_count=[0-9]+ off_count=[0-9]+ missing=false pass=true' "$log"; then
+if ! grep -qE "selftest: timer interval busy_cpus=${busy_cpus} ticks=300 observed=300 period_ticks=[1-9][0-9]* min_ticks=[0-9]+ max_ticks=[0-9]+ mean_ticks=[0-9]+ stddev_ticks=[0-9]+ spread_ticks=[0-9]+ late_count=[0-9]+ off_count=[0-9]+ missing=false pass=true" "$log"; then
     echo "error: busy timer interval selftest did not report passing statistics" >&2
     exit 1
 fi

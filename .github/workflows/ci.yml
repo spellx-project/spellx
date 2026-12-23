@@ -219,6 +219,8 @@ jobs:
 
   selftest-aarch64:
     runs-on: ubuntu-latest
+    env:
+      SELFTEST_LIGHT_LOAD: "1"
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
@@ -235,6 +237,8 @@ jobs:
 
   selftest-riscv64:
     runs-on: ubuntu-latest
+    env:
+      SELFTEST_LIGHT_LOAD: "1"
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf

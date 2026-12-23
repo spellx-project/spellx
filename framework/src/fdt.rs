@@ -16,7 +16,8 @@ const FDT_END: u32 = 9;
 
 const HEADER_LEN: usize = 40;
 
-pub const MAX_NODES: usize = 512;
+// The live A30s firmware devicetree has 839 nodes.
+pub const MAX_NODES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FdtError {
@@ -287,6 +288,9 @@ impl<'a> Fdt<'a> {
         }
     }
 
+    // Host tools and tests use this wrapper; kernel boot paths call
+    // parse_into with storage outside the stack.
+    #[allow(clippy::large_unopt_stack_frames)]
     pub fn parse(data: &'a [u8]) -> Result<Self, FdtError> {
         let mut fdt = Self::empty();
         fdt.parse_into(data)?;

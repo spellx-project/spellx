@@ -72,7 +72,8 @@ SECTIONS
     . = ALIGN(4096);
     .stack (NOLOAD) : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
         __stack_start = .;
-        . += 0x40000;
+        /* Parsed devicetree node tables are stack-allocated during boot. */
+        . += 0x80000;
         __stack_top = .;
     }
 

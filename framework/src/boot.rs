@@ -1159,10 +1159,10 @@ mod tests {
     }
 
     #[test]
-    fn fdt_parses_more_than_sixty_four_nodes() {
+    fn fdt_parses_large_firmware_tree() {
         let mut builder = DtbBuilder::new();
         builder.begin_node("");
-        for index in 0..80u32 {
+        for index in 0..900u32 {
             builder.begin_node(&format!("node{index}"));
             builder.end_node();
         }
@@ -1170,6 +1170,6 @@ mod tests {
         builder.end();
         let dtb = builder.finish();
         let fdt = crate::fdt::Fdt::parse(&dtb).expect("large firmware tree parses");
-        assert_eq!(fdt.nodes().len(), 81);
+        assert_eq!(fdt.nodes().len(), 901);
     }
 }

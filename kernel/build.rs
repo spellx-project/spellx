@@ -58,7 +58,8 @@ fn main() -> Result<(), io::Error> {
     }
 
     let dtb = fs::read(&dtb_path)?;
-    let fdt = Fdt::parse(&dtb).map_err(|error| {
+    let mut fdt = Fdt::empty();
+    fdt.parse_into(&dtb).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid devicetree: {error}"),

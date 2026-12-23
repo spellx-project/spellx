@@ -82,6 +82,11 @@ fn gap_error(error: SchemaError) -> ! {
     std::process::exit(1);
 }
 
+fn missing(what: &str) -> ! {
+    eprintln!("missing {what}");
+    std::process::exit(1);
+}
+
 #[test]
 fn multiline_resources_array_is_accepted() {
     let source = r#"name = "pl011"
@@ -487,6 +492,153 @@ devicetree = "devicetree.dts"
 }
 
 #[test]
+fn device_with_chip_ramoops_and_boot_image_is_accepted() {
+    let source = device_with(
+        r#"chip = "exynos7904"
+kernel_load_address = 0x10008000
+
+[overrides]
+
+[required]
+console = "/serial@13820000"
+
+[ramoops]
+address = 0xba400000
+size = 0x200000
+record_size = 0x40000
+console_size = 0x100000
+
+[boot_image]
+format = "android-boot"
+header_version = 0
+page_size = 2048
+base = 0x10000000
+kernel_offset = 0x00008000
+ramdisk_offset = 0x01000000
+second_offset = 0
+tags_offset = 0x00000100
+board = ""
+cmdline = ""
+os_version = 0x1a00017b
+"#,
+    );
+    let device = parse_device(&source).unwrap_or_else(|error| gap_error(error));
+    assert_eq!(device.chip.as_deref(), Some("exynos7904"));
+    assert_eq!(device.kernel_load_address, Some(0x10008000));
+    let ramoops = device
+        .ramoops
+        .as_ref()
+        .unwrap_or_else(|| missing("ramoops"));
+    assert_eq!(ramoops.address, 0xba400000);
+    assert_eq!(ramoops.size, 0x200000);
+    assert_eq!(ramoops.record_size, 0x40000);
+    assert_eq!(ramoops.console_size, 0x100000);
+    let boot_image = device
+        .boot_image
+        .as_ref()
+        .unwrap_or_else(|| missing("boot image"));
+    assert_eq!(boot_image.format, "android-boot");
+    assert_eq!(boot_image.header_version, Some(0));
+    assert_eq!(boot_image.page_size, Some(2048));
+    assert_eq!(boot_image.base, Some(0x10000000));
+    assert_eq!(boot_image.kernel_offset, Some(0x8000));
+    assert_eq!(boot_image.ramdisk_offset, Some(0x1000000));
+    assert_eq!(boot_image.second_offset, Some(0));
+    assert_eq!(boot_image.tags_offset, Some(0x100));
+    assert_eq!(boot_image.os_version, Some(0x1a00017b));
+    assert_eq!(boot_image.board.as_deref(), Some(""));
+    assert_eq!(boot_image.cmdline.as_deref(), Some(""));
+}
+
+#[test]
+fn invalid_device_extensions_are_rejected() {
+    let empty_chip = device_with("").replace(
+        "devicetree = \"devicetree.dts\"",
+        "devicetree = \"devicetree.dts\"\nchip = \"\"",
+    );
+    assert_error(parse_device(&empty_chip), "must not be empty");
+
+    let chip_wrong_type = device_with("").replace(
+        "devicetree = \"devicetree.dts\"",
+        "devicetree = \"devicetree.dts\"\nchip = 7904",
+    );
+    assert_error(parse_device(&chip_wrong_type), "must be a string");
+
+    let kernel_load_wrong_type = device_with("").replace(
+        "devicetree = \"devicetree.dts\"",
+        "devicetree = \"devicetree.dts\"\nkernel_load_address = \"0x10008000\"",
+    );
+    assert_error(parse_device(&kernel_load_wrong_type), "must be an integer");
+
+    let missing_ramoops_key = device_with(
+        r#"[ramoops]
+address = 0x80000000
+size = 0x10000
+record_size = 0x4000"#,
+    );
+    assert_error(parse_device(&missing_ramoops_key), "console_size");
+
+    let oversized_ramoops = device_with(
+        r#"[ramoops]
+address = 0x80000000
+size = 0x7000
+record_size = 0x4000
+console_size = 0x4000"#,
+    );
+    assert_error(parse_device(&oversized_ramoops), "buffers must fit");
+
+    let zero_ramoops = device_with(
+        r#"[ramoops]
+address = 0x80000000
+size = 0x10000
+record_size = 0
+console_size = 0x4000"#,
+    );
+    assert_error(parse_device(&zero_ramoops), "record_size");
+
+    let unknown_ramoops_key = device_with(
+        r#"[ramoops]
+address = 0x80000000
+size = 0x10000
+record_size = 0x4000
+console_size = 0x4000
+pmsg_size = 0x1000"#,
+    );
+    assert_error(parse_device(&unknown_ramoops_key), "unknown key");
+
+    let missing_boot_format = device_with("[boot_image]\npage_size = 2048");
+    assert_error(parse_device(&missing_boot_format), "format");
+
+    let nasty_boot_image = device_with(
+        r#"[boot_image]
+format = "android-boot"
+page_size = 0"#,
+    );
+    assert_error(parse_device(&nasty_boot_image), "greater than zero");
+
+    let bad_boot_image_type = device_with(
+        r#"[boot_image]
+format = "android-boot"
+header_version = "1""#,
+    );
+    assert_error(parse_device(&bad_boot_image_type), "must be an integer");
+
+    let bad_os_version_type = device_with(
+        r#"[boot_image]
+format = "android-boot"
+os_version = "0x1a00017b""#,
+    );
+    assert_error(parse_device(&bad_os_version_type), "must be an integer");
+
+    let unknown_boot_image_key = device_with(
+        r#"[boot_image]
+format = "android-boot"
+mystery = 1"#,
+    );
+    assert_error(parse_device(&unknown_boot_image_key), "unknown key");
+}
+
+#[test]
 fn invalid_devices_are_rejected() {
     let relative_path = device_with(
         r#"[required]
@@ -558,4 +710,36 @@ fn real_device_metadata_parses() {
     assert_eq!(device.name, "qemu-virt-riscv64");
     assert_eq!(device.architecture, "riscv64");
     assert!(device.required.contains_key("console"));
+
+    let a30s = include_str!("../../../devices/galaxy-a30s/device.toml");
+    let device = parse_device(a30s).unwrap_or_else(|error| gap_error(error));
+    assert_eq!(device.name, "galaxy-a30s");
+    assert_eq!(device.architecture, "aarch64");
+    assert_eq!(device.chip.as_deref(), Some("exynos7904"));
+    assert_eq!(device.devicetree, "devicetree.dts");
+    assert_eq!(device.kernel_load_address, Some(0x10008000));
+    assert!(device.required.is_empty());
+    let ramoops = device
+        .ramoops
+        .as_ref()
+        .unwrap_or_else(|| missing("ramoops"));
+    assert_eq!(ramoops.address, 0xba400000);
+    assert_eq!(ramoops.size, 0x200000);
+    assert_eq!(ramoops.record_size, 0x40000);
+    assert_eq!(ramoops.console_size, 0x100000);
+    let boot_image = device
+        .boot_image
+        .as_ref()
+        .unwrap_or_else(|| missing("boot image"));
+    assert_eq!(boot_image.format, "android-boot");
+    assert_eq!(boot_image.header_version, Some(0));
+    assert_eq!(boot_image.page_size, Some(2048));
+    assert_eq!(boot_image.base, Some(0x10000000));
+    assert_eq!(boot_image.kernel_offset, Some(0x8000));
+    assert_eq!(boot_image.ramdisk_offset, Some(0x1000000));
+    assert_eq!(boot_image.second_offset, Some(0));
+    assert_eq!(boot_image.tags_offset, Some(0x100));
+    assert_eq!(boot_image.os_version, Some(0x1a00017b));
+    assert_eq!(boot_image.board.as_deref(), Some(""));
+    assert_eq!(boot_image.cmdline.as_deref(), Some(""));
 }

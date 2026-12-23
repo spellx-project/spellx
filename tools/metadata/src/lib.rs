@@ -98,9 +98,38 @@ pub struct DeviceMetadata {
     pub name: String,
     pub architecture: String,
     pub devicetree: String,
+    pub chip: Option<String>,
+    pub kernel_load_address: Option<u64>,
     pub disabled_drivers: Vec<String>,
     pub overrides: BTreeMap<String, String>,
     pub required: BTreeMap<String, String>,
+    pub ramoops: Option<RamoopsMetadata>,
+    pub boot_image: Option<BootImageMetadata>,
+}
+
+/// Ramoops region declared in a board's `device.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamoopsMetadata {
+    pub address: u64,
+    pub size: u64,
+    pub record_size: u64,
+    pub console_size: u64,
+}
+
+/// Android boot image fields declared in a board's `device.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootImageMetadata {
+    pub format: String,
+    pub header_version: Option<u64>,
+    pub page_size: Option<u64>,
+    pub base: Option<u64>,
+    pub kernel_offset: Option<u64>,
+    pub ramdisk_offset: Option<u64>,
+    pub second_offset: Option<u64>,
+    pub tags_offset: Option<u64>,
+    pub os_version: Option<u64>,
+    pub board: Option<String>,
+    pub cmdline: Option<String>,
 }
 
 pub fn parse_driver(source: &str) -> Result<DriverMetadata, SchemaError> {

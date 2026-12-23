@@ -100,6 +100,7 @@ pub struct DeviceMetadata {
     pub devicetree: String,
     pub chip: Option<String>,
     pub kernel_load_address: Option<u64>,
+    pub auto_reboot_seconds: Option<u64>,
     pub disabled_drivers: Vec<String>,
     pub overrides: BTreeMap<String, String>,
     pub required: BTreeMap<String, String>,

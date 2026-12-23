@@ -4,6 +4,8 @@ name = "galaxy-a30s"
 architecture = "aarch64"
 chip = "exynos7904"
 devicetree = "devicetree.dts"
+# Delay before an auto-reboot/probe image requests PSCI reset.
+auto_reboot_seconds = 10
 disabled_drivers = []
 
 # Kernel load address from the current BOOT backup Android header kernel_addr

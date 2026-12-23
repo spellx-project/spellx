@@ -480,6 +480,31 @@ console = "/soc/serial@9000000""#,
 }
 
 #[test]
+fn device_auto_reboot_seconds_is_accepted() {
+    let source = device_with("").replace(
+        "devicetree = \"devicetree.dts\"",
+        "devicetree = \"devicetree.dts\"\nauto_reboot_seconds = 10",
+    );
+    let device = parse_device(&source).unwrap_or_else(|error| gap_error(error));
+    assert_eq!(device.auto_reboot_seconds, Some(10));
+}
+
+#[test]
+fn invalid_device_auto_reboot_seconds_is_rejected() {
+    let zero = device_with("").replace(
+        "devicetree = \"devicetree.dts\"",
+        "devicetree = \"devicetree.dts\"\nauto_reboot_seconds = 0",
+    );
+    assert_error(parse_device(&zero), "greater than zero");
+
+    let wrong_type = device_with("").replace(
+        "devicetree = \"devicetree.dts\"",
+        "devicetree = \"devicetree.dts\"\nauto_reboot_seconds = \"10\"",
+    );
+    assert_error(parse_device(&wrong_type), "must be an integer");
+}
+
+#[test]
 fn device_without_optional_sections_is_accepted() {
     let source = r#"name = "board"
 architecture = "riscv64"
@@ -718,6 +743,7 @@ fn real_device_metadata_parses() {
     assert_eq!(device.chip.as_deref(), Some("exynos7904"));
     assert_eq!(device.devicetree, "devicetree.dts");
     assert_eq!(device.kernel_load_address, Some(0x10008000));
+    assert_eq!(device.auto_reboot_seconds, Some(10));
     assert!(device.required.is_empty());
     let ramoops = device
         .ramoops

@@ -53,6 +53,29 @@ Parsing it as an Android boot image gives these exact header fields:
 `kernel_load_address = 0x10008000` from `kernel_addr`. Header version 0 has no
 `recovery_dtbo` or `dtb` fields.
 
+### Load-address evidence
+
+The header field `kernel_addr = 0x10008000` is Android boot v0 header metadata
+from the backup. It does not by itself prove where S-Boot places the Android
+kernel payload.
+
+The backup kernel payload is byte-for-byte the compiled uniLoader binary, not
+an arm64 Linux Image or a stock Android kernel. uniLoader `a30s_defconfig`
+sets `POSITION_INDEPENDENT=y` with `TEXT_BASE = 0x87000000`,
+`PAYLOAD_ENTRY = 0x90000000` and `RAMDISK_ENTRY = 0x89000000`; uniLoader copies
+its embedded Image to `0x90000000` and jumps there. The working and stock
+devicetrees, the BOOT backup header and payload, and the uniLoader build
+configuration and compiled binary are the sources for this layout. Together
+they show that the header `kernel_addr` is not a reliable placement claim for
+this image.
+
+SpellX therefore derives its runtime physical image base in early AArch64 boot
+from the PC-relative address of `boot_image_start` and maps the linked high
+virtual image to that runtime base. The linker physical base remains the
+boot-image header value recorded in `device.toml` and the generated linker
+script. The `a30s-probe` image surfaces the runtime physical base, entry EL and
+boot DTB pointer as described below.
+
 ## 1. Install the host tools
 
 On Debian or Ubuntu:
@@ -116,6 +139,29 @@ The selftest checks the timer, allocation counters and serial echo when a
 serial console is present, writes `SELFTEST PASS` or `SELFTEST FAIL` to the
 ramoops dmesg record, and resets the phone through PSCI when no serial console
 is present.
+
+Build the probe variant with both features:
+
+```sh
+cargo build --workspace --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s,spellx-kernel/a30s-probe
+```
+
+The probe image runs the normal boot, memory, framebuffer, board-probe and PSCI
+initialisation and then writes one ramoops dmesg record in the selected ramoops
+region using the existing pstore record writer. The record contains the text
+format below followed by the early boot log, and the line is also printed to
+the console and framebuffer console when available:
+
+```text
+probe: runtime_base=0x... entry_el=... dtb_pointer=0x...
+```
+
+The probe then calls PSCI `SYSTEM_RESET`. If the ramoops record write fails,
+the probe prints the error and halts without resetting. If PSCI reset is
+unavailable or returns, it prints the reset failure and halts so the
+framebuffer output remains visible. The bound S3C2410 watchdog is left in
+whatever state S-Boot configured, so a halted probe can still be reset later
+by the watchdog.
 
 `scripts/a30s-boot-image.sh` builds the Android boot v0 image using defaults
 matching the backed-up `[boot_image]` values recorded in `device.toml` (page
@@ -242,16 +288,60 @@ Save a copy for the restore tool with:
 scripts/a30s-restore.sh --save-backup /home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img
 ```
 
-## 5. Flash the new boot image
+## 5. Fetch and flash the CI-built boot image
 
-Put the phone into Download mode again. `scripts/a30s-flash.sh` verifies the
-boot image CI marker and flashes only BOOT, or flash directly with:
+Only images built by CI are flashable. On a push to `main`, the `a30s-image`
+job runs after all other checks and builds `boot.img`, `boot-selftest.img` and
+`boot-probe.img` for `galaxy-a30s`. It validates each kernel with
+`bootimg validate-kernel`, validates each image with
+`bootimg check --require-kernel-header`, writes an `<image>.sha256` sidecar and
+a CI marker `<image>.ci`, and uploads the three images and their sidecars as
+the `a30s-boot-artifacts` artifact. A local rebuild has no accepted provenance
+and is not flashable.
+
+Fetch the artifact for the checked-out commit and install it under
+`target/a30s`:
 
 ```sh
-heimdall flash --BOOT boot.img --no-reboot
+scripts/a30s-fetch-image.sh
 ```
 
-Replace `BOOT` with the boot partition name printed by `heimdall print-pit`.
+The script accepts only a successful `CI` workflow push run on `main` whose
+head SHA matches the requested commit (`--commit`, default `git rev-parse
+HEAD`) or an explicit `--run-id` that passes the same checks. It verifies every
+`.sha256` sidecar and `.ci` marker against the image and selected run, then
+atomically installs the images plus a `<image>.fetched` provenance sidecar. Use
+`--name boot|boot-selftest|boot-probe|all` to select images. It never creates
+or modifies CI markers.
+
+Fetch the probe image:
+
+```sh
+scripts/a30s-fetch-image.sh --name boot-probe
+```
+
+Put the phone into Download mode again, then verify and flash:
+
+```sh
+scripts/a30s-flash.sh target/a30s/boot-probe.img --check
+scripts/a30s-flash.sh target/a30s/boot-probe.img
+```
+
+`scripts/a30s-flash.sh` requires the image, its `.sha256`, `.ci` and `.fetched`
+sidecars with a commit matching the current git HEAD, the saved backup hash, a
+valid `bootimg check --require-kernel-header` result, a device detected by
+heimdall, and an interactive confirmation unless `--yes` is passed. It only
+runs `heimdall flash --BOOT <image>`. Use `--check` to verify without flashing.
+
+The probe image records the runtime boot fields and resets through PSCI as
+described in Probe record and reset retention below. For the normal image,
+fetch with `--name boot` and pass `target/a30s/boot.img` to the flash script;
+for the selftest image use `--name boot-selftest` and
+`target/a30s/boot-selftest.img`.
+
+Use the exact boot partition name printed by `heimdall print-pit`;
+`scripts/a30s-flash.sh` flashes `BOOT` only. A direct `heimdall flash` bypasses
+these verification checks and is not the supported workflow for SpellX images.
 Only BOOT is supported; do not flash recovery, DTBO or vbmeta.
 
 After flashing, hold **Power** and **Volume Down** for about seven seconds to
@@ -280,6 +370,21 @@ A40 puts its 2 MiB ramoops at the last 2 MiB of its first bank (bank ends at
 region lies inside `80000000-ba5fffff`, while `0xbd800000` falls in the hole
 `0xba600000..0xbfffffff` and is not System RAM. The same region is recorded in
 `device.toml`.
+
+### Probe record and reset retention
+
+The probe image writes one record containing `probe: runtime_base=0x...
+entry_el=... dtb_pointer=0x...` and resets through PSCI `SYSTEM_RESET`. PSCI
+`SYSTEM_RESET` requests a firmware warm reset rather than a power-off; it does
+not itself cut DRAM power. The A30s ramoops region is inside System RAM
+according to the `/proc/iomem` evidence above, but retention of the record
+across this phone's S-Boot reset path has not been verified on hardware, and a
+power loss clears it. After a probe reset, check for the record with
+`scripts/a30s-read-log.sh` or from TWRP as described below.
+
+Because the BOOT partition still contains the probe image, a successful PSCI
+reset can boot the probe again and overwrite the same record. Stop the loop by
+entering Download mode, or boot TWRP and restore the saved backup.
 
 ### From the running Linux system
 

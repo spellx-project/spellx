@@ -6,11 +6,18 @@ chip = "exynos7904"
 devicetree = "devicetree.dts"
 disabled_drivers = []
 
-# Kernel load address from the current BOOT backup header kernel_addr field.
+# Kernel load address from the current BOOT backup Android header kernel_addr
+# field. It is the linker physical base and boot-image header value; it does
+# not by itself prove where S-Boot places the kernel payload.
 # Source: a30s-boot-backup.img (SHA-256
 # 39a8fe74f2c29165d6d137b7c6f39e3e4105fb98a97debaa932e9bf9e6f0ee1a), a working
-# Linux/uniLoader droidloom boot image, not stock Android, parsed as an Android
-# boot v0 image; kernel_addr = 0x10008000.
+# Linux/uniLoader droidloom boot image, not stock Android. Its kernel payload is
+# the compiled uniLoader binary (POSITION_INDEPENDENT=y, TEXT_BASE 0x87000000,
+# PAYLOAD_ENTRY 0x90000000, RAMDISK_ENTRY 0x89000000); uniLoader copies its
+# embedded Image to 0x90000000 and jumps there. SpellX derives its runtime
+# physical image base in early AArch64 boot from PC-relative ADR and maps the
+# linked high virtual image to that runtime base; the a30s-probe feature reports
+# runtime_base, entry_el and dtb_pointer.
 kernel_load_address = 0x10008000
 
 [overrides]
@@ -45,8 +52,9 @@ console_size = 0x100000
 # (a working Linux/uniLoader droidloom boot image, not stock Android)
 # /home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img
 # (SHA-256 39a8fe74f2c29165d6d137b7c6f39e3e4105fb98a97debaa932e9bf9e6f0ee1a).
-# Its kernel starts with uniLoader rather than an arm64 Linux Image header.
-# Header v0 has no recovery_dtbo or dtb fields.
+# Its kernel payload is the compiled uniLoader binary rather than an arm64
+# Linux Image header; kernel_addr is header metadata, not proof of S-Boot load
+# placement. Header v0 has no recovery_dtbo or dtb fields.
 [boot_image]
 format = "android-boot"
 header_version = 0

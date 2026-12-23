@@ -103,6 +103,8 @@ Boot tests build the kernel and run it in QEMU, checking the serial output:
 
 ```sh
 scripts/run-qemu-aarch64.sh
+scripts/run-qemu-aarch64-relocated.sh
+scripts/run-qemu-probe.sh
 scripts/run-qemu-riscv64.sh
 scripts/run-qemu-selftest.sh aarch64
 scripts/run-qemu-selftest.sh riscv64

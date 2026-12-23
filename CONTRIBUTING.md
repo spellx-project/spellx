@@ -27,6 +27,8 @@ Boot tests build the kernel and run it in QEMU:
 
 ```sh
 scripts/run-qemu-aarch64.sh
+scripts/run-qemu-aarch64-relocated.sh
+scripts/run-qemu-probe.sh
 scripts/run-qemu-riscv64.sh
 ```
 

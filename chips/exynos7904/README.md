@@ -27,6 +27,11 @@ sources:
   stock Android):
   `/home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img`,
   SHA-256 `39a8fe74f2c29165d6d137b7c6f39e3e4105fb98a97debaa932e9bf9e6f0ee1a`.
+  Its kernel payload is byte-for-byte the compiled uniLoader binary and
+  uniLoader `a30s_defconfig` sets `POSITION_INDEPENDENT=y` with
+  `TEXT_BASE = 0x87000000`, `PAYLOAD_ENTRY = 0x90000000` and
+  `RAMDISK_ENTRY = 0x89000000`; uniLoader copies its embedded Image to
+  `0x90000000` and jumps there.
 - Linux watchdog binding,
   `Documentation/devicetree/bindings/watchdog/samsung-wdt.yaml`,
   <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/Documentation/devicetree/bindings/watchdog/samsung-wdt.yaml>.
@@ -218,4 +223,12 @@ version 0 image gives these exact header fields:
 | `dtb` / `recovery_dtbo` | absent in header version 0 |
 
 `devices/galaxy-a30s/device.toml` records these values and carries the kernel
-load address `0x10008000`. Only the BOOT partition is flashed.
+load address `0x10008000`. That value is the boot-image header field and the
+linker physical base; it does not by itself prove where S-Boot places the
+kernel payload. The working and stock devicetrees, the backup header and
+payload, and the uniLoader build configuration and compiled binary are the
+sources for this placement evidence. SpellX derives its runtime physical image
+base in early AArch64 boot from the PC-relative address of `boot_image_start`
+and maps the linked high virtual image to that runtime base. The `a30s-probe`
+kernel feature reports the runtime physical base, entry EL and boot DTB pointer.
+Only the BOOT partition is flashed.

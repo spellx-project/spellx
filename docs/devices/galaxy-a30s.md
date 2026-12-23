@@ -9,13 +9,13 @@ blocks and an Android boot v0 boot image. The board description lives in
 facts and their sources are in `chips/exynos7904/README.md`.
 
 Values in this board description come from the working Linux A30s devicetree
-(`/run/media/x32db/SASASASASAS/homebox/a30s-port/linux/arch/arm64/boot/dts/exynos/exynos7885-a30s.dts`
+(`linux/arch/arm64/boot/dts/exynos/exynos7885-a30s.dts`
 and `exynos7885.dtsi`), the stock live devicetree dump
-(`/run/media/x32db/SASASASASAS/homebox/a30s-port/ft/dtb.img.fdt0.dtb.dts` and
+(`ft/dtb.img.fdt0.dtb.dts` and
 `ft/live-dt/`), the working Galaxy A40 Exynos 7885 reference for the ramoops
-node (`/run/media/x32db/SASASASASAS/homebox/a30s-port/a40-gentoo-ref/mainline/kernel/exynos7885-a40.dts`)
+node (`a40-gentoo-ref/mainline/kernel/exynos7885-a40.dts`)
 and the current BOOT backup
-`/home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img`
+`../reports/a30s-boot-backup.img`
 (SHA-256 `39a8fe74f2c29165d6d137b7c6f39e3e4105fb98a97debaa932e9bf9e6f0ee1a`),
 which is the working Linux/uniLoader droidloom boot image, not stock Android.
 The A30s has no required console driver. Only the BOOT partition is supported
@@ -241,7 +241,7 @@ mkbootimg \
 Use `bootimg` on the current BOOT backup to inspect the same fields:
 
 ```sh
-cargo run -p bootimg -- inspect /home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img
+cargo run -p bootimg -- inspect ../reports/a30s-boot-backup.img
 ```
 
 Related documentation:
@@ -328,12 +328,12 @@ exact PIT boot partition name to a file. Keep the `a30s-pit.txt` file, the PIT
 file and the dumped image.
 
 The existing backup is
-`/home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img`
+`../reports/a30s-boot-backup.img`
 with SHA-256 `39a8fe74f2c29165d6d137b7c6f39e3e4105fb98a97debaa932e9bf9e6f0ee1a`.
 Save a copy for the restore tool with:
 
 ```sh
-scripts/a30s-restore.sh --save-backup /home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img
+scripts/a30s-restore.sh --save-backup ../reports/a30s-boot-backup.img
 ```
 
 ## 5. Fetch and flash the CI-built boot image
@@ -413,7 +413,7 @@ ramoops: `record-size` dmesg zones fill the region from base through
 A40 puts its 2 MiB ramoops at the last 2 MiB of its first bank (bank ends at
 `0xbda00000`, ramoops at `0xbd800000`), and the A30s first bank ends at
 `0xba600000`, giving `0xba400000..0xba5fffff`. Phone evidence,
-`adb -s RZ8N2126NWA shell 'cat /proc/iomem'`, reports A30s System RAM as
+`adb shell 'cat /proc/iomem'`, reports A30s System RAM as
 `80000000-ba5fffff`, `c0000000-ffffffff` and `880000000-8fffffff`; the ramoops
 region lies inside `80000000-ba5fffff`, while `0xbd800000` falls in the hole
 `0xba600000..0xbfffffff` and is not System RAM. The same region is recorded in

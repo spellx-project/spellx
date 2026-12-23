@@ -10,22 +10,23 @@ the platform as `universal7904` with `TARGET_BOOTLOADER_BOARD_NAME := exynos7904
 ## Source documents
 
 The values below and in `devices/galaxy-a30s/` are taken from these local
-sources:
+sources. Paths are relative to the local porting workspace, which is not part
+of this repository:
 
 - Working Linux Galaxy A30s board tree:
-  `/run/media/x32db/SASASASASAS/homebox/a30s-port/linux/arch/arm64/boot/dts/exynos/exynos7885-a30s.dts`.
+  `linux/arch/arm64/boot/dts/exynos/exynos7885-a30s.dts`.
 - Working Linux Exynos 7885 SoC tree:
-  `/run/media/x32db/SASASASASAS/homebox/a30s-port/linux/arch/arm64/boot/dts/exynos/exynos7885.dtsi`.
+  `linux/arch/arm64/boot/dts/exynos/exynos7885.dtsi`.
 - Stock live devicetree dump:
-  `/run/media/x32db/SASASASASAS/homebox/a30s-port/ft/dtb.img.fdt0.dtb.dts`
-  and `/run/media/x32db/SASASASASAS/homebox/a30s-port/ft/live-dt/`.
+  `ft/dtb.img.fdt0.dtb.dts`
+  and `ft/live-dt/`.
 - Working Exynos 7885 Galaxy A40 reference tree:
-  `/run/media/x32db/SASASASASAS/homebox/a30s-port/a40-gentoo-ref/mainline/kernel/exynos7885-a40.dts`.
+  `a40-gentoo-ref/mainline/kernel/exynos7885-a40.dts`.
   The A30s working devicetree has no ramoops node; the ramoops values and node
   shape come from this A40 reference.
 - Current Galaxy A30s BOOT partition backup (working Linux/uniLoader image, not
   stock Android):
-  `/home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img`,
+  `../reports/a30s-boot-backup.img`,
   SHA-256 `39a8fe74f2c29165d6d137b7c6f39e3e4105fb98a97debaa932e9bf9e6f0ee1a`.
   Its kernel payload is byte-for-byte the compiled uniLoader binary and
   uniLoader `a30s_defconfig` sets `POSITION_INDEPENDENT=y` with
@@ -178,7 +179,7 @@ The A40 places its 2 MiB ramoops at the last 2 MiB of its first memory bank
 (A40 first bank ends at `0xbda00000`, ramoops at `0xbd800000`). The A30s first
 bank ends at `0xba600000`, so the same rule gives `0xba400000` with size
 `0x200000`, covering `0xba400000..0xba5fffff`. Phone evidence from
-`adb -s RZ8N2126NWA shell 'cat /proc/iomem'` reports A30s System RAM as
+`adb shell 'cat /proc/iomem'` reports A30s System RAM as
 `80000000-ba5fffff`, `c0000000-ffffffff` and `880000000-8fffffff`;
 `0xba400000..0xba5fffff` is inside `80000000-ba5fffff`. The A40 address
 `0xbd800000` lies in the hole `0xba600000..0xbfffffff` and is not System RAM
@@ -199,7 +200,7 @@ The working A30s devicetree uses the framebuffer left by S-Boot in the stock
 ## Boot image
 
 The current BOOT partition backup
-`/home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img` is
+`../reports/a30s-boot-backup.img` is
 the working Linux/uniLoader droidloom boot image, not stock Android. Its kernel
 starts with uniLoader rather than an arm64 Linux Image header, so `bootimg
 check` passes without `--require-kernel-header`. Parsing it as an Android boot

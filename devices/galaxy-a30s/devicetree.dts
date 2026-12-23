@@ -7,9 +7,9 @@
  *
  * Memory map, reserved-memory, display fetch, PSCI, timer and GIC follow the
  * working Linux A30s tree:
- * /run/media/x32db/SASASASASAS/homebox/a30s-port/linux/arch/arm64/boot/dts/exynos/exynos7885-a30s.dts
+ * linux/arch/arm64/boot/dts/exynos/exynos7885-a30s.dts
  * and exynos7885.dtsi. Watchdog follows the stock live DT dump:
- * /run/media/x32db/SASASASASAS/homebox/a30s-port/ft/dtb.img.fdt0.dtb.dts;
+ * ft/dtb.img.fdt0.dtb.dts;
  * the PMU syscon compatible follows the mainline exynos7885.dtsi.
  */
 

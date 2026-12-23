@@ -29,7 +29,7 @@ kernel_load_address = 0x10008000
 
 # The A30s working Linux devicetree has no ramoops node. We borrowed the region
 # sizes from the user's working Exynos 7885 Galaxy A40 reference devicetree at
-# /run/media/x32db/SASASASASAS/homebox/a30s-port/a40-gentoo-ref/mainline/kernel/exynos7885-a40.dts:
+# a40-gentoo-ref/mainline/kernel/exynos7885-a40.dts:
 #   ramoops@bd800000: reg <0x0 0xbd800000 0x200000>, record-size <0x40000>,
 #   console-size <0x100000>, pmsg-size <0x40000>.
 # We deliberately omit pmsg-size so the single early writer layout matches Linux
@@ -39,7 +39,7 @@ kernel_load_address = 0x10008000
 # (A40 first bank ends at 0xbda00000, ramoops runs 0xbd800000..0xbd9fffff).
 # A30s first memory bank ends at 0xba600000, so the same rule gives base
 # 0xba400000 and size 0x200000 (0xba400000..0xba5fffff).
-# Phone evidence: `adb -s RZ8N2126NWA shell 'cat /proc/iomem'` reports A30s
+# Phone evidence: `adb shell 'cat /proc/iomem'` reports A30s
 # System RAM as 80000000-ba5fffff, c0000000-ffffffff and 880000000-8fffffff.
 # 0xba400000..0xba5fffff is the tail of 80000000-ba5fffff, below the hole at
 # 0xba600000..0xbfffffff. The A40 address 0xbd800000 would fall in that hole and
@@ -52,7 +52,7 @@ console_size = 0x100000
 
 # Exact Android boot v0 header fields parsed from the current BOOT backup
 # (a working Linux/uniLoader droidloom boot image, not stock Android)
-# /home/x32db/Desktop/projects/spellx-project/reports/a30s-boot-backup.img
+# ../reports/a30s-boot-backup.img
 # (SHA-256 39a8fe74f2c29165d6d137b7c6f39e3e4105fb98a97debaa932e9bf9e6f0ee1a).
 # Its kernel payload is the compiled uniLoader binary rather than an arm64
 # Linux Image header; kernel_addr is header metadata, not proof of S-Boot load

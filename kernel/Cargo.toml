@@ -40,6 +40,7 @@ selftest-wx = []
 a30s-probe = []
 auto-reboot = []
 console-shell = []
+selftest-light-load = []
 
 [build-dependencies]
 framework = { path = "../framework" }

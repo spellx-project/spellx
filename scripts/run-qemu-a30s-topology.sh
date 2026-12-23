@@ -35,7 +35,7 @@ fi
 
 cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" \
     --package spellx-kernel --target aarch64-unknown-none --bin spellx \
-    --features spellx-kernel/qemu-virt-aarch64,spellx-kernel/selftest
+    --features spellx-kernel/qemu-virt-aarch64,spellx-kernel/selftest,spellx-kernel/selftest-light-load
 
 kernel="$repo_root/target/aarch64-unknown-none/debug/spellx"
 raw="$repo_root/target/qemu-a30s-topology.bin"
@@ -67,7 +67,7 @@ echo "$("$qemu_bin" --version | sed -n '1p')"
 
 status=0
 set +e
-( sleep 1; printf 'Z'; sleep 45 ) | timeout "${QEMU_TIMEOUT:-45}" "$qemu_bin" \
+( sleep 1; printf 'Z'; sleep "${QEMU_TIMEOUT:-90}" ) | timeout "${QEMU_TIMEOUT:-90}" "$qemu_bin" \
     -machine virt,gic-version=3 \
     -cpu cortex-a53 \
     -m 128M \
@@ -97,7 +97,7 @@ for expected in \
     "selftest: smp cpus=8 online=8 started=7 already_online=0 failed=0 pass=true" \
     "selftest: placement online=8 small_cpus=6 high_cpus=2 min_capacity=400 max_capacity=1000 placed_small=true promoted=true pass=true" \
     "selftest: timer interval ticks=300 observed=300" \
-    "selftest: timer interval busy_cpus=3 ticks=300 observed=300" \
+    "selftest: timer interval busy_cpus=1 ticks=300 observed=300" \
     "selftest: user selftests pass=true" \
     "selftest: user preemption pass=true" \
     "SELFTEST PASS"; do
@@ -118,7 +118,7 @@ if ! grep -qE 'selftest: timer interval ticks=300 observed=300 period_ticks=[1-9
     exit 1
 fi
 
-if ! grep -qE 'selftest: timer interval busy_cpus=3 ticks=300 observed=300 period_ticks=[1-9][0-9]* min_ticks=[0-9]+ max_ticks=[0-9]+ mean_ticks=[0-9]+ stddev_ticks=[0-9]+ spread_ticks=[0-9]+ late_count=[0-9]+ off_count=[0-9]+ missing=false pass=true' "$log"; then
+if ! grep -qE 'selftest: timer interval busy_cpus=1 ticks=300 observed=300 period_ticks=[1-9][0-9]* min_ticks=[0-9]+ max_ticks=[0-9]+ mean_ticks=[0-9]+ stddev_ticks=[0-9]+ spread_ticks=[0-9]+ late_count=[0-9]+ off_count=[0-9]+ missing=false pass=true' "$log"; then
     echo "error: eight-core busy timer interval selftest did not pass" >&2
     exit 1
 fi

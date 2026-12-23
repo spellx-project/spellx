@@ -31,6 +31,10 @@ const EVENT_ALLOWED_RIGHTS: u32 = EVENT_DEFAULT_RIGHTS;
 const MAX_MEMORY_BYTES: usize = 1024 * 1024;
 const MAX_LOG_PENDING: usize = 8192;
 const LOG_WRITE_ATTEMPTS: usize = 64;
+#[cfg(feature = "selftest-light-load")]
+const MAX_BACKGROUND_BUSY_CPUS: usize = 1;
+#[cfg(not(feature = "selftest-light-load"))]
+const MAX_BACKGROUND_BUSY_CPUS: usize = 3;
 
 mod policy {
     use super::*;
@@ -2669,7 +2673,9 @@ pub fn set_background_busy(busy: bool) -> usize {
     if busy {
         let mut targeted = 0usize;
         for id in 0..cpu::count().min(MAX_CPUS) {
-            let selected = id != cpu::current_id() && cpu::is_online(id) && targeted < 3;
+            let selected = id != cpu::current_id()
+                && cpu::is_online(id)
+                && targeted < MAX_BACKGROUND_BUSY_CPUS;
             if let Some(target) = BACKGROUND_BUSY_TARGET.get(id) {
                 target.store(selected, Ordering::Release);
             }

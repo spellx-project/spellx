@@ -258,6 +258,31 @@ impl Ring {
         abi::ring_push_submission(self.memory(), submission)
     }
 
+    pub fn push_write(
+        &mut self,
+        id: u64,
+        channel_handle: u64,
+        buffer_ptr: u64,
+        buffer_len: u64,
+        handles_ptr: u64,
+        handle_count: u32,
+    ) -> bool {
+        let submission = abi::Submission {
+            id,
+            opcode: abi::RING_OP_CHANNEL_WRITE,
+            flags: handle_count,
+            channel: channel_handle,
+            buffer: buffer_ptr,
+            length: buffer_len,
+            reserved: handles_ptr,
+        };
+        abi::ring_push_submission(self.memory(), submission)
+    }
+
+    pub fn push_raw(&mut self, submission: abi::Submission) -> bool {
+        abi::ring_push_submission(self.memory(), submission)
+    }
+
     pub fn enter(&mut self, min_complete: u64) -> Result<u64, i64> {
         ring_enter(self.handle, min_complete)
     }

@@ -14,8 +14,24 @@ fn main(arg: u64) -> ! {
         0 => run_channel_peer(),
         1 => runtime::trigger_user_fault(),
         2 => run_selftests(),
+        3 => run_busy_worker(),
         _ => runtime::exit(2),
     }
+}
+
+fn run_busy_worker() -> ! {
+    let mut value = 0x9e37_79b9_7f4a_7c15u64;
+    let mut index = 0u32;
+    while index < 12_000_000 {
+        value = core::hint::black_box(
+            value
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(u64::from(index)),
+        );
+        index = index.wrapping_add(1);
+    }
+    let _ = core::hint::black_box(value);
+    runtime::exit(0)
 }
 
 fn run_channel_peer() -> ! {
@@ -238,6 +254,266 @@ fn test_ring_completion() -> bool {
     ok
 }
 
+fn create_test_ring() -> Option<(u64, runtime::Ring)> {
+    let ring_handle = runtime::memory_create(abi::RING_SIZE).ok()?;
+    let address = match runtime::memory_map(ring_handle) {
+        Ok(address) => address,
+        Err(_) => {
+            let _ = runtime::handle_close(ring_handle);
+            return None;
+        }
+    };
+    let mut ring = runtime::Ring::new(ring_handle, address, abi::RING_SIZE)?;
+    if !ring.init() {
+        let _ = runtime::handle_close(ring_handle);
+        return None;
+    }
+    Some((ring_handle, ring))
+}
+
+fn test_ring_write_read() -> bool {
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        return false;
+    };
+    let (a, b) = match runtime::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = runtime::handle_close(ring_handle);
+            return false;
+        }
+    };
+    let data = b"abcdef";
+    let mut ok = ring.push_write(100, a, data.as_ptr() as u64, 6, 0, 0);
+    ok = ok
+        && ring.push_raw(abi::Submission {
+            id: 101,
+            opcode: 999,
+            flags: 0,
+            channel: 0,
+            buffer: 0,
+            length: 0,
+            reserved: 0,
+        });
+    ok = ok && ring.push_write(102, 0xdead_beef, data.as_ptr() as u64, 6, 0, 0);
+    ok = ok && matches!(ring.enter(0), Ok(count) if count >= 3);
+    match ring.pop_completion() {
+        Some(completion) => {
+            ok = ok
+                && completion.id == 100
+                && completion.status == 0
+                && completion.length == 6;
+        }
+        None => ok = false,
+    }
+    match ring.pop_completion() {
+        Some(completion) => ok = ok && completion.id == 101 && completion.status == abi::ERR_UNSUPPORTED,
+        None => ok = false,
+    }
+    match ring.pop_completion() {
+        Some(completion) => ok = ok && completion.id == 102 && completion.status == abi::ERR_BAD_HANDLE,
+        None => ok = false,
+    }
+    let mut buffer = [0u8; 8];
+    ok = ok && ring.push_read(103, b, buffer.as_mut_ptr() as u64, 6);
+    ok = ok && matches!(ring.enter(1), Ok(count) if count >= 1);
+    match ring.pop_completion() {
+        Some(completion) => {
+            ok = ok
+                && completion.id == 103
+                && completion.status == 0
+                && completion.length == 6;
+        }
+        None => ok = false,
+    }
+    ok = ok && buffer.get(..6) == Some(b"abcdef".as_slice());
+    let _ = runtime::handle_close(a);
+    let _ = runtime::handle_close(b);
+    let _ = runtime::handle_close(ring_handle);
+    ok
+}
+
+fn test_ring_out_of_order() -> bool {
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        return false;
+    };
+    let (a, b) = match runtime::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = runtime::handle_close(ring_handle);
+            return false;
+        }
+    };
+    let (c, d) = match runtime::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = runtime::handle_close(a);
+            let _ = runtime::handle_close(b);
+            let _ = runtime::handle_close(ring_handle);
+            return false;
+        }
+    };
+    let mut buffer = [0u8; 8];
+    let mut ok = ring.push_read(200, b, buffer.as_mut_ptr() as u64, 8);
+    let first = b"order";
+    ok = ok && ring.push_write(201, c, first.as_ptr() as u64, 5, 0, 0);
+    ok = ok && matches!(ring.enter(1), Ok(count) if count >= 1);
+    match ring.pop_completion() {
+        Some(completion) => {
+            ok = ok
+                && completion.id == 201
+                && completion.status == 0
+                && completion.length == 5;
+        }
+        None => ok = false,
+    }
+    ok = ok && runtime::channel_write(a, b"later", &[]).is_ok();
+    let _ = ring.enter(0);
+    match ring.pop_completion() {
+        Some(completion) => {
+            ok = ok
+                && completion.id == 200
+                && completion.status == 0
+                && completion.length == 5;
+        }
+        None => ok = false,
+    }
+    ok = ok && buffer.get(..5) == Some(b"later".as_slice());
+    let _ = runtime::handle_close(a);
+    let _ = runtime::handle_close(b);
+    let _ = runtime::handle_close(c);
+    let _ = runtime::handle_close(d);
+    let _ = runtime::handle_close(ring_handle);
+    ok
+}
+
+fn test_ring_full() -> bool {
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        return false;
+    };
+    let (a, b) = match runtime::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = runtime::handle_close(ring_handle);
+            return false;
+        }
+    };
+    let data = b"full";
+    let mut ok = true;
+    let mut index = 0u64;
+    while index < 8 {
+        ok = ok && ring.push_write(300 + index, a, data.as_ptr() as u64, 4, 0, 0);
+        index += 1;
+    }
+    ok = ok && matches!(ring.enter(0), Ok(count) if count == 8);
+    ok = ok && ring.push_write(308, a, data.as_ptr() as u64, 4, 0, 0);
+    ok = ok && matches!(ring.enter(0), Ok(count) if count == 8);
+    let mut popped = 0u64;
+    while popped < 8 {
+        match ring.pop_completion() {
+            Some(completion) => {
+                ok = ok
+                    && completion.id == 300 + popped
+                    && completion.status == 0
+                    && completion.length == 4;
+            }
+            None => ok = false,
+        }
+        popped += 1;
+    }
+    let mut drain = [0u8; 8];
+    let mut drain_handles = [0u64; abi::MAX_MESSAGE_HANDLES];
+    ok = ok
+        && matches!(
+            runtime::channel_read(b, &mut drain, &mut drain_handles),
+            Ok((bytes, handle_count)) if bytes == 4 && handle_count == 0
+        );
+    ok = ok && matches!(ring.enter(0), Ok(count) if count == 1);
+    match ring.pop_completion() {
+        Some(completion) => {
+            ok = ok
+                && completion.id == 308
+                && completion.status == 0
+                && completion.length == 4;
+        }
+        None => ok = false,
+    }
+    ok = ok && ring.pop_completion().is_none();
+    let _ = runtime::handle_close(a);
+    let _ = runtime::handle_close(b);
+    let _ = runtime::handle_close(ring_handle);
+    ok
+}
+
+fn test_ring_handle_transfer() -> bool {
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        return false;
+    };
+    let (a, b) = match runtime::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = runtime::handle_close(ring_handle);
+            return false;
+        }
+    };
+    let event = match runtime::event_create() {
+        Ok(handle) => handle,
+        Err(_) => {
+            let _ = runtime::handle_close(a);
+            let _ = runtime::handle_close(b);
+            let _ = runtime::handle_close(ring_handle);
+            return false;
+        }
+    };
+    let handles = [event];
+    let data = b"h";
+    let mut ok = ring.push_write(
+        400,
+        a,
+        data.as_ptr() as u64,
+        1,
+        handles.as_ptr() as u64,
+        1,
+    );
+    ok = ok && matches!(ring.enter(1), Ok(count) if count >= 1);
+    match ring.pop_completion() {
+        Some(completion) => {
+            ok = ok
+                && completion.id == 400
+                && completion.status == 0
+                && completion.length == 1
+                && completion.handle_count == 0;
+        }
+        None => ok = false,
+    }
+    ok = ok && matches!(runtime::handle_rights(event), Err(abi::ERR_BAD_HANDLE));
+    let mut buffer = [0u8; 2];
+    ok = ok && ring.push_read(401, b, buffer.as_mut_ptr() as u64, 1);
+    ok = ok && matches!(ring.enter(1), Ok(count) if count >= 1);
+    let mut moved = None;
+    match ring.pop_completion() {
+        Some(completion) => {
+            ok = ok
+                && completion.id == 401
+                && completion.status == 0
+                && completion.length == 1
+                && completion.handle_count == 1;
+            moved = completion.handles.first().copied();
+        }
+        None => ok = false,
+    }
+    if let Some(handle) = moved {
+        ok = ok && buffer.get(..1) == Some(b"h".as_slice());
+        ok = ok && runtime::event_signal(handle).is_ok();
+        let _ = runtime::handle_close(handle);
+    } else {
+        ok = false;
+    }
+    let _ = runtime::handle_close(a);
+    let _ = runtime::handle_close(b);
+    let _ = runtime::handle_close(ring_handle);
+    ok
+}
+
 fn run_selftests() -> ! {
     let log = abi::initial_handle(0);
     let mut all = true;
@@ -302,6 +578,42 @@ fn run_selftests() -> ! {
         pass,
         b"selftest: ring completion pass=true\n",
         b"selftest: ring completion pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_ring_write_read();
+    report(
+        log,
+        pass,
+        b"selftest: ring write read pass=true\n",
+        b"selftest: ring write read pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_ring_out_of_order();
+    report(
+        log,
+        pass,
+        b"selftest: ring out of order pass=true\n",
+        b"selftest: ring out of order pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_ring_full();
+    report(
+        log,
+        pass,
+        b"selftest: ring full pass=true\n",
+        b"selftest: ring full pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_ring_handle_transfer();
+    report(
+        log,
+        pass,
+        b"selftest: ring handle transfer pass=true\n",
+        b"selftest: ring handle transfer pass=false\n",
     );
     all = all && pass;
 

@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-.section .bss
-.balign 8
-spellx_kernel_context_sp:
-    .skip 8
-
 .section .text
 .balign 4
 .global spellx_enter_user
 
 // x0 is the user page-table root, x1 is the TrapFrame in kernel memory.
-// Saves the kernel callee-saved state, copies the frame onto the exception
-// stack, and returns to EL0. spellx_return_to_kernel restores this context.
+// Saves the kernel callee-saved state, copies the frame onto the per-CPU
+// exception stack, and returns to EL0. spellx_return_to_kernel restores this
+// context.
 spellx_enter_user:
     stp x19, x20, [sp, #-96]!
     stp x21, x22, [sp, #16]
@@ -19,10 +15,9 @@ spellx_enter_user:
     stp x25, x26, [sp, #48]
     stp x27, x28, [sp, #64]
     stp x29, x30, [sp, #80]
-    adrp x2, spellx_kernel_context_sp
-    add x2, x2, :lo12:spellx_kernel_context_sp
+    mrs x2, tpidr_el1
     mov x3, sp
-    str x3, [x2]
+    str x3, [x2, #8]
 
     msr ttbr0_el1, x0
     dsb ish
@@ -30,8 +25,8 @@ spellx_enter_user:
     dsb ish
     isb
 
-    adrp x3, __exception_stack_top
-    add x3, x3, :lo12:__exception_stack_top
+    mrs x3, tpidr_el1
+    ldr x3, [x3, #0]
     sub sp, x3, #272
     mov x2, #0
 1:
@@ -70,9 +65,8 @@ spellx_enter_user:
 
 .global spellx_return_to_kernel
 spellx_return_to_kernel:
-    adrp x0, spellx_kernel_context_sp
-    add x0, x0, :lo12:spellx_kernel_context_sp
-    ldr x1, [x0]
+    mrs x0, tpidr_el1
+    ldr x1, [x0, #8]
     mov sp, x1
     ldp x19, x20, [sp, #0]
     ldp x21, x22, [sp, #16]

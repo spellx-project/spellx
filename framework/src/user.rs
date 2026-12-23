@@ -307,7 +307,6 @@ pub fn validate_user_range(
 extern "C" {
     fn spellx_enter_user(root: usize, frame: *const TrapFrame) -> usize;
     fn spellx_return_to_kernel() -> !;
-    static __exception_stack_top: u8;
 }
 
 pub fn enter_user(root: usize, frame: &TrapFrame) -> usize {
@@ -318,7 +317,7 @@ pub fn enter_user(root: usize, frame: &TrapFrame) -> usize {
     result
 }
 
-pub fn leave_user() -> ! {
+pub fn switch_to_kernel_page_tables() {
     #[cfg(target_arch = "aarch64")]
     {
         crate::arch::aarch64::clear_user_page_tables();
@@ -331,9 +330,13 @@ pub fn leave_user() -> ! {
             crate::arch::riscv64::clear_sum_mxr();
             crate::arch::riscv64::flush_tlb();
         }
-        let top = core::ptr::addr_of!(__exception_stack_top) as usize;
+        let top = crate::cpu::exception_stack_top(crate::cpu::current_id());
         crate::arch::riscv64::write_sscratch(top as u64);
     }
+}
+
+pub fn leave_user() -> ! {
+    switch_to_kernel_page_tables();
     // SAFETY: called only from a trap taken after enter_user saved the kernel
     // context; the assembly return path restores that context.
     unsafe { spellx_return_to_kernel() }

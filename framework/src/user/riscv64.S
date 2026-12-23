@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-.section .bss
-.balign 8
-spellx_kernel_context_sp:
-    .skip 8
-
 .section .text
 .balign 4
 .global spellx_enter_user
 
 // a0 is the user page-table root, a1 is the TrapFrame in kernel memory.
-// Saves the kernel callee-saved state, copies the frame onto the exception
-// stack, and returns to U-mode. spellx_return_to_kernel restores this context.
+// Saves the kernel callee-saved state, copies the frame onto the per-CPU
+// exception stack, and returns to U-mode. spellx_return_to_kernel restores
+// this context. tp remains the kernel per-CPU pointer.
 spellx_enter_user:
     addi sp, sp, -112
     sd ra, 0(sp)
@@ -27,8 +23,7 @@ spellx_enter_user:
     sd s9, 80(sp)
     sd s10, 88(sp)
     sd s11, 96(sp)
-    la t0, spellx_kernel_context_sp
-    sd sp, 0(t0)
+    sd sp, 8(tp)
 
     srli t0, a0, 12
     li t1, 8
@@ -37,7 +32,7 @@ spellx_enter_user:
     csrw satp, t0
     sfence.vma zero, zero
 
-    lla t0, __exception_stack_top
+    ld t0, 0(tp)
     csrw sscratch, t0
     addi t0, t0, -288
     li t2, 0
@@ -57,7 +52,6 @@ spellx_enter_user:
     csrw sstatus, t0
     ld ra, 8(sp)
     ld gp, 24(sp)
-    ld tp, 32(sp)
     ld t1, 48(sp)
     ld t2, 56(sp)
     ld s0, 64(sp)
@@ -86,18 +80,18 @@ spellx_enter_user:
     ld t6, 248(sp)
     ld t0, 256(sp)
     csrw sscratch, t0
-    lla sp, __exception_stack_top
+    ld t0, 0(tp)
+    mv sp, t0
     csrrw sp, sscratch, sp
-    lla t0, __exception_stack_top
+    ld t0, 0(tp)
     addi t0, t0, -288
     ld t0, 40(t0)
     sret
 
 .global spellx_return_to_kernel
 spellx_return_to_kernel:
-    la t0, spellx_kernel_context_sp
-    ld t1, 0(t0)
-    mv sp, t1
+    ld t0, 8(tp)
+    mv sp, t0
     ld ra, 0(sp)
     ld s0, 8(sp)
     ld s1, 16(sp)

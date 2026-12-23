@@ -72,6 +72,7 @@ pub const RING_COMPLETE_OFFSET: usize =
 pub const RING_SIZE: usize =
     RING_COMPLETE_OFFSET + RING_COMPLETE_CAPACITY * RING_COMPLETE_ENTRY_SIZE;
 pub const RING_OP_CHANNEL_READ: u32 = 1;
+pub const RING_OP_CHANNEL_WRITE: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingHeader {
@@ -328,6 +329,16 @@ pub fn ring_available_completions(memory: &[u8]) -> Option<u32> {
     Some(header.complete_tail.wrapping_sub(header.complete_head))
 }
 
+/// Returns how many completion slots are free, or None for an invalid ring.
+pub fn ring_free_completions(memory: &[u8]) -> Option<u32> {
+    let header = RingHeader::read(memory)?;
+    if header.magic != RING_MAGIC || header.version != RING_VERSION {
+        return None;
+    }
+    let pending = header.complete_tail.wrapping_sub(header.complete_head) as usize;
+    Some(RING_COMPLETE_CAPACITY.saturating_sub(pending) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,7 +370,15 @@ mod tests {
         };
         assert!(ring_push_completion(&mut memory, completion));
         assert_eq!(ring_available_completions(&memory), Some(1));
+        assert_eq!(
+            ring_free_completions(&memory),
+            Some((RING_COMPLETE_CAPACITY - 1) as u32)
+        );
         assert_eq!(ring_pop_completion(&mut memory), Some(completion));
         assert_eq!(ring_pop_completion(&mut memory), None);
+        assert_eq!(
+            ring_free_completions(&memory),
+            Some(RING_COMPLETE_CAPACITY as u32)
+        );
     }
 }

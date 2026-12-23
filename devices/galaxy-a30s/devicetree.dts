@@ -179,6 +179,11 @@
         reg = <0x0 0x11c80000 0x10000>;
     };
 
+    reboot {
+        compatible = "exynos,reboot";
+        pmu_base = <0x11c80000>;
+    };
+
     watchdog@10060000 {
         compatible = "samsung,exynos8-wdt";
         reg = <0x0 0x10060000 0x100>;

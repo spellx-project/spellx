@@ -22,7 +22,7 @@ pub const DIRECT_MAP_BASE: usize = 0xffff_ffc1_0000_0000;
 pub const DEVICE_MAP_BASE: usize = 0xffff_ffc2_0000_0000;
 
 const MAX_RESERVED: usize = 64;
-const MAX_DEVICE_REGIONS: usize = 64;
+const MAX_DEVICE_REGIONS: usize = 256;
 const MAX_DEVICE_PAGES_BYTES: usize = 0x0400_0000;
 
 unsafe extern "C" {

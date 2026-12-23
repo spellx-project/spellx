@@ -25,7 +25,7 @@ timeout "${QEMU_TIMEOUT:-5}" "$qemu_bin" \
     -machine virt \
     -cpu rv64 \
     -m 128M \
-    -smp 1 \
+    -smp 4 \
     -display none \
     -monitor none \
     -serial stdio \
@@ -35,6 +35,11 @@ cat "$log"
 
 if ! grep -q "SpellX" "$log"; then
     echo "error: SpellX output not found in QEMU log" >&2
+    exit 1
+fi
+
+if ! grep -qF -- "smp: cpus=4 online=4 started=3 already_online=0 failed=0" "$log"; then
+    echo "error: expected four-CPU SMP startup line not found" >&2
     exit 1
 fi
 

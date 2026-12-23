@@ -48,10 +48,10 @@ echo "$("$qemu_bin" --version | sed -n '1p')"
 
 status=0
 set +e
-timeout "${QEMU_TIMEOUT:-5}" "$qemu_bin" \
+timeout "${QEMU_TIMEOUT:-8}" "$qemu_bin" \
     "${qemu_args[@]}" \
     -m 128M \
-    -smp 1 \
+    -smp 4 \
     -display none \
     -monitor none \
     -serial stdio \

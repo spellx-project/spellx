@@ -26,7 +26,7 @@ timeout "${QEMU_TIMEOUT:-5}" "$qemu_bin" \
     -machine virt,gic-version=3 \
     -cpu cortex-a53 \
     -m 128M \
-    -smp 1 \
+    -smp 4 \
     -display none \
     -monitor none \
     -serial stdio \
@@ -41,6 +41,7 @@ fi
 
 for expected in \
     "SpellX" \
+    "cpu: count=4 boot=0" \
     "probe: runtime_base=0x40000000 entry_el=" \
     "dtb_pointer=0x" \
     "probe: ramoops record written" \

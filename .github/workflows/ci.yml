@@ -230,6 +230,8 @@ jobs:
       - run: bash ci/install-apt-packages.sh qemu-arm target/ci-apt/qemu-arm
       - run: scripts/run-qemu-selftest.sh aarch64
       - run: scripts/run-qemu-selftest-wx.sh aarch64
+      - run: scripts/run-qemu-console.sh aarch64
+      - run: scripts/run-qemu-a30s-topology.sh
 
   selftest-riscv64:
     runs-on: ubuntu-latest
@@ -244,3 +246,4 @@ jobs:
       - run: bash ci/install-apt-packages.sh qemu-riscv target/ci-apt/qemu-riscv
       - run: scripts/run-qemu-selftest.sh riscv64
       - run: scripts/run-qemu-selftest-wx.sh riscv64
+      - run: scripts/run-qemu-console.sh riscv64

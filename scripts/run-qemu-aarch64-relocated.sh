@@ -79,7 +79,7 @@ timeout "${QEMU_TIMEOUT:-5}" "$qemu_bin" \
     -machine virt,gic-version=3 \
     -cpu cortex-a53 \
     -m 128M \
-    -smp 1 \
+    -smp 4 \
     -display none \
     -monitor none \
     -serial stdio \
@@ -97,7 +97,8 @@ for expected in \
     "psci:" \
     "boot: mode=EL1" \
     "memory: total=" \
-    "protections: wxn="; do
+    "protections: wxn=" \
+    "smp: cpus=4 online=4 started=3 already_online=0 failed=0"; do
     if ! grep -qF -- "$expected" "$log"; then
         echo "error: expected boot output not found: $expected" >&2
         exit 1

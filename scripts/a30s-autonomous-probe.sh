@@ -25,6 +25,8 @@ Options:
                       (default: "probe: runtime_base=")
   --selftest          shorthand for --image target/a30s/boot-selftest.img
                       --marker "SELFTEST PASS"
+  --console           shorthand for --image target/a30s/boot.img
+                      --marker "console: shell pass=true"
   --restore           after the loop, restore the verified original BOOT backup
                       through TWRP and reboot straight back into TWRP with
                       scripts/a30s-restore.sh --twrp, leaving the phone in TWRP
@@ -45,6 +47,7 @@ restore_after=false
 image_path="$repo_root/target/a30s/boot-probe.img"
 marker="probe: runtime_base="
 selftest=false
+console_run=false
 flash_attempted=false
 restore_done=false
 
@@ -118,6 +121,10 @@ while [[ $# -gt 0 ]]; do
             selftest=true
             shift
             ;;
+        --console)
+            console_run=true
+            shift
+            ;;
         --restore)
             restore_after=true
             shift
@@ -148,6 +155,10 @@ fi
 if [[ "$selftest" == true ]]; then
     image_path="$repo_root/target/a30s/boot-selftest.img"
     marker="SELFTEST PASS"
+fi
+if [[ "$console_run" == true ]]; then
+    image_path="$repo_root/target/a30s/boot.img"
+    marker="console: shell pass=true"
 fi
 if [[ -z "$marker" ]]; then
     echo "error: --marker must not be empty" >&2

@@ -46,10 +46,10 @@ echo "$("$qemu_bin" --version | sed -n '1p')"
 
 status=0
 set +e
-( sleep 1; printf 'Z'; sleep 4 ) | timeout "${QEMU_TIMEOUT:-8}" "$qemu_bin" \
+( sleep 1; printf 'Z'; sleep 15 ) | timeout "${QEMU_TIMEOUT:-20}" "$qemu_bin" \
     "${qemu_args[@]}" \
     -m 128M \
-    -smp 1 \
+    -smp 4 \
     -display none \
     -monitor none \
     -serial stdio \
@@ -69,9 +69,12 @@ for expected in \
     "selftest: boot runtime_base=" \
     "selftest: memory regions=" \
     "selftest: irq controller=" \
+    "selftest: smp cpus=4 online=4 started=3 already_online=0 failed=0 pass=true" \
+    "selftest: ipi target=" \
     "selftest: timer frequency_hz=" \
     "selftest: sleep elapsed_us=" \
     "selftest: timer interval ticks=" \
+    "selftest: timer interval busy_cpus=" \
     "selftest: echo ready" \
     "selftest: echo Z" \
     "selftest: echo ok=true" \
@@ -93,9 +96,16 @@ for expected in \
     "selftest: bad user pointer rejected pass=true" \
     "selftest: peer closed notice pass=true" \
     "selftest: ring completion pass=true" \
+    "selftest: ring write read pass=true" \
+    "selftest: ring out of order pass=true" \
+    "selftest: ring full pass=true" \
+    "selftest: ring handle transfer pass=true" \
     "selftest: user selftests pass=true" \
     "user fault:" \
     "selftest: user fault isolation pass=true" \
+    "selftest: user preemption pass=true" \
+    "selftest: placement " \
+    "selftest: scheduler " \
     "selftest: user frames total=" \
     "selftest: watchdog " \
     "SELFTEST PASS"; do
@@ -115,8 +125,29 @@ if ! grep -qE 'selftest: timer frequency_hz=[1-9][0-9]* interrupts=[1-9][0-9]*' 
     exit 1
 fi
 
-if ! grep -qE 'selftest: timer interval ticks=4 observed=4 .*missing=false pass=true' "$log"; then
+if ! grep -qE 'selftest: timer interval ticks=300 observed=300 period_ticks=[1-9][0-9]* min_ticks=[0-9]+ max_ticks=[0-9]+ mean_ticks=[0-9]+ stddev_ticks=[0-9]+ spread_ticks=[0-9]+ late_count=[0-9]+ off_count=[0-9]+ missing=false pass=true' "$log"; then
     echo "error: timer interval selftest did not report passing statistics" >&2
+    exit 1
+fi
+
+if ! grep -qE 'selftest: timer interval busy_cpus=3 ticks=300 observed=300 period_ticks=[1-9][0-9]* min_ticks=[0-9]+ max_ticks=[0-9]+ mean_ticks=[0-9]+ stddev_ticks=[0-9]+ spread_ticks=[0-9]+ late_count=[0-9]+ off_count=[0-9]+ missing=false pass=true' "$log"; then
+    echo "error: busy timer interval selftest did not report passing statistics" >&2
+    exit 1
+fi
+
+ipi_lines="$(grep -cE '^selftest: ipi target=[0-9]+ latency_ticks=[0-9]+ latency_us=[0-9]+ pass=true$' "$log" || true)"
+if [[ "$ipi_lines" -ne 3 ]]; then
+    echo "error: expected three passing IPI latency lines, found $ipi_lines" >&2
+    exit 1
+fi
+
+if ! grep -qE '^selftest: scheduler preemptions=[1-9][0-9]* promotions=[0-9]+ migrations=[0-9]+ small_placements=[1-9][0-9]* tickless_idle=[1-9][0-9]* pass=true$' "$log"; then
+    echo "error: scheduler selftest did not report preemption and tickless idle" >&2
+    exit 1
+fi
+
+if ! grep -qE '^selftest: placement online=4 small_cpus=4 high_cpus=4 min_capacity=[1-9][0-9]* max_capacity=[1-9][0-9]* placed_small=true promoted=false pass=true$' "$log"; then
+    echo "error: placement selftest did not report small-CPU placement" >&2
     exit 1
 fi
 

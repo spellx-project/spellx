@@ -845,3 +845,85 @@ fn framebuffer_console_clips_tiny_geometry() {
     console.write_bytes(b"hello\nworld").expect("clip output");
     assert_eq!(fake.read_u32(0), Some(0));
 }
+
+#[test]
+fn cpu_topology_parses_a30s_eight_core_capacity_fallback() {
+    let mut builder = DtbBuilder::new();
+    builder.begin_node("");
+    builder.prop("#address-cells", &cells(&[2]));
+    builder.prop("#size-cells", &cells(&[2]));
+    builder.begin_node("cpus");
+    builder.prop("#address-cells", &cells(&[1]));
+    builder.prop("#size-cells", &cells(&[0]));
+    builder.begin_node("cpu-map");
+    builder.begin_node("cluster0");
+    for index in 0..6u32 {
+        let core = ["core0", "core1", "core2", "core3", "core4", "core5"]
+            .get(index as usize)
+            .copied()
+            .unwrap_or("core0");
+        builder.begin_node(core);
+        builder.prop("cpu", &cells(&[0x10 + index]));
+        builder.end_node();
+    }
+    builder.end_node();
+    builder.begin_node("cluster1");
+    for index in 0..2u32 {
+        let core = ["core0", "core1"]
+            .get(index as usize)
+            .copied()
+            .unwrap_or("core0");
+        builder.begin_node(core);
+        builder.prop("cpu", &cells(&[0x16 + index]));
+        builder.end_node();
+    }
+    builder.end_node();
+    builder.end_node();
+    for (index, address) in [0x100u32, 0x101, 0x102, 0x103, 0x200, 0x201]
+        .into_iter()
+        .enumerate()
+    {
+        builder.begin_node(&alloc::format!("cpu@{address:x}"));
+        builder.prop("device_type", &strings(&["cpu"]));
+        builder.prop("compatible", &strings(&["arm,cortex-a53"]));
+        builder.prop("reg", &cells(&[address]));
+        builder.prop("enable-method", &strings(&["psci"]));
+        builder.prop("phandle", &cells(&[0x10 + index as u32]));
+        builder.end_node();
+    }
+    for (index, address) in [0u32, 1].into_iter().enumerate() {
+        builder.begin_node(&alloc::format!("cpu@{address:x}"));
+        builder.prop("device_type", &strings(&["cpu"]));
+        builder.prop("compatible", &strings(&["arm,cortex-a73"]));
+        builder.prop("reg", &cells(&[address]));
+        builder.prop("enable-method", &strings(&["psci"]));
+        builder.prop("phandle", &cells(&[0x16 + index as u32]));
+        builder.end_node();
+    }
+    builder.end_node();
+    builder.end_node();
+    builder.end();
+    let dtb = builder.finish();
+
+    let report = crate::cpu::init(&dtb).expect("A30s-like devicetree parses");
+    assert_eq!(report.count, 8);
+    assert_eq!(report.boot, 0);
+    assert_eq!(report.clusters, 2);
+    assert_eq!(report.with_capacity_property, 0);
+    assert_eq!(crate::cpu::hardware_id(0), 0x100);
+    assert_eq!(crate::cpu::hardware_id(5), 0x201);
+    assert_eq!(crate::cpu::hardware_id(6), 0);
+    assert_eq!(crate::cpu::hardware_id(7), 1);
+    for id in 0..6 {
+        assert_eq!(crate::cpu::kind(id), crate::cpu::CpuKind::CortexA53);
+        assert_eq!(crate::cpu::capacity(id), 400);
+        assert_eq!(crate::cpu::capacity_source(id).name(), "compatible");
+        assert_eq!(crate::cpu::cluster(id), 0);
+    }
+    for id in 6..8 {
+        assert_eq!(crate::cpu::kind(id), crate::cpu::CpuKind::CortexA73);
+        assert_eq!(crate::cpu::capacity(id), 1000);
+        assert_eq!(crate::cpu::capacity_source(id).name(), "compatible");
+        assert_eq!(crate::cpu::cluster(id), 1);
+    }
+}

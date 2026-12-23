@@ -28,6 +28,10 @@ const MAX_DEVICE_PAGES_BYTES: usize = 0x0400_0000;
 unsafe extern "C" {
     static __kernel_start: u8;
     static __kernel_end: u8;
+    #[cfg(target_arch = "riscv64")]
+    static __boot_text_start: u8;
+    #[cfg(target_arch = "riscv64")]
+    static __boot_text_end: u8;
     static __text_start: u8;
     static __text_end: u8;
     static __rodata_start: u8;
@@ -42,6 +46,8 @@ unsafe extern "C" {
     static __stack_top: u8;
     static __exception_stack_start: u8;
     static __exception_stack_top: u8;
+    #[cfg(target_arch = "aarch64")]
+    static __boot_l0_low: u8;
 }
 
 static MMU_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -285,6 +291,25 @@ fn build_riscv<const SVPBMT: bool>(
 fn map_kernel_sections<A: PageTableArch, S: TableStorage>(
     table: &mut PageTable<A, S>,
 ) -> Result<(), MmError> {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let start = symbol!(__boot_text_start)
+            .checked_sub(kernel_virt_offset())
+            .ok_or(MmError::InvalidKernelLayout)?;
+        let end = symbol!(__boot_text_end)
+            .checked_sub(kernel_virt_offset())
+            .ok_or(MmError::InvalidKernelLayout)?;
+        let boot_start = align_down(start);
+        let boot_end = align_up(end)?;
+        if boot_end > boot_start {
+            table.map_range(
+                boot_start,
+                boot_start,
+                boot_end - boot_start,
+                Mapping::ReadExecute,
+            )?;
+        }
+    }
     map_section::<A, S>(
         table,
         symbol!(__text_start),
@@ -355,9 +380,17 @@ fn kernel_virt_offset() -> usize {
     KERNEL_VIRT_OFFSET_RUNTIME.load(Ordering::Acquire)
 }
 
-#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 pub(crate) fn virtual_to_physical(virtual_address: usize) -> Option<usize> {
     virtual_address.checked_sub(kernel_virt_offset())
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+pub(crate) fn boot_low_root_physical() -> Option<usize> {
+    virtual_to_physical(core::ptr::addr_of!(__boot_l0_low) as usize)
 }
 
 fn map_direct_map<A: PageTableArch, S: TableStorage>(

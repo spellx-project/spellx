@@ -15,6 +15,7 @@ const GICC_CTLR: Register32<0x000> = Register32::new();
 const GICC_PMR: Register32<0x004> = Register32::new();
 const GICC_IAR: Register32<0x00c> = Register32::new();
 const GICC_EOIR: Register32<0x010> = Register32::new();
+const GICD_SGIR: usize = 0xf00;
 
 /// GICv2 GICD_CTLR forwarding enable. In the secure view this is EnableGrp0.
 /// The non-secure view aliases this bit to EnableGrp1, so writing only this
@@ -174,5 +175,24 @@ impl IrqController for GicV2 {
         let number = Self::valid_intid(number)?;
         GICC_EOIR.write(&self.cpu, number).map_err(mmio_error)?;
         Ok(())
+    }
+
+    fn init_cpu(&mut self) -> Result<(), IrqError> {
+        GICC_PMR.write(&self.cpu, 0xff).map_err(mmio_error)?;
+        GICC_CTLR.write(&self.cpu, 1).map_err(mmio_error)?;
+        Ok(())
+    }
+
+    fn send_ipi(&mut self, target_cpu: usize, number: u32) -> Result<(), IrqError> {
+        if target_cpu >= 8 || number >= 16 {
+            return Err(IrqError::InvalidNumber);
+        }
+        // GICv2 target list bits are wired to CPU interfaces by the SoC; the
+        // devicetree does not describe that mapping. Broadcast to every CPU so
+        // the target receives the SGI regardless of its CPU interface bit.
+        let target = 0xffu32 << 16;
+        self.distributor
+            .write32(GICD_SGIR, number | target)
+            .map_err(mmio_error)
     }
 }

@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Secondary CPU startup through PSCI CPU_ON and SBI HSM.
+
+use core::fmt;
+use core::mem::size_of;
+use core::time::Duration;
+
+use crate::cpu;
+use crate::spin::SpinLock;
+
+const START_TIMEOUT_MS: u64 = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmpError {
+    NoKernelRoot,
+    MissingStacks,
+    NoBootPageTable,
+    DeviceTree,
+    InvalidTarget,
+    AlreadyOnline,
+    Unsupported,
+    StartFailed,
+    Timeout,
+}
+
+impl fmt::Display for SmpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoKernelRoot => "kernel page tables are not active",
+            Self::MissingStacks => "secondary CPU stacks are unavailable",
+            Self::NoBootPageTable => "early identity page tables are unavailable",
+            Self::DeviceTree => "invalid devicetree",
+            Self::InvalidTarget => "invalid IPI target CPU",
+            Self::AlreadyOnline => "CPU is already online",
+            Self::Unsupported => "secondary CPU bring-up is not supported",
+            Self::StartFailed => "firmware rejected CPU startup",
+            Self::Timeout => "secondary CPU did not come online",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmpReport {
+    pub cpus: usize,
+    pub online: usize,
+    pub started: usize,
+    pub already_online: usize,
+    pub failed: usize,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SecondaryParams {
+    root_phys: usize,
+    low_root_phys: usize,
+    high_entry: usize,
+    stack_top: usize,
+    exception_stack_top: usize,
+    per_cpu: usize,
+    cpu_id: usize,
+}
+
+impl SecondaryParams {
+    const fn empty() -> Self {
+        Self {
+            root_phys: 0,
+            low_root_phys: 0,
+            high_entry: 0,
+            stack_top: 0,
+            exception_stack_top: 0,
+            per_cpu: 0,
+            cpu_id: 0,
+        }
+    }
+}
+
+static mut BOOT_PARAMS: [SecondaryParams; cpu::MAX_CPUS] =
+    [const { SecondaryParams::empty() }; cpu::MAX_CPUS];
+static SECONDARY_HOOK: SpinLock<Option<fn(usize) -> !>> = SpinLock::new(None);
+static STARTING: SpinLock<()> = SpinLock::new(());
+
+extern "C" {
+    fn spellx_secondary_entry();
+    fn spellx_secondary_resume();
+}
+
+pub fn set_secondary_hook(hook: fn(usize) -> !) {
+    *SECONDARY_HOOK.lock() = Some(hook);
+}
+
+fn params_pointer(id: usize) -> Option<*mut SecondaryParams> {
+    if id >= cpu::MAX_CPUS {
+        return None;
+    }
+    // SAFETY: the static parameter table is framework-owned and indexed below
+    // MAX_CPUS; the boot CPU writes one entry before starting that CPU.
+    Some(unsafe { (core::ptr::addr_of_mut!(BOOT_PARAMS) as *mut SecondaryParams).add(id) })
+}
+
+fn write_params(id: usize, params: SecondaryParams) -> Option<usize> {
+    let slot = params_pointer(id)?;
+    // SAFETY: `slot` points to the dedicated entry for CPU `id` in the static
+    // table; no other CPU writes this entry before the CPU starts.
+    unsafe {
+        core::ptr::write(slot, params);
+    }
+    crate::arch::flush_data_cache(slot as usize, size_of::<SecondaryParams>());
+    Some(slot as usize)
+}
+
+fn wait_online(id: usize) -> bool {
+    let frequency = crate::timer::Timer::frequency_hz();
+    let start = crate::arch::timer_counter();
+    let timeout = if frequency > 0 {
+        crate::timer::duration_to_ticks(frequency, Duration::from_millis(START_TIMEOUT_MS))
+    } else {
+        50_000_000
+    };
+    loop {
+        if cpu::is_online(id) {
+            return true;
+        }
+        if crate::arch::timer_counter().wrapping_sub(start) >= timeout {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn start_cpu(id: usize) -> Result<bool, SmpError> {
+    if cpu::is_online(id) {
+        return Ok(false);
+    }
+    let root_phys = crate::mm::kernel::kernel_root_physical().ok_or(SmpError::NoKernelRoot)?;
+    let entry_virtual = spellx_secondary_entry as *const () as usize;
+    let entry_physical =
+        crate::mm::kernel::virtual_to_physical(entry_virtual).ok_or(SmpError::DeviceTree)?;
+    let high_entry = spellx_secondary_resume as *const () as usize;
+    let stack_top = cpu::kernel_stack_top(id);
+    let exception_stack_top = cpu::exception_stack_top(id);
+    let per_cpu = cpu::per_cpu_pointer(id).ok_or(SmpError::MissingStacks)?;
+    if stack_top == 0 || exception_stack_top == 0 {
+        return Err(SmpError::MissingStacks);
+    }
+    let low_root_phys = {
+        #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+        {
+            crate::mm::kernel::boot_low_root_physical().ok_or(SmpError::NoBootPageTable)?
+        }
+        #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+        {
+            0
+        }
+    };
+    let params = SecondaryParams {
+        root_phys,
+        low_root_phys,
+        high_entry,
+        stack_top,
+        exception_stack_top,
+        per_cpu,
+        cpu_id: id,
+    };
+    let params_virtual = write_params(id, params).ok_or(SmpError::MissingStacks)?;
+    let params_physical =
+        crate::mm::kernel::virtual_to_physical(params_virtual).ok_or(SmpError::DeviceTree)?;
+    let hardware_id = cpu::hardware_id(id);
+    if hardware_id == usize::MAX {
+        return Err(SmpError::DeviceTree);
+    }
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        crate::psci::cpu_on(
+            hardware_id as u64,
+            entry_physical as u64,
+            params_physical as u64,
+        )
+        .map_err(|_| SmpError::StartFailed)?;
+    }
+    #[cfg(all(target_os = "none", target_arch = "riscv64"))]
+    {
+        crate::sbi::hart_start(
+            hardware_id as u64,
+            entry_physical as u64,
+            params_physical as u64,
+        )
+        .map_err(|_| SmpError::StartFailed)?;
+    }
+    #[cfg(not(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    )))]
+    {
+        return Err(SmpError::Unsupported);
+    }
+    if wait_online(id) {
+        Ok(true)
+    } else {
+        Err(SmpError::Timeout)
+    }
+}
+
+pub fn start_all() -> Result<SmpReport, SmpError> {
+    let _guard = STARTING.lock();
+    let boot = cpu::current_id();
+    cpu::mark_online(boot, true);
+    let count = cpu::count();
+    let mut report = SmpReport {
+        cpus: count,
+        online: 1,
+        started: 0,
+        already_online: 0,
+        failed: 0,
+    };
+    crate::ipi::init_cpu();
+    for id in 0..count {
+        if id == boot {
+            continue;
+        }
+        match start_cpu(id) {
+            Ok(true) => {
+                report.started += 1;
+                report.online += 1;
+            }
+            Ok(false) => {
+                report.already_online += 1;
+                report.online += 1;
+            }
+            Err(_) => {
+                report.failed += 1;
+            }
+        }
+    }
+    report.online = cpu::online_count();
+    Ok(report)
+}
+
+/// Sends one IPI to `target` and returns the round-trip acknowledgement in
+/// architected timer ticks.
+pub fn measure_ipi(target: usize) -> Result<u64, SmpError> {
+    if target >= cpu::count() || target == cpu::current_id() || !cpu::is_online(target) {
+        return Err(SmpError::InvalidTarget);
+    }
+    cpu::arm_ipi_probe(target);
+    let start = crate::arch::timer_counter();
+    if crate::ipi::send(target).is_err() {
+        cpu::clear_ipi_probe();
+        return Err(SmpError::StartFailed);
+    }
+    let frequency = crate::timer::Timer::frequency_hz();
+    let timeout = if frequency > 0 {
+        crate::timer::duration_to_ticks(frequency, Duration::from_millis(START_TIMEOUT_MS))
+    } else {
+        50_000_000
+    };
+    loop {
+        if let Some(ack) = cpu::ipi_probe_ack() {
+            cpu::clear_ipi_probe();
+            return Ok(ack.wrapping_sub(start));
+        }
+        if crate::arch::timer_counter().wrapping_sub(start) >= timeout {
+            cpu::clear_ipi_probe();
+            return Err(SmpError::Timeout);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn spellx_secondary_main(cpu_id: usize) -> ! {
+    cpu::bind_current(cpu_id);
+    crate::trap::init();
+    let _ = crate::irq::init_cpu();
+    crate::timer::init_cpu();
+    crate::ipi::init_cpu();
+    cpu::mark_online(cpu_id, true);
+    crate::arch::enable_interrupts();
+    let hook = *SECONDARY_HOOK.lock();
+    match hook {
+        Some(hook) => hook(cpu_id),
+        None => loop {
+            crate::arch::enable_interrupts();
+            crate::arch::wait_for_interrupt();
+        },
+    }
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+core::arch::global_asm!(include_str!("smp/aarch64.S"));
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+core::arch::global_asm!(include_str!("smp/riscv64.S"));

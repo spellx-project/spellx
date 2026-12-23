@@ -164,6 +164,7 @@ impl TrapFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserEvent {
     Syscall,
+    Interrupt,
     Fault,
 }
 
@@ -262,10 +263,18 @@ pub fn init() {
     }
     #[cfg(all(target_os = "none", target_arch = "riscv64"))]
     {
-        // SAFETY: the assembly routine installs stvec and initializes the
-        // exception stack scratch register.
-        unsafe {
-            spellx_install_vectors();
+        if crate::cpu::count() == 0 {
+            // SAFETY: before CPU init the boot exception stack is the only
+            // stack available and is installed directly into sscratch.
+            unsafe {
+                spellx_install_vectors_early();
+            }
+        } else {
+            // SAFETY: after CPU init tp points at the current per-CPU record;
+            // the routine installs stvec and that CPU's exception stack.
+            unsafe {
+                spellx_install_vectors();
+            }
         }
     }
 }
@@ -278,18 +287,26 @@ extern "C" {
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 extern "C" {
     fn spellx_install_vectors();
+    fn spellx_install_vectors_early();
 }
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[unsafe(no_mangle)]
 extern "C" fn spellx_exception_entry(frame: *mut TrapFrame, kind: usize) {
-    if kind == 1 || kind == 4 {
+    if kind == 1 {
         crate::irq::dispatch();
         return;
     }
     // SAFETY: the assembly vector routine passes a valid frame pointer into
     // the dedicated exception stack.
     let frame = unsafe { &mut *frame };
+    if kind == 4 {
+        crate::irq::dispatch();
+        if frame.is_user() {
+            dispatch_user_trap(frame, UserEvent::Interrupt);
+        }
+        return;
+    }
     if kind == 3 {
         handle_aarch64_lower_sync(frame);
         return;
@@ -323,19 +340,24 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
     let scause = riscv64::read_scause();
     let is_interrupt = scause >> 63 != 0;
     let code = scause & 0xfff;
-    if is_interrupt {
-        if code == 5 {
-            crate::timer::handle_timer_trap();
-            return;
-        }
-        if code == 9 {
-            crate::irq::dispatch();
-            return;
-        }
-    }
     // SAFETY: the assembly trap entry passes a valid frame pointer on the
     // dedicated exception stack.
     let frame = unsafe { &mut *frame };
+    if is_interrupt {
+        match code {
+            1 => {
+                riscv64::clear_software_interrupt();
+                crate::ipi::handle();
+            }
+            5 => crate::timer::handle_timer_trap(),
+            9 => crate::irq::dispatch(),
+            _ => {}
+        }
+        if frame.is_user() {
+            dispatch_user_trap(frame, UserEvent::Interrupt);
+        }
+        return;
+    }
     if frame.is_user() {
         if code == 8 {
             frame.advance_pc(4);

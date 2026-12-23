@@ -15,6 +15,7 @@ const GICR_WAKER: Register32<0x0014> = Register32::new();
 
 const GICD_MIN_LEN: usize = 0x10000;
 const GICR_MIN_LEN: usize = 0x20000;
+const REDISTRIBUTOR_STRIDE: usize = 0x20000;
 
 const GICD_CTLR_ARE_NS: u32 = 1 << 4;
 const GICD_CTLR_ENABLE_GRP1: u32 = 1 << 0;
@@ -43,6 +44,10 @@ pub struct GicV3 {
 }
 
 impl GicV3 {
+    fn current_rd_base() -> usize {
+        framework::cpu::current_id().saturating_mul(REDISTRIBUTOR_STRIDE)
+    }
+
     pub fn probe(resources: Resources) -> Result<Self, DriverError> {
         let distributor = resources.mmio.ok_or(DriverError::MissingMmio)?;
         let redistributor = resources.mmio2.ok_or(DriverError::MissingMmio2)?;
@@ -65,7 +70,7 @@ impl GicV3 {
 
         let waker = GICR_WAKER.read(&redistributor)?;
         GICR_WAKER.write(&redistributor, waker & !GICR_WAKER_PROCESSOR_SLEEP)?;
-        Self::wait_for_children_awake(&redistributor)?;
+        Self::wait_for_children_awake_at(&redistributor, 0)?;
 
         framework::gicv3::enable_cpu_interface().map_err(|_| DriverError::Device)?;
         Ok(Self {
@@ -74,9 +79,13 @@ impl GicV3 {
         })
     }
 
-    fn wait_for_rwp(distributor: &MmioRegion) -> Result<(), DriverError> {
+    fn wait_for_children_awake_at(
+        redistributor: &MmioRegion,
+        rd_base: usize,
+    ) -> Result<(), DriverError> {
+        let offset = rd_base.saturating_add(0x14);
         for _ in 0..PIN_TIMEOUT_ITERATIONS {
-            if GICD_CTLR.read(distributor)? & GICD_CTLR_RWP == 0 {
+            if redistributor.read32(offset)? & GICR_WAKER_CHILDREN_ASLEEP == 0 {
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -84,9 +93,9 @@ impl GicV3 {
         Err(DriverError::Device)
     }
 
-    fn wait_for_children_awake(redistributor: &MmioRegion) -> Result<(), DriverError> {
+    fn wait_for_rwp(distributor: &MmioRegion) -> Result<(), DriverError> {
         for _ in 0..PIN_TIMEOUT_ITERATIONS {
-            if GICR_WAKER.read(redistributor)? & GICR_WAKER_CHILDREN_ASLEEP == 0 {
+            if GICD_CTLR.read(distributor)? & GICD_CTLR_RWP == 0 {
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -190,12 +199,15 @@ impl IrqController for GicV3 {
                 .write32(router_upper, 0)
                 .map_err(mmio_error)?;
         } else {
-            let base = SGI_FRAME_BASE
-                .checked_add(ENABLE_WORD_BASE)
+            let rd_base = Self::current_rd_base();
+            let base = rd_base
+                .checked_add(SGI_FRAME_BASE)
+                .and_then(|base| base.checked_add(ENABLE_WORD_BASE))
                 .ok_or(IrqError::InvalidNumber)?;
             let (offset, mask) = Self::bank_word(base, number)?;
-            let group_base = SGI_FRAME_BASE
-                .checked_add(GROUP_WORD_BASE)
+            let group_base = rd_base
+                .checked_add(SGI_FRAME_BASE)
+                .and_then(|base| base.checked_add(GROUP_WORD_BASE))
                 .ok_or(IrqError::InvalidNumber)?;
             let (group_offset, group_mask) = Self::bank_word(group_base, number)?;
             let current = self.redistributor.read32(offset).map_err(mmio_error)?;
@@ -215,11 +227,13 @@ impl IrqController for GicV3 {
 
     fn disable(&mut self, number: u32) -> Result<(), IrqError> {
         let number = Self::valid_intid(number)?;
+        let rd_base = Self::current_rd_base();
         let base = if number >= FIRST_SPI {
             DISABLE_WORD_BASE
         } else {
-            SGI_FRAME_BASE
-                .checked_add(DISABLE_WORD_BASE)
+            rd_base
+                .checked_add(SGI_FRAME_BASE)
+                .and_then(|base| base.checked_add(DISABLE_WORD_BASE))
                 .ok_or(IrqError::InvalidNumber)?
         };
         let (offset, mask) = Self::bank_word(base, number)?;
@@ -241,8 +255,9 @@ impl IrqController for GicV3 {
                 .write8(offset, priority)
                 .map_err(mmio_error)?;
         } else {
-            let base = SGI_FRAME_BASE
-                .checked_add(PRIORITY_BYTE_BASE)
+            let base = Self::current_rd_base()
+                .checked_add(SGI_FRAME_BASE)
+                .and_then(|base| base.checked_add(PRIORITY_BYTE_BASE))
                 .ok_or(IrqError::InvalidNumber)?;
             let offset = Self::byte_offset(base, number)?;
             self.redistributor
@@ -259,5 +274,26 @@ impl IrqController for GicV3 {
     fn eoi(&mut self, number: u32) -> Result<(), IrqError> {
         let number = Self::valid_intid(number)?;
         framework::gicv3::eoi(number).map_err(|_| IrqError::Device)
+    }
+
+    fn init_cpu(&mut self) -> Result<(), IrqError> {
+        let rd_base = Self::current_rd_base();
+        let offset = rd_base.checked_add(0x14).ok_or(IrqError::InvalidNumber)?;
+        let waker = self.redistributor.read32(offset).map_err(mmio_error)?;
+        self.redistributor
+            .write32(offset, waker & !GICR_WAKER_PROCESSOR_SLEEP)
+            .map_err(mmio_error)?;
+        Self::wait_for_children_awake_at(&self.redistributor, rd_base)
+            .map_err(|_| IrqError::Device)?;
+        framework::gicv3::enable_cpu_interface().map_err(|_| IrqError::Device)?;
+        Ok(())
+    }
+
+    fn send_ipi(&mut self, target_cpu: usize, number: u32) -> Result<(), IrqError> {
+        if number >= 16 {
+            return Err(IrqError::InvalidNumber);
+        }
+        let affinity = framework::cpu::hardware_id(target_cpu) as u64;
+        framework::gicv3::send_sgi(affinity, number).map_err(|_| IrqError::Device)
     }
 }

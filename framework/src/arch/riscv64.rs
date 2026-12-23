@@ -206,12 +206,20 @@ pub fn clear_sum_mxr() {
 }
 
 pub fn enable_external_and_timer_interrupts() {
-    // sie: supervisor timer enable is bit 5 (STIE); supervisor external
-    // interrupt enable is bit 9 (SEIE).
-    let mask = (1usize << 5) | (1usize << 9);
-    // SAFETY: enabling S-mode timer and external interrupt sources.
+    // sie: supervisor software interrupt enable is bit 1 (SSIE); supervisor
+    // timer enable is bit 5 (STIE); supervisor external interrupt enable is
+    // bit 9 (SEIE).
+    let mask = (1usize << 1) | (1usize << 5) | (1usize << 9);
+    // SAFETY: enabling S-mode software, timer and external interrupt sources.
     unsafe {
         asm!("csrs sie, {}", in(reg) mask, options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn clear_software_interrupt() {
+    // SAFETY: clearing sip.SSIP acknowledges a supervisor software interrupt.
+    unsafe {
+        asm!("csrc sip, {}", in(reg) 1usize << 1, options(nomem, nostack, preserves_flags));
     }
 }
 

@@ -8,17 +8,22 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
+use crate::cpu::{self, MAX_CPUS};
 use crate::fdt::Fdt;
 use crate::spin::SpinLock;
 
 const MAX_TIMER_WAITERS: usize = 8;
 const INVALID_IRQ: u32 = u32::MAX;
+// Pass tolerance: an interval may be within one quarter of the programmed
+// period. A tick is counted as late when it exceeds the period by more than
+// one twentieth; missing ticks or any interval outside the tolerance fail.
+const INTERVAL_TOLERANCE_DIVISOR: u64 = 4;
+const LATE_TOLERANCE_DIVISOR: u64 = 20;
 
 static TIMER_IRQ: AtomicU32 = AtomicU32::new(INVALID_IRQ);
-static PROGRAMMED: AtomicU64 = AtomicU64::new(u64::MAX);
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
-static INTERRUPT_COUNT: AtomicU64 = AtomicU64::new(0);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+static TICK_HOOK: SpinLock<Option<fn(usize)>> = SpinLock::new(None);
 
 struct Waiter {
     active: AtomicBool,
@@ -36,7 +41,31 @@ impl Waiter {
     }
 }
 
-static WAITERS: [Waiter; MAX_TIMER_WAITERS] = [const { Waiter::new() }; MAX_TIMER_WAITERS];
+struct CpuTimer {
+    programmed: AtomicU64,
+    interrupt_count: AtomicU64,
+    tick_deadline: AtomicU64,
+    waiters: [Waiter; MAX_TIMER_WAITERS],
+    interval: SpinLock<IntervalState>,
+}
+
+impl CpuTimer {
+    const fn new() -> Self {
+        Self {
+            programmed: AtomicU64::new(u64::MAX),
+            interrupt_count: AtomicU64::new(0),
+            tick_deadline: AtomicU64::new(u64::MAX),
+            waiters: [const { Waiter::new() }; MAX_TIMER_WAITERS],
+            interval: SpinLock::new(IntervalState::new()),
+        }
+    }
+}
+
+static CPU_TIMERS: [CpuTimer; MAX_CPUS] = [const { CpuTimer::new() }; MAX_CPUS];
+
+fn cpu_timer(cpu: usize) -> Option<&'static CpuTimer> {
+    CPU_TIMERS.get(cpu)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimerIntervals {
@@ -46,7 +75,9 @@ pub struct TimerIntervals {
     pub min_ticks: u64,
     pub max_ticks: u64,
     pub mean_ticks: u64,
+    pub stddev_ticks: u64,
     pub spread_ticks: u64,
+    pub late_count: u32,
     pub off_count: u32,
     pub missing: bool,
     pub pass: bool,
@@ -61,7 +92,9 @@ impl TimerIntervals {
             min_ticks: 0,
             max_ticks: 0,
             mean_ticks: 0,
+            stddev_ticks: 0,
             spread_ticks: 0,
+            late_count: 0,
             off_count: 0,
             missing: false,
             pass: false,
@@ -77,6 +110,8 @@ struct IntervalStats {
     min_ticks: u64,
     max_ticks: u64,
     total_ticks: u64,
+    sum_squares: u128,
+    late_count: u32,
     off_count: u32,
     missing: bool,
 }
@@ -90,6 +125,8 @@ impl IntervalStats {
             min_ticks: 0,
             max_ticks: 0,
             total_ticks: 0,
+            sum_squares: 0,
+            late_count: 0,
             off_count: 0,
             missing: false,
         }
@@ -105,11 +142,18 @@ impl IntervalStats {
         }
         self.observed = self.observed.saturating_add(1);
         self.total_ticks = self.total_ticks.saturating_add(interval);
-        let tolerance = core::cmp::max(self.period_ticks / 2, 1);
+        self.sum_squares = self
+            .sum_squares
+            .saturating_add(u128::from(interval).saturating_mul(u128::from(interval)));
+        let tolerance = core::cmp::max(self.period_ticks / INTERVAL_TOLERANCE_DIVISOR, 1);
+        let late_tolerance = core::cmp::max(self.period_ticks / LATE_TOLERANCE_DIVISOR, 1);
         let low = self.period_ticks.saturating_sub(tolerance);
         let high = self.period_ticks.saturating_add(tolerance);
         if interval < low || interval > high {
             self.off_count = self.off_count.saturating_add(1);
+        }
+        if interval > self.period_ticks.saturating_add(late_tolerance) {
+            self.late_count = self.late_count.saturating_add(1);
         }
         if missing {
             self.missing = true;
@@ -121,6 +165,16 @@ impl IntervalStats {
             0
         } else {
             self.total_ticks / u64::from(self.observed)
+        };
+        let stddev_ticks = if self.observed == 0 {
+            0
+        } else {
+            let count = u128::from(self.observed);
+            let sum = u128::from(self.total_ticks);
+            let numerator = count
+                .saturating_mul(self.sum_squares)
+                .saturating_sub(sum.saturating_mul(sum));
+            integer_sqrt(numerator / count.saturating_mul(count))
         };
         let spread_ticks = if self.observed == 0 {
             0
@@ -135,12 +189,28 @@ impl IntervalStats {
             min_ticks: self.min_ticks,
             max_ticks: self.max_ticks,
             mean_ticks,
+            stddev_ticks,
             spread_ticks,
+            late_count: self.late_count,
             off_count: self.off_count,
             missing: self.missing,
             pass,
         }
     }
+}
+
+fn integer_sqrt(value: u128) -> u64 {
+    let mut low = 0u128;
+    let mut high = 1u128 << 64;
+    while low.saturating_add(1) < high {
+        let mid = (low + high) / 2;
+        if mid.saturating_mul(mid) <= value {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    low as u64
 }
 
 struct IntervalState {
@@ -168,8 +238,6 @@ impl IntervalState {
         }
     }
 }
-
-static INTERVAL: SpinLock<IntervalState> = SpinLock::new(IntervalState::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerError {
@@ -199,7 +267,21 @@ impl Timer {
     }
 
     pub fn interrupt_count() -> u64 {
-        INTERRUPT_COUNT.load(Ordering::Acquire)
+        CPU_TIMERS
+            .iter()
+            .map(|timer| timer.interrupt_count.load(Ordering::Acquire))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub fn interrupt_count_cpu(cpu: usize) -> u64 {
+        cpu_timer(cpu)
+            .map(|timer| timer.interrupt_count.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    /// Reports whether the per-CPU timer currently has a programmed deadline.
+    pub fn cpu_programmed(cpu: usize) -> bool {
+        cpu_timer(cpu).is_some_and(|timer| timer.programmed.load(Ordering::Acquire) != u64::MAX)
     }
 
     pub fn now() -> Duration {
@@ -211,6 +293,7 @@ impl Timer {
         Sleep {
             deadline: counter().saturating_add(ticks),
             slot: None,
+            cpu: cpu::current_id(),
         }
     }
 
@@ -252,15 +335,37 @@ fn validate_period(ticks: u32, frequency_hz: u64, period: Duration) -> Option<u6
     Some(period_ticks)
 }
 
-fn has_active_waiters() -> bool {
-    WAITERS
-        .iter()
-        .any(|waiter| waiter.active.load(Ordering::Acquire))
+fn has_active_waiters(cpu: usize) -> bool {
+    cpu_timer(cpu).is_some_and(|timer| {
+        timer
+            .waiters
+            .iter()
+            .any(|waiter| waiter.active.load(Ordering::Acquire))
+    })
 }
 
-fn interval_active() -> bool {
-    let state = INTERVAL.lock();
-    state.active
+fn interval_active(cpu: usize) -> bool {
+    cpu_timer(cpu).is_some_and(|timer| timer.interval.lock().active)
+}
+
+pub fn set_tick_hook(hook: fn(usize)) {
+    *TICK_HOOK.lock() = Some(hook);
+}
+
+/// Arms the scheduler time slice deadline on one CPU. `None` disarms it.
+pub fn set_tick_deadline(cpu: usize, deadline: Option<u64>) {
+    if let Some(timer) = cpu_timer(cpu) {
+        timer
+            .tick_deadline
+            .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+        reprogram_cpu(cpu);
+    }
+}
+
+pub fn clear_tick_deadline(cpu: usize) {
+    if let Some(timer) = cpu_timer(cpu) {
+        timer.tick_deadline.store(u64::MAX, Ordering::Release);
+    }
 }
 
 pub struct IntervalTest {
@@ -268,6 +373,7 @@ pub struct IntervalTest {
     period: Duration,
     started: bool,
     owner: u64,
+    cpu: usize,
     result: Option<TimerIntervals>,
 }
 
@@ -277,6 +383,7 @@ pub fn interval_test(ticks: u32, period: Duration) -> IntervalTest {
         period,
         started: false,
         owner: 0,
+        cpu: cpu::current_id(),
         result: None,
     }
 }
@@ -289,6 +396,12 @@ impl Future for IntervalTest {
         if let Some(result) = this.result {
             return Poll::Ready(result);
         }
+        let cpu = this.cpu;
+        let Some(timer) = cpu_timer(cpu) else {
+            let result = TimerIntervals::failed(this.ticks, 0);
+            this.result = Some(result);
+            return Poll::Ready(result);
+        };
         if !this.started {
             let frequency_hz = frequency();
             let period_ticks = validate_period(this.ticks, frequency_hz, this.period);
@@ -303,12 +416,12 @@ impl Future for IntervalTest {
                     return Poll::Ready(result);
                 }
             };
-            if has_active_waiters() {
+            if has_active_waiters(cpu) {
                 let result = TimerIntervals::failed(this.ticks, period_ticks);
                 this.result = Some(result);
                 return Poll::Ready(result);
             }
-            let mut state = INTERVAL.lock();
+            let mut state = timer.interval.lock();
             if state.owner != 0 || state.active || state.done {
                 drop(state);
                 let result = TimerIntervals::failed(this.ticks, period_ticks);
@@ -329,12 +442,12 @@ impl Future for IntervalTest {
             drop(state);
             this.started = true;
             this.owner = owner;
-            PROGRAMMED.store(scheduled, Ordering::Release);
+            timer.programmed.store(scheduled, Ordering::Release);
             crate::arch::timer_program(scheduled);
             return Poll::Pending;
         }
 
-        let mut state = INTERVAL.lock();
+        let mut state = timer.interval.lock();
         if state.owner != this.owner {
             drop(state);
             this.started = false;
@@ -367,9 +480,12 @@ impl Drop for IntervalTest {
         if !self.started {
             return;
         }
+        let Some(timer) = cpu_timer(self.cpu) else {
+            return;
+        };
         let mut disarm = false;
         {
-            let mut state = INTERVAL.lock();
+            let mut state = timer.interval.lock();
             if state.owner == self.owner {
                 state.active = false;
                 state.done = false;
@@ -380,7 +496,7 @@ impl Drop for IntervalTest {
             }
         }
         if disarm {
-            PROGRAMMED.store(u64::MAX, Ordering::Release);
+            timer.programmed.store(u64::MAX, Ordering::Release);
             crate::arch::timer_disable();
         }
     }
@@ -552,38 +668,59 @@ pub fn ticks_to_duration(ticks: u64, frequency: u64) -> Duration {
     Duration::new(seconds, subsec)
 }
 
+pub fn init_cpu() {
+    let cpu = cpu::current_id();
+    if let Some(timer) = cpu_timer(cpu) {
+        timer.programmed.store(u64::MAX, Ordering::Release);
+    }
+    crate::arch::timer_disable();
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        let irq = TIMER_IRQ.load(Ordering::Acquire);
+        if irq != INVALID_IRQ {
+            let _ = crate::irq::activate_number(irq);
+        }
+    }
+    #[cfg(all(target_os = "none", target_arch = "riscv64"))]
+    {
+        crate::arch::riscv64::enable_external_and_timer_interrupts();
+    }
+}
+
 pub struct Sleep {
     deadline: u64,
     slot: Option<usize>,
+    cpu: usize,
 }
 
 impl Future for Sleep {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let cpu = self.cpu;
         if counter() >= self.deadline {
-            release_slot(self.slot.take());
-            reprogram_next();
+            release_slot(cpu, self.slot.take());
+            reprogram_cpu(cpu);
             return Poll::Ready(());
         }
         if self.slot.is_none() {
-            self.slot = claim_slot(self.deadline);
+            self.slot = claim_slot(cpu, self.deadline);
         }
         let slot_index = match self.slot {
             Some(index) => index,
             None => return Poll::Pending,
         };
-        if let Some(slot) = WAITERS.get(slot_index) {
+        if let Some(slot) = cpu_timer(cpu).and_then(|timer| timer.waiters.get(slot_index)) {
             *slot.waker.lock() = Some(cx.waker().clone());
             if counter() >= self.deadline {
                 *slot.waker.lock() = None;
-                release_slot(Some(slot_index));
+                release_slot(cpu, Some(slot_index));
                 self.slot = None;
-                reprogram_next();
+                reprogram_cpu(cpu);
                 return Poll::Ready(());
             }
         }
-        reprogram_next();
+        reprogram_cpu(cpu);
         Poll::Pending
     }
 }
@@ -591,14 +728,15 @@ impl Future for Sleep {
 impl Drop for Sleep {
     fn drop(&mut self) {
         if let Some(index) = self.slot.take() {
-            release_slot(Some(index));
-            reprogram_next();
+            release_slot(self.cpu, Some(index));
+            reprogram_cpu(self.cpu);
         }
     }
 }
 
-fn claim_slot(deadline: u64) -> Option<usize> {
-    for (index, waiter) in WAITERS.iter().enumerate() {
+fn claim_slot(cpu: usize, deadline: u64) -> Option<usize> {
+    let timer = cpu_timer(cpu)?;
+    for (index, waiter) in timer.waiters.iter().enumerate() {
         if waiter
             .active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
@@ -611,22 +749,29 @@ fn claim_slot(deadline: u64) -> Option<usize> {
     None
 }
 
-fn release_slot(slot: Option<usize>) {
+fn release_slot(cpu: usize, slot: Option<usize>) {
     if let Some(index) = slot {
-        if let Some(waiter) = WAITERS.get(index) {
+        if let Some(waiter) = cpu_timer(cpu).and_then(|timer| timer.waiters.get(index)) {
             *waiter.waker.lock() = None;
             waiter.active.store(false, Ordering::Release);
         }
     }
 }
 
-fn reprogram_next() {
-    if interval_active() {
+fn reprogram_cpu(cpu: usize) {
+    let Some(timer) = cpu_timer(cpu) else {
+        return;
+    };
+    if interval_active(cpu) {
         return;
     }
     let now = counter();
     let mut earliest: Option<u64> = None;
-    for waiter in &WAITERS {
+    let tick = timer.tick_deadline.load(Ordering::Acquire);
+    if tick != u64::MAX && tick > now {
+        earliest = Some(tick);
+    }
+    for waiter in &timer.waiters {
         if waiter.active.load(Ordering::Acquire) {
             let deadline = waiter.deadline.load(Ordering::Acquire);
             // Already-expired waiters are woken and released by their task
@@ -643,13 +788,13 @@ fn reprogram_next() {
     }
     match earliest {
         Some(deadline) => {
-            let previous = PROGRAMMED.swap(deadline, Ordering::AcqRel);
+            let previous = timer.programmed.swap(deadline, Ordering::AcqRel);
             if previous != deadline {
                 crate::arch::timer_program(deadline);
             }
         }
         None => {
-            if PROGRAMMED.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
+            if timer.programmed.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
                 crate::arch::timer_disable();
             }
         }
@@ -659,7 +804,7 @@ fn reprogram_next() {
 pub(crate) fn handle_interrupt(number: u32) -> bool {
     let expected = TIMER_IRQ.load(Ordering::Acquire);
     if expected != INVALID_IRQ && number == expected {
-        timer_expired();
+        timer_expired(cpu::current_id());
         true
     } else {
         false
@@ -668,17 +813,20 @@ pub(crate) fn handle_interrupt(number: u32) -> bool {
 
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 pub(crate) fn handle_timer_trap() {
-    timer_expired();
+    timer_expired(cpu::current_id());
 }
 
-pub(crate) fn timer_expired() {
-    INTERRUPT_COUNT.fetch_add(1, Ordering::AcqRel);
+pub(crate) fn timer_expired(cpu: usize) {
+    let Some(timer) = cpu_timer(cpu) else {
+        return;
+    };
+    timer.interrupt_count.fetch_add(1, Ordering::AcqRel);
 
     let mut interval_next: Option<u64> = None;
     let mut interval_finished = false;
     let mut interval_waker: Option<Waker> = None;
     {
-        let mut state = INTERVAL.lock();
+        let mut state = timer.interval.lock();
         if state.active {
             let now = counter();
             let interval = now.wrapping_sub(state.last);
@@ -702,7 +850,7 @@ pub(crate) fn timer_expired() {
         }
     }
     if interval_finished {
-        PROGRAMMED.store(u64::MAX, Ordering::Release);
+        timer.programmed.store(u64::MAX, Ordering::Release);
         crate::arch::timer_disable();
         if let Some(waker) = interval_waker {
             waker.wake();
@@ -710,13 +858,13 @@ pub(crate) fn timer_expired() {
         return;
     }
     if let Some(next) = interval_next {
-        PROGRAMMED.store(next, Ordering::Release);
+        timer.programmed.store(next, Ordering::Release);
         crate::arch::timer_program(next);
         return;
     }
 
     let now = counter();
-    for waiter in &WAITERS {
+    for waiter in &timer.waiters {
         if waiter.active.load(Ordering::Acquire) && now >= waiter.deadline.load(Ordering::Acquire) {
             let waker = waiter.waker.lock().take();
             if let Some(waker) = waker {
@@ -724,9 +872,13 @@ pub(crate) fn timer_expired() {
             }
         }
     }
-    // Keep PROGRAMMED in sync so reprogram_next either disarms the expired
-    // timer or points it at the next future waiter.
-    reprogram_next();
+    let hook = *TICK_HOOK.lock();
+    if let Some(hook) = hook {
+        hook(cpu);
+    }
+    // Keep programmed in sync so reprogram either disarms the expired timer
+    // or points it at the next future waiter or slice deadline.
+    reprogram_cpu(cpu);
 }
 
 #[cfg(test)]
@@ -764,7 +916,9 @@ mod tests {
         assert_eq!(result.min_ticks, 999);
         assert_eq!(result.max_ticks, 1001);
         assert_eq!(result.mean_ticks, 1000);
+        assert_eq!(result.stddev_ticks, 0);
         assert_eq!(result.spread_ticks, 2);
+        assert_eq!(result.late_count, 0);
         assert_eq!(result.off_count, 0);
         assert!(!result.missing);
         assert!(result.pass);
@@ -781,9 +935,23 @@ mod tests {
         assert_eq!(result.min_ticks, 400);
         assert_eq!(result.max_ticks, 1600);
         assert_eq!(result.mean_ticks, 1000);
+        assert_eq!(result.stddev_ticks, 489);
         assert_eq!(result.spread_ticks, 1200);
+        assert_eq!(result.late_count, 1);
         assert_eq!(result.off_count, 2);
         assert!(!result.pass);
+    }
+
+    #[test]
+    fn interval_stats_records_late_ticks_within_tolerance() {
+        let mut stats = IntervalStats::new(4, 1000);
+        for interval in [1000, 1100, 900, 1100] {
+            stats.record(interval, false);
+        }
+        let result = stats.result();
+        assert_eq!(result.late_count, 2);
+        assert_eq!(result.off_count, 0);
+        assert!(result.pass);
     }
 
     #[test]

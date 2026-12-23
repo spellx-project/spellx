@@ -43,6 +43,30 @@
             riscv,isa = "rv64imac";
             status = "okay";
         };
+
+        cpu@1 {
+            device_type = "cpu";
+            reg = <1>;
+            compatible = "riscv";
+            riscv,isa = "rv64imac";
+            status = "okay";
+        };
+
+        cpu@2 {
+            device_type = "cpu";
+            reg = <2>;
+            compatible = "riscv";
+            riscv,isa = "rv64imac";
+            status = "okay";
+        };
+
+        cpu@3 {
+            device_type = "cpu";
+            reg = <3>;
+            compatible = "riscv";
+            riscv,isa = "rv64imac";
+            status = "okay";
+        };
     };
 
     soc {

@@ -54,7 +54,7 @@ restore_frame:
     csrw sstatus, t0
     ld ra, 8(sp)
     ld gp, 24(sp)
-    ld tp, 32(sp)
+    // tp stays the kernel per-CPU pointer and is not restored from the frame.
     ld t1, 48(sp)
     ld t2, 56(sp)
     ld s0, 64(sp)
@@ -83,15 +83,25 @@ restore_frame:
     ld t6, 248(sp)
     ld t0, 256(sp)
     csrw sscratch, t0
-    lla sp, __exception_stack_top
+    ld t0, 0(tp)
+    mv sp, t0
     csrrw sp, sscratch, sp
-    lla t0, __exception_stack_top
+    ld t0, 0(tp)
     addi t0, t0, -288
     ld t0, 40(t0)
     sret
 
 .global spellx_install_vectors
 spellx_install_vectors:
+    lla t0, spellx_vectors
+    csrw stvec, t0
+    ld t0, 0(tp)
+    csrw sscratch, t0
+    fence.i
+    ret
+
+.global spellx_install_vectors_early
+spellx_install_vectors_early:
     lla t0, spellx_vectors
     csrw stvec, t0
     lla t0, __exception_stack_top

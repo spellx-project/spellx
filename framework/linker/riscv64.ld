@@ -14,6 +14,7 @@ SECTIONS
     .boot.text : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
         __boot_text_start = .;
         KEEP(*(.text.boot))
+        KEEP(*(.text.smp))
         __boot_text_end = .;
     }
 

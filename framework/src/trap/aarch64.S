@@ -30,13 +30,17 @@ spellx_vectors:
     vector_entry lower_entry_error
     vector_entry lower_entry_error
 
+// Per-CPU layout: offset 0 exception stack top, 8 kernel context sp,
+// 16 trap scratch. TPIDR_EL1 holds the per-CPU pointer.
 .macro save_kernel_frame kind
     msr daifset, #0xf
     msr sp_el0, x0
-    mov x0, sp
-    msr tpidr_el1, x0
-    adrp x0, __exception_stack_top
-    add x0, x0, :lo12:__exception_stack_top
+    mrs x0, tpidr_el1
+    str x1, [x0, #16]
+    mov x1, sp
+    str x1, [x0, #8]
+    ldr x1, [x0, #16]
+    ldr x0, [x0, #0]
     mov sp, x0
     sub sp, sp, #272
     stp x1, x2, [sp, #8]
@@ -57,6 +61,7 @@ spellx_vectors:
     mrs x1, sp_el0
     str x1, [sp, #0]
     mrs x1, tpidr_el1
+    ldr x1, [x1, #8]
     str x1, [sp, #248]
     mrs x1, elr_el1
     str x1, [sp, #256]
@@ -114,49 +119,33 @@ lower_entry_error:
     save_lower_frame 5
 
 restore_frame:
-    ldr x1, [sp, #256]
-    msr elr_el1, x1
     ldr x1, [sp, #264]
     msr spsr_el1, x1
+    ldr x1, [sp, #256]
+    msr elr_el1, x1
     ldr x2, [sp, #264]
     and x2, x2, #0xf
     cbz x2, restore_user_frame
-    mov x2, sp
-    msr tpidr_el1, x2
-    ldr x2, [sp, #248]
-    mov sp, x2
-    mrs x2, tpidr_el1
-    ldr x0, [x2, #0]
-    ldr x1, [x2, #8]
-    ldr x3, [x2, #24]
-    ldr x4, [x2, #32]
-    ldr x5, [x2, #40]
-    ldr x6, [x2, #48]
-    ldr x7, [x2, #56]
-    ldr x8, [x2, #64]
-    ldr x9, [x2, #72]
-    ldr x10, [x2, #80]
-    ldr x11, [x2, #88]
-    ldr x12, [x2, #96]
-    ldr x13, [x2, #104]
-    ldr x14, [x2, #112]
-    ldr x15, [x2, #120]
-    ldr x16, [x2, #128]
-    ldr x17, [x2, #136]
-    ldr x18, [x2, #144]
-    ldr x19, [x2, #152]
-    ldr x20, [x2, #160]
-    ldr x21, [x2, #168]
-    ldr x22, [x2, #176]
-    ldr x23, [x2, #184]
-    ldr x24, [x2, #192]
-    ldr x25, [x2, #200]
-    ldr x26, [x2, #208]
-    ldr x27, [x2, #216]
-    ldr x28, [x2, #224]
-    ldr x29, [x2, #232]
-    ldr x30, [x2, #240]
-    ldr x2, [x2, #16]
+    mov x0, sp
+    ldr x1, [x0, #248]
+    mov sp, x1
+    ldp x2, x3, [x0, #16]
+    ldp x4, x5, [x0, #32]
+    ldp x6, x7, [x0, #48]
+    ldp x8, x9, [x0, #64]
+    ldp x10, x11, [x0, #80]
+    ldp x12, x13, [x0, #96]
+    ldp x14, x15, [x0, #112]
+    ldp x16, x17, [x0, #128]
+    ldp x18, x19, [x0, #144]
+    ldp x20, x21, [x0, #160]
+    ldp x22, x23, [x0, #176]
+    ldp x24, x25, [x0, #192]
+    ldp x26, x27, [x0, #208]
+    ldp x28, x29, [x0, #224]
+    ldr x30, [x0, #240]
+    ldr x1, [x0, #8]
+    ldr x0, [x0, #0]
     eret
 
 restore_user_frame:

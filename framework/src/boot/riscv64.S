@@ -7,6 +7,7 @@
 
 _start:
     mv s0, a1
+    mv s2, a0
     lla s1, _start
 
     lla sp, __boot_stack_top
@@ -18,6 +19,8 @@ _start:
     addi t0, t0, 8
     j 1b
 2:
+    lla t0, SPELLX_BOOT_HART_ID
+    sd s2, 0(t0)
     // Build a minimal Sv39 root with a 1 GiB identity gigapage at 0x80000000
     // and a 1 GiB high mapping for the kernel window.
     lla t0, __boot_root

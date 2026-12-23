@@ -157,6 +157,15 @@ pub fn controller_info() -> Option<ControllerInfo> {
     crate::arch::without_interrupts(|| CONTROLLER.lock().as_ref().map(|holder| holder.0.info()))
 }
 
+pub fn init_cpu() -> Result<(), IrqError> {
+    with_controller(|controller| controller.init_cpu())??;
+    Ok(())
+}
+
+pub fn send_ipi(target_cpu: usize, number: u32) -> Result<(), IrqError> {
+    with_controller(|controller| controller.send_ipi(target_cpu, number))?
+}
+
 #[cfg(test)]
 pub fn clear_controller() {
     crate::arch::without_interrupts(|| {
@@ -193,31 +202,35 @@ pub(crate) fn wake_irq(number: u32) {
 /// Claims and dispatches pending controller interrupts.
 pub(crate) fn dispatch() {
     for _ in 0..MAX_CLAIMS_PER_TRAP {
-        let claimed: Result<Option<u32>, IrqError> = crate::arch::without_interrupts(|| {
+        let claimed: Option<u32> = crate::arch::without_interrupts(|| {
             let mut guard = CONTROLLER.lock();
             let holder = match guard.as_mut() {
                 Some(holder) => holder,
-                None => return Ok(None),
+                None => return None,
             };
-            let controller = holder.0.as_mut();
-            match controller.claim() {
-                Ok(Some(number)) => {
-                    if crate::timer::handle_interrupt(number) {
-                        let _ = controller.eoi(number);
-                    } else {
-                        let _ = controller.disable(number);
-                        wake_irq(number);
-                        let _ = controller.eoi(number);
-                    }
-                    Ok(Some(number))
-                }
-                Ok(None) => Ok(None),
-                Err(_) => Ok(None),
+            match holder.0.as_mut().claim() {
+                Ok(Some(number)) => Some(number),
+                _ => None,
             }
         });
-        match claimed {
-            Ok(Some(_)) => continue,
-            _ => break,
+        let Some(number) = claimed else {
+            break;
+        };
+        if number == crate::ipi::IPI_NUMBER {
+            crate::ipi::handle();
+        } else if crate::timer::handle_interrupt(number) {
+        } else {
+            crate::arch::without_interrupts(|| {
+                if let Some(holder) = CONTROLLER.lock().as_mut() {
+                    let _ = holder.0.as_mut().disable(number);
+                }
+            });
+            wake_irq(number);
         }
+        crate::arch::without_interrupts(|| {
+            if let Some(holder) = CONTROLLER.lock().as_mut() {
+                let _ = holder.0.as_mut().eoi(number);
+            }
+        });
     }
 }

@@ -3,7 +3,9 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-const EARLY_CAPACITY: usize = 4096;
+use crate::spin::SpinLock;
+
+const EARLY_CAPACITY: usize = 12288;
 
 struct EarlyState {
     bytes: [u8; EARLY_CAPACITY],
@@ -23,6 +25,7 @@ static EARLY_LOG: EarlyLog = EarlyLog(UnsafeCell::new(EarlyState {
 }));
 
 static WRITER: AtomicUsize = AtomicUsize::new(0);
+static WRITE_LOCK: SpinLock<()> = SpinLock::new(());
 
 pub fn set_writer(writer: fn(&[u8])) {
     WRITER.store(writer as usize, Ordering::Release);
@@ -40,27 +43,30 @@ pub fn early_log() -> &'static [u8] {
 }
 
 pub fn write(bytes: &[u8]) {
-    // SAFETY: see the Sync justification on EarlyLog; the exclusive reference
-    // is limited to this call and no other writer is active.
-    let state = unsafe { &mut *EARLY_LOG.0.get() };
-    let remaining = EARLY_CAPACITY.saturating_sub(state.len);
-    let take = bytes.len().min(remaining);
-    if take > 0 {
-        let end = state.len.saturating_add(take);
-        if let (Some(target), Some(source)) =
-            (state.bytes.get_mut(state.len..end), bytes.get(..take))
-        {
-            target.copy_from_slice(source);
-            state.len = end;
+    crate::arch::without_interrupts(|| {
+        let _guard = WRITE_LOCK.lock();
+        // SAFETY: see the Sync justification on EarlyLog; the exclusive
+        // reference is limited to this call and no other writer is active.
+        let state = unsafe { &mut *EARLY_LOG.0.get() };
+        let remaining = EARLY_CAPACITY.saturating_sub(state.len);
+        let take = bytes.len().min(remaining);
+        if take > 0 {
+            let end = state.len.saturating_add(take);
+            if let (Some(target), Some(source)) =
+                (state.bytes.get_mut(state.len..end), bytes.get(..take))
+            {
+                target.copy_from_slice(source);
+                state.len = end;
+            }
         }
-    }
-    let _ = crate::pstore::write_console(bytes);
-    let raw = WRITER.load(Ordering::Acquire);
-    if raw == 0 {
-        return;
-    }
-    // SAFETY: only function pointers installed by `set_writer` are stored, and
-    // function pointer values survive the round-trip through `usize`.
-    let writer = unsafe { core::mem::transmute::<usize, fn(&[u8])>(raw) };
-    writer(bytes);
+        let _ = crate::pstore::write_console(bytes);
+        let raw = WRITER.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        // SAFETY: only function pointers installed by `set_writer` are stored,
+        // and function pointer values survive the round-trip through `usize`.
+        let writer = unsafe { core::mem::transmute::<usize, fn(&[u8])>(raw) };
+        writer(bytes);
+    });
 }

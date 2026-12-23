@@ -3,32 +3,55 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use framework::{DriverError, MmioError, MmioRegion, Register32, Resources};
+use framework::{DriverError, MmioError, MmioRegion, Resources};
 use irq::{ControllerInfo, InterruptSpecifier, IrqController, IrqError};
-
-const THRESHOLD_REGISTER: Register32<0x201000> = Register32::new();
-const CLAIM_REGISTER: Register32<0x201004> = Register32::new();
 
 const PRIORITY_BASE: usize = 0x0;
 const ENABLE_BASE: usize = 0x2000;
 const ENABLE_CONTEXT_STRIDE: usize = 0x80;
-const CONTEXT_ONE: usize = 1;
+const CONTEXT_BASE: usize = 0x200000;
+const CONTEXT_STRIDE: usize = 0x1000;
+const CONTEXTS_PER_HART: usize = 2;
 const MAX_SOURCE: u32 = 1023;
 const MIN_SOURCE: u32 = 1;
 
 pub struct Plic {
     mmio: MmioRegion,
+    context: usize,
 }
 
 impl Plic {
     pub fn probe(resources: Resources) -> Result<Self, DriverError> {
         let mmio = resources.mmio.ok_or(DriverError::MissingMmio)?;
-        THRESHOLD_REGISTER.validate(&mmio)?;
-        CLAIM_REGISTER.validate(&mmio)?;
-        // Context 1 is the supervisor hart in the standard two-context
-        // layout; accept every priority level by default.
-        THRESHOLD_REGISTER.write(&mmio, 0)?;
-        Ok(Self { mmio })
+        let context = Self::boot_context();
+        let threshold = Self::context_register(context, 0)?;
+        let claim = threshold.checked_add(4).ok_or(DriverError::MissingMmio)?;
+        let required = claim.checked_add(4).ok_or(DriverError::MissingMmio)?;
+        if mmio.len() < required {
+            return Err(DriverError::Mmio(MmioError::OutOfBounds));
+        }
+        // The QEMU virt PLIC exposes two contexts per hart (M and S); use the
+        // boot hart's S-mode context and accept every priority level.
+        mmio.write32(threshold, 0)?;
+        Ok(Self { mmio, context })
+    }
+
+    fn boot_context() -> usize {
+        let hart = framework::cpu::hardware_id(framework::cpu::boot());
+        let hart = if hart == usize::MAX { 0 } else { hart };
+        hart.saturating_mul(CONTEXTS_PER_HART).saturating_add(1)
+    }
+
+    fn context_register(context: usize, within: usize) -> Result<usize, DriverError> {
+        context
+            .checked_mul(CONTEXT_STRIDE)
+            .and_then(|offset| CONTEXT_BASE.checked_add(offset))
+            .and_then(|base| base.checked_add(within))
+            .ok_or(DriverError::MissingMmio)
+    }
+
+    fn claim_offset(&self) -> Result<usize, IrqError> {
+        Self::context_register(self.context, 4).map_err(|_| IrqError::Device)
     }
 
     fn valid_source(number: u32) -> Result<u32, IrqError> {
@@ -47,9 +70,10 @@ impl Plic {
             .ok_or(IrqError::InvalidNumber)
     }
 
-    fn enable_word(number: u32) -> Result<(usize, u32), IrqError> {
+    fn enable_word(&self, number: u32) -> Result<(usize, u32), IrqError> {
         let bank = usize::try_from(number / 32).map_err(|_| IrqError::InvalidNumber)?;
-        let context = CONTEXT_ONE
+        let context = self
+            .context
             .checked_mul(ENABLE_CONTEXT_STRIDE)
             .ok_or(IrqError::InvalidNumber)?;
         let offset = ENABLE_BASE
@@ -94,7 +118,7 @@ impl IrqController for Plic {
             // non-zero level when the caller has not configured one yet.
             self.mmio.write32(priority_offset, 1).map_err(mmio_error)?;
         }
-        let (offset, mask) = Self::enable_word(number)?;
+        let (offset, mask) = self.enable_word(number)?;
         let current = self.mmio.read32(offset).map_err(mmio_error)?;
         self.mmio
             .write32(offset, current | mask)
@@ -104,7 +128,7 @@ impl IrqController for Plic {
 
     fn disable(&mut self, number: u32) -> Result<(), IrqError> {
         let number = Self::valid_source(number)?;
-        let (offset, mask) = Self::enable_word(number)?;
+        let (offset, mask) = self.enable_word(number)?;
         let current = self.mmio.read32(offset).map_err(mmio_error)?;
         self.mmio
             .write32(offset, current & !mask)
@@ -122,7 +146,8 @@ impl IrqController for Plic {
     }
 
     fn claim(&mut self) -> Result<Option<u32>, IrqError> {
-        let number = CLAIM_REGISTER.read(&self.mmio).map_err(mmio_error)?;
+        let offset = self.claim_offset()?;
+        let number = self.mmio.read32(offset).map_err(mmio_error)?;
         if number == 0 {
             Ok(None)
         } else if number > MAX_SOURCE {
@@ -134,9 +159,8 @@ impl IrqController for Plic {
 
     fn eoi(&mut self, number: u32) -> Result<(), IrqError> {
         let number = Self::valid_source(number)?;
-        CLAIM_REGISTER
-            .write(&self.mmio, number)
-            .map_err(mmio_error)?;
+        let offset = self.claim_offset()?;
+        self.mmio.write32(offset, number).map_err(mmio_error)?;
         Ok(())
     }
 }

@@ -93,6 +93,16 @@ pub trait IrqController {
     fn claim(&mut self) -> Result<Option<u32>, IrqError>;
 
     fn eoi(&mut self, number: u32) -> Result<(), IrqError>;
+
+    /// Initialises the per-CPU part of the controller on the calling CPU.
+    fn init_cpu(&mut self) -> Result<(), IrqError> {
+        Ok(())
+    }
+
+    /// Sends a software interrupt to a linear CPU index.
+    fn send_ipi(&mut self, _target_cpu: usize, _number: u32) -> Result<(), IrqError> {
+        Err(IrqError::Unsupported)
+    }
 }
 
 #[cfg(test)]

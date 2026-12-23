@@ -145,6 +145,31 @@ mod imp {
         write_pmr(u64::from(mask));
         Ok(())
     }
+
+    pub fn send_sgi(affinity: u64, number: u32) -> Result<(), Gicv3Error> {
+        if number >= 16 {
+            return Err(Gicv3Error::Device);
+        }
+        let aff0 = affinity & 0xff;
+        let aff1 = (affinity >> 8) & 0xff;
+        let aff2 = (affinity >> 16) & 0xff;
+        let aff3 = (affinity >> 32) & 0xff;
+        if aff0 >= 16 {
+            return Err(Gicv3Error::Unsupported);
+        }
+        let value =
+            (1u64 << aff0) | (aff1 << 16) | (u64::from(number) << 24) | (aff2 << 32) | (aff3 << 48);
+        // SAFETY: ICC_SGI1R_EL1 is defined by GICv3 on AArch64; writing it
+        // sends the selected software interrupt to the target affinity.
+        unsafe {
+            core::arch::asm!(
+                "msr ICC_SGI1R_EL1, {}",
+                in(reg) value,
+                options(nostack, preserves_flags)
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
@@ -178,9 +203,13 @@ mod imp {
         let _ = mask;
         Ok(())
     }
+
+    pub fn send_sgi(_affinity: u64, _number: u32) -> Result<(), Gicv3Error> {
+        Ok(())
+    }
 }
 
-pub use imp::{claim, enable_cpu_interface, eoi, set_priority_mask};
+pub use imp::{claim, enable_cpu_interface, eoi, send_sgi, set_priority_mask};
 
 /// Deterministic CPU interface state for host tests.
 #[cfg(any(test, feature = "test-support"))]

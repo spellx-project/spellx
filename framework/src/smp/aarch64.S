@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+.section .text.smp, "ax"
+.balign 4
+.global spellx_secondary_entry
+.type spellx_secondary_entry, %function
+spellx_secondary_entry:
+    mov x19, x0
+    mov x0, #0x300000
+    msr cpacr_el1, x0
+    isb
+    ldr x20, [x19, #0]
+    ldr x21, [x19, #8]
+    ldr x22, [x19, #16]
+    ldr x23, [x19, #24]
+    ldr x25, [x19, #40]
+    ldr x26, [x19, #48]
+    ldr x0, =0x04ff
+    msr mair_el1, x0
+    ldr x0, =0x2b5103510
+    msr tcr_el1, x0
+    msr ttbr0_el1, x21
+    msr ttbr1_el1, x20
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    mrs x0, sctlr_el1
+    orr x0, x0, #0x1000
+    orr x0, x0, #0x4
+    orr x0, x0, #0x1
+    msr sctlr_el1, x0
+    isb
+    mov sp, x23
+    msr tpidr_el1, x25
+    mov x0, x26
+    br x22
+.ltorg
+
+.section .text
+.balign 4
+.global spellx_secondary_resume
+.type spellx_secondary_resume, %function
+spellx_secondary_resume:
+    msr ttbr0_el1, xzr
+    dsb ish
+    tlbi vmalle1
+    dsb ish
+    isb
+    bl spellx_secondary_main
+1:
+    wfi
+    b 1b

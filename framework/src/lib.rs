@@ -16,10 +16,12 @@ extern crate alloc;
 pub mod arch;
 pub mod boot;
 pub mod console;
+pub mod cpu;
 pub mod executor;
 pub mod fdt;
 pub mod framebuffer;
 pub mod gicv3;
+pub mod ipi;
 pub mod irq;
 pub mod log;
 pub mod mm;
@@ -32,6 +34,8 @@ pub mod pstore;
 pub mod resources;
 pub mod sbi;
 pub mod slab;
+#[cfg(target_os = "none")]
+pub mod smp;
 pub mod spin;
 pub mod stack;
 #[cfg(any(test, feature = "test-support"))]

@@ -195,6 +195,7 @@ el1_entry:
 
 .section .bss.boot, "aw", @nobits
 .balign 4096
+.global __boot_l0_low
 __boot_l0_low:
     .skip 4096
 __boot_l1_low:

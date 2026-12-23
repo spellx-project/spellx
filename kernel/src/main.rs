@@ -9,13 +9,13 @@ extern crate alloc;
 #[cfg(feature = "selftest")]
 use alloc::boxed::Box;
 use core::fmt::{self, Write};
-#[cfg(feature = "selftest")]
+#[cfg(any(feature = "selftest", feature = "a30s-probe", feature = "auto-reboot"))]
 use core::time::Duration;
 
 use framework::arch;
 use framework::executor;
 use framework::framebuffer::{FramebufferInfo, TextConsole};
-#[cfg(feature = "selftest")]
+#[cfg(any(feature = "selftest", feature = "a30s-probe", feature = "auto-reboot"))]
 use framework::timer::Timer;
 use serial::Serial;
 
@@ -91,6 +91,18 @@ fn print_platform(memory: &framework::mm::MemoryInfo) {
     ));
 }
 
+#[cfg(any(feature = "a30s-probe", feature = "auto-reboot"))]
+fn auto_reboot(prefix: &str) -> ! {
+    let seconds = board::AUTO_REBOOT_SECONDS;
+    print_args(format_args!("{prefix}: auto-reboot in {seconds}s\n"));
+    Timer::busy_wait(Duration::from_secs(seconds));
+    print_args(format_args!("{prefix}: resetting through PSCI\n"));
+    if let Err(error) = framework::psci::system_reset() {
+        print_args(format_args!("{prefix}: PSCI reset returned: {error}\n"));
+    }
+    arch::halt()
+}
+
 #[cfg(feature = "a30s-probe")]
 fn run_probe(context: &framework::BootContext) -> ! {
     let mut line = [0u8; 128];
@@ -112,13 +124,8 @@ fn run_probe(context: &framework::BootContext) -> ! {
         print_args(format_args!("probe: ramoops record failed: {error}\n"));
         arch::halt();
     }
-    print_args(format_args!(
-        "probe: ramoops record written; resetting through PSCI\n"
-    ));
-    if let Err(error) = framework::psci::system_reset() {
-        print_args(format_args!("probe: PSCI reset returned: {error}\n"));
-    }
-    arch::halt()
+    print_args(format_args!("probe: ramoops record written\n"));
+    auto_reboot("probe");
 }
 
 #[cfg(feature = "selftest")]
@@ -311,6 +318,10 @@ fn kmain(context: framework::BootContext) -> ! {
                 }
             }
 
+            #[cfg(feature = "auto-reboot")]
+            auto_reboot("boot");
+
+            #[cfg(not(feature = "auto-reboot"))]
             arch::halt()
         }
     }

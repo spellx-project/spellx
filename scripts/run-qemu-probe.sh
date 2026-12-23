@@ -11,7 +11,7 @@ if ! command -v "$qemu_bin" >/dev/null 2>&1; then
     exit 1
 fi
 
-cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
+SPELLX_AUTO_REBOOT_SECONDS=1 cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
     --target aarch64-unknown-none --bin spellx \
     --features qemu-virt-aarch64,a30s-probe
 
@@ -43,7 +43,9 @@ for expected in \
     "SpellX" \
     "probe: runtime_base=0x40000000 entry_el=" \
     "dtb_pointer=0x" \
-    "probe: ramoops record written; resetting through PSCI"; do
+    "probe: ramoops record written" \
+    "probe: auto-reboot in 1s" \
+    "probe: resetting through PSCI"; do
     if ! grep -qF -- "$expected" "$log"; then
         echo "error: expected probe output not found: $expected" >&2
         exit 1

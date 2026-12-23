@@ -38,6 +38,7 @@ driver-s3c2410 = ["dep:s3c2410-wdt"]
 selftest = []
 selftest-wx = []
 a30s-probe = []
+auto-reboot = []
 
 [build-dependencies]
 framework = { path = "../framework" }

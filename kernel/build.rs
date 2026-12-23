@@ -185,6 +185,7 @@ fn main() -> Result<(), io::Error> {
     let ramoops = ramoops_from_metadata(device_meta.ramoops.as_ref())?
         .or_else(|| RamoopsRegion::from_fdt(&fdt));
     let prefer_firmware_dtb = prefer_firmware_dtb(&fdt);
+    let auto_reboot_seconds = resolve_auto_reboot_seconds(device_meta.auto_reboot_seconds)?;
 
     let classes: BTreeMap<String, String> = drivers
         .iter()
@@ -200,6 +201,7 @@ fn main() -> Result<(), io::Error> {
         &reserved_memory,
         ramoops,
         prefer_firmware_dtb,
+        auto_reboot_seconds,
     );
     fs::write(path, generated)?;
 
@@ -246,6 +248,28 @@ fn select_board(target_arch: &str) -> Result<(&'static str, &'static str), io::E
             format!("unsupported target architecture: {other}"),
         )),
     }
+}
+
+const DEFAULT_AUTO_REBOOT_SECONDS: u64 = 5;
+const AUTO_REBOOT_SECONDS_ENV: &str = "SPELLX_AUTO_REBOOT_SECONDS";
+
+fn resolve_auto_reboot_seconds(declared: Option<u64>) -> Result<u64, io::Error> {
+    println!("cargo:rerun-if-env-changed={AUTO_REBOOT_SECONDS_ENV}");
+    if let Some(raw) = env::var_os(AUTO_REBOOT_SECONDS_ENV) {
+        let raw = raw.to_string_lossy();
+        let value = raw.parse::<u64>().map_err(|_| {
+            invalid_data(format!(
+                "{AUTO_REBOOT_SECONDS_ENV} must be a positive integer, got '{raw}'"
+            ))
+        })?;
+        if value == 0 {
+            return Err(invalid_data(format!(
+                "{AUTO_REBOOT_SECONDS_ENV} must be greater than zero"
+            )));
+        }
+        return Ok(value);
+    }
+    Ok(declared.unwrap_or(DEFAULT_AUTO_REBOOT_SECONDS))
 }
 
 fn select_kernel_phys_base(
@@ -640,6 +664,7 @@ fn generate_board(
     reserved_memory: &[MemoryRegion],
     ramoops: Option<RamoopsRegion>,
     prefer_firmware_dtb: bool,
+    auto_reboot_seconds: u64,
 ) -> String {
     let mut drivers: Vec<String> = Vec::new();
     for driver in compatibles.values() {
@@ -653,6 +678,10 @@ fn generate_board(
     out.push_str("// SPDX-License-Identifier: GPL-2.0-only\n\n");
     out.push_str("#[allow(dead_code)]\n");
     out.push_str("pub static DEVICETREE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/board.dtb\"));\n\n");
+    out.push_str("#[allow(dead_code)]\n");
+    out.push_str(&format!(
+        "pub const AUTO_REBOOT_SECONDS: u64 = {auto_reboot_seconds};\n\n"
+    ));
 
     out.push_str("pub static RESERVED_MEMORY: &[framework::MemoryRegion] = &[\n");
     for region in reserved_memory {

@@ -70,6 +70,27 @@ impl Timer {
             slot: None,
         }
     }
+
+    /// Busy-waits on the architected counter without requiring timer init or
+    /// interrupts. Returns immediately when the counter frequency is unknown.
+    pub fn busy_wait(duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let mut freq = frequency();
+        if freq == 0 {
+            freq = crate::arch::timer_frequency();
+        }
+        let ticks = duration_to_ticks(freq, duration);
+        if ticks == 0 {
+            return;
+        }
+        let start = counter();
+        // Wrapping subtraction keeps the comparison correct across counter wrap.
+        while counter().wrapping_sub(start) < ticks {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 pub fn init(dtb: &[u8]) -> Result<(), TimerError> {

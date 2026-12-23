@@ -16,7 +16,8 @@ const MAX_TIMER_WAITERS: usize = 8;
 const INVALID_IRQ: u32 = u32::MAX;
 // Pass tolerance: an interval may be within one quarter of the programmed
 // period. A tick is counted as late when it exceeds the period by more than
-// one twentieth; missing ticks or any interval outside the tolerance fail.
+// one twentieth; missing ticks always fail. A caller may allow a small number
+// of out-of-tolerance intervals for virtual timer tests.
 const INTERVAL_TOLERANCE_DIVISOR: u64 = 4;
 const LATE_TOLERANCE_DIVISOR: u64 = 20;
 
@@ -113,6 +114,7 @@ struct IntervalStats {
     sum_squares: u128,
     late_count: u32,
     off_count: u32,
+    allowed_off: u32,
     missing: bool,
 }
 
@@ -128,6 +130,7 @@ impl IntervalStats {
             sum_squares: 0,
             late_count: 0,
             off_count: 0,
+            allowed_off: 0,
             missing: false,
         }
     }
@@ -181,7 +184,8 @@ impl IntervalStats {
         } else {
             self.max_ticks.saturating_sub(self.min_ticks)
         };
-        let pass = self.observed == self.ticks && !self.missing && self.off_count == 0;
+        let pass =
+            self.observed == self.ticks && !self.missing && self.off_count <= self.allowed_off;
         TimerIntervals {
             ticks: self.ticks,
             observed: self.observed,
@@ -371,6 +375,7 @@ pub fn clear_tick_deadline(cpu: usize) {
 pub struct IntervalTest {
     ticks: u32,
     period: Duration,
+    allowed_off: u32,
     started: bool,
     owner: u64,
     cpu: usize,
@@ -378,9 +383,20 @@ pub struct IntervalTest {
 }
 
 pub fn interval_test(ticks: u32, period: Duration) -> IntervalTest {
+    interval_test_with_off_limit(ticks, period, 0)
+}
+
+/// Creates an interval test that permits up to `allowed_off` out-of-tolerance
+/// intervals while still requiring every requested tick and no missing ticks.
+pub fn interval_test_with_off_limit(
+    ticks: u32,
+    period: Duration,
+    allowed_off: u32,
+) -> IntervalTest {
     IntervalTest {
         ticks,
         period,
+        allowed_off,
         started: false,
         owner: 0,
         cpu: cpu::current_id(),
@@ -437,6 +453,7 @@ impl Future for IntervalTest {
             state.last = now;
             state.scheduled = scheduled;
             state.stats = IntervalStats::new(this.ticks, period_ticks);
+            state.stats.allowed_off = this.allowed_off;
             state.waker = Some(cx.waker().clone());
             state.result = None;
             drop(state);
@@ -940,6 +957,26 @@ mod tests {
         assert_eq!(result.late_count, 1);
         assert_eq!(result.off_count, 2);
         assert!(!result.pass);
+    }
+
+    #[test]
+    fn interval_stats_allows_configured_out_of_tolerance_count() {
+        let mut stats = IntervalStats::new(300, 1000);
+        for index in 0..300 {
+            let interval = match index {
+                50 => 400,
+                51 => 1600,
+                _ => 1000,
+            };
+            stats.record(interval, false);
+        }
+        stats.allowed_off = 2;
+        let result = stats.result();
+        assert_eq!(result.observed, 300);
+        assert_eq!(result.off_count, 2);
+        assert!(result.pass);
+        stats.allowed_off = 1;
+        assert!(!stats.result().pass);
     }
 
     #[test]

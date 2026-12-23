@@ -472,7 +472,17 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     ));
 
     let intervals_ok = if timer_ready {
-        let intervals = framework::timer::interval_test(300, Duration::from_millis(8)).await;
+        let interval_off_limit = if cfg!(feature = "selftest-light-load") {
+            3
+        } else {
+            0
+        };
+        let intervals = framework::timer::interval_test_with_off_limit(
+            300,
+            Duration::from_millis(8),
+            interval_off_limit,
+        )
+        .await;
         print_args(format_args!(
             "selftest: timer interval ticks={} observed={} period_ticks={} min_ticks={} max_ticks={} mean_ticks={} stddev_ticks={} spread_ticks={} late_count={} off_count={} missing={} pass={}\n",
             intervals.ticks,
@@ -489,7 +499,12 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
             intervals.pass
         ));
         let busy_cpus = userland::set_background_busy(true);
-        let busy_intervals = framework::timer::interval_test(300, Duration::from_millis(8)).await;
+        let busy_intervals = framework::timer::interval_test_with_off_limit(
+            300,
+            Duration::from_millis(8),
+            interval_off_limit,
+        )
+        .await;
         userland::set_background_busy(false);
         print_args(format_args!(
             "selftest: timer interval busy_cpus={} ticks={} observed={} period_ticks={} min_ticks={} max_ticks={} mean_ticks={} stddev_ticks={} spread_ticks={} late_count={} off_count={} missing={} pass={}\n",

@@ -666,6 +666,11 @@ pub(crate) fn memory_address(phys: usize) -> usize {
     }
 }
 
+/// Cleans data cache lines covering a physical memory range after mapping.
+pub fn flush_memory_range(phys: usize, len: usize) {
+    crate::arch::flush_data_cache(memory_address(phys), len);
+}
+
 pub(crate) fn device_address(phys: usize) -> usize {
     if MMU_ACTIVE.load(Ordering::Acquire) {
         DEVICE_MAP_BASE.wrapping_add(phys)

@@ -94,6 +94,46 @@ pub fn timer_disable() {
     }
 }
 
+/// Cleans and invalidates data cache lines covering `bytes`, then waits for
+/// completion. Firmware reset paths do not write back dirty lines, so ramoops
+/// records must reach memory before a PSCI or watchdog reset.
+pub fn flush_data_cache(address: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let ctr: u64;
+    // SAFETY: CTR_EL0 is a readable cache-type register.
+    unsafe {
+        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+    }
+    let line_size = 4usize << ((ctr >> 16) & 0xf);
+    if line_size == 0 {
+        return;
+    }
+    let end = address.saturating_add(len);
+    let mut current = address & !(line_size - 1);
+    while current < end {
+        // SAFETY: DC CIVAC cleans and invalidates the cache line containing
+        // the supplied mapped kernel address without changing memory contents.
+        unsafe {
+            asm!(
+                "dc civac, {}",
+                in(reg) current,
+                options(nostack, preserves_flags)
+            );
+        }
+        let next = current.saturating_add(line_size);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    // SAFETY: DSB SY completes the preceding cache maintenance before reset.
+    unsafe {
+        asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
 pub fn read_esr_el1() -> u64 {
     let value: u64;
     // SAFETY: ESR_EL1 is a readable exception syndrome register.

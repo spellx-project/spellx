@@ -15,5 +15,6 @@ pub use paging::{
 
 #[cfg(target_os = "none")]
 pub use kernel::{
-    protections, selftest_write_text, virtual_page_mapped, MemoryInfo, MmError, Protections,
+    flush_memory_range, protections, selftest_write_text, virtual_page_mapped, MemoryInfo, MmError,
+    Protections,
 };

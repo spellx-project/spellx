@@ -138,6 +138,8 @@ impl RamoopsRegion {
             offset = offset.checked_add(1).ok_or(PstoreError::InvalidRegion)?;
         }
 
+        #[cfg(target_os = "none")]
+        crate::mm::kernel::flush_memory_range(self.base, self.record_size);
         Ok(())
     }
 

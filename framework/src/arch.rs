@@ -234,3 +234,16 @@ pub fn timer_use_sbi() -> bool {
         false
     }
 }
+
+/// Cleans data cache lines for a mapped virtual range. No-op off bare metal
+/// and on architectures where firmware handles cache coherency.
+pub fn flush_data_cache(address: usize, len: usize) {
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        platform::flush_data_cache(address, len);
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+    {
+        let _ = (address, len);
+    }
+}

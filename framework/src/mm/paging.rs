@@ -336,7 +336,7 @@ impl<const SVPBMT: bool> PageTableArch for RiscV<SVPBMT> {
                     None
                 }
             }
-            2 => {
+            2 if SVPBMT => {
                 // Without Svpbmt a device mapping is semantically identical to
                 // a normal read/write mapping and decodes as such.
                 if read && write && !execute && accessed && dirty {
@@ -872,6 +872,66 @@ mod tests {
     #[test]
     fn riscv_encodes_sections_with_svpbmt() {
         assert_riscv_case::<true>();
+    }
+
+    #[test]
+    fn riscv_svpbmt_device_leaf_uses_io_pbmt() {
+        let pa = 0x2000_0000;
+        let entry = RiscV::<true>::leaf_descriptor(pa, Mapping::Device);
+        assert_eq!((entry >> 61) & 0b11, 2);
+        assert_eq!((entry >> 10) & RiscV::<true>::PPN_MASK, (pa >> 12) as u64);
+        assert_eq!(entry & 0xff, 0xc7);
+        assert_eq!(RiscV::<true>::decode_mapping(entry), Some(Mapping::Device));
+        assert!(RiscV::<true>::leaf_writable(entry));
+        assert!(!RiscV::<true>::leaf_executable(entry));
+    }
+
+    #[test]
+    fn riscv_without_svpbmt_device_leaf_falls_back_to_normal_memory() {
+        let pa = 0x2000_0000;
+        let entry = RiscV::<false>::leaf_descriptor(pa, Mapping::Device);
+        assert_eq!((entry >> 61) & 0b11, 0);
+        assert_eq!((entry >> 10) & RiscV::<false>::PPN_MASK, (pa >> 12) as u64);
+        assert_eq!(entry & 0xff, 0xc7);
+        assert_eq!(
+            RiscV::<false>::decode_mapping(entry),
+            Some(Mapping::ReadWrite)
+        );
+        assert!(RiscV::<false>::leaf_writable(entry));
+        assert!(!RiscV::<false>::leaf_executable(entry));
+    }
+
+    #[test]
+    fn riscv_maps_whole_device_range_with_io_pbmt_or_fallback() {
+        const PAGES: usize = 16;
+        const LEN: usize = PAGES * PAGE_SIZE;
+
+        let mut svpbmt =
+            PageTable::<RiscV<true>, _>::new(MemoryStorage::new(64)).expect("root table");
+        svpbmt
+            .map_range(DEVICE_START, DEVICE_START, LEN, Mapping::Device)
+            .expect("maps svpbmt device window");
+        for page in 0..PAGES {
+            let va = DEVICE_START + page * PAGE_SIZE;
+            let entry = svpbmt.leaf_entry(va).expect("device leaf");
+            assert_eq!((entry >> 61) & 0b11, 2);
+            assert_eq!(RiscV::<true>::decode_mapping(entry), Some(Mapping::Device));
+        }
+
+        let mut fallback =
+            PageTable::<RiscV<false>, _>::new(MemoryStorage::new(64)).expect("root table");
+        fallback
+            .map_range(DEVICE_START, DEVICE_START, LEN, Mapping::Device)
+            .expect("maps fallback device window");
+        for page in 0..PAGES {
+            let va = DEVICE_START + page * PAGE_SIZE;
+            let entry = fallback.leaf_entry(va).expect("device leaf");
+            assert_eq!((entry >> 61) & 0b11, 0);
+            assert_eq!(
+                RiscV::<false>::decode_mapping(entry),
+                Some(Mapping::ReadWrite)
+            );
+        }
     }
 
     #[test]

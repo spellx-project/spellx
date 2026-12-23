@@ -139,6 +139,15 @@ pub fn read_current_el() -> u64 {
     (value >> 2) & 3
 }
 
+pub fn read_mpidr_el1() -> u64 {
+    let value: u64;
+    // SAFETY: MPIDR_EL1 is a readable CPU affinity register.
+    unsafe {
+        asm!("mrs {}, mpidr_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
 pub fn read_sctlr_el1() -> u64 {
     let value: u64;
     // SAFETY: SCTLR_EL1 is a readable control register.

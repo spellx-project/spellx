@@ -73,7 +73,9 @@ impl Timer {
 }
 
 pub fn init(dtb: &[u8]) -> Result<(), TimerError> {
-    let fdt = Fdt::parse(dtb).map_err(|_| TimerError::MissingDevicetree)?;
+    let mut fdt = Fdt::empty();
+    fdt.parse_into(dtb)
+        .map_err(|_| TimerError::MissingDevicetree)?;
     #[cfg(all(target_os = "none", target_arch = "riscv64"))]
     {
         init_riscv(&fdt)?;
@@ -94,12 +96,6 @@ pub fn init(dtb: &[u8]) -> Result<(), TimerError> {
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 fn init_aarch64(fdt: &Fdt<'_>) -> Result<(), TimerError> {
-    let frequency = crate::arch::timer_frequency();
-    if frequency == 0 {
-        return Err(TimerError::InvalidFrequency);
-    }
-    FREQUENCY.store(frequency, Ordering::Release);
-
     let mut timer_node = None;
     for node in fdt.nodes() {
         if node
@@ -111,6 +107,15 @@ fn init_aarch64(fdt: &Fdt<'_>) -> Result<(), TimerError> {
         }
     }
     let node = timer_node.ok_or(TimerError::MissingInterrupt)?;
+    let mut frequency = crate::arch::timer_frequency();
+    if frequency == 0 {
+        frequency = u64::from(node.u32_property("clock-frequency").unwrap_or(0));
+    }
+    if frequency == 0 {
+        return Err(TimerError::InvalidFrequency);
+    }
+    FREQUENCY.store(frequency, Ordering::Release);
+
     let interrupts = node
         .property("interrupts")
         .ok_or(TimerError::MissingInterrupt)?;

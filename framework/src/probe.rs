@@ -35,13 +35,11 @@ pub fn run<D>(
     log: &Buffer,
     mut sink: impl FnMut(D),
 ) -> Option<RequiredDeviceFailure> {
-    let fdt = match Fdt::parse(dtb) {
-        Ok(fdt) => fdt,
-        Err(error) => {
-            log.error(format_args!("fdt parse failed: {error}"));
-            return None;
-        }
-    };
+    let mut fdt = Fdt::empty();
+    if let Err(error) = fdt.parse_into(dtb) {
+        log.error(format_args!("fdt parse failed: {error}"));
+        return None;
+    }
 
     let mut first_required_failure = None;
     for entry in order {

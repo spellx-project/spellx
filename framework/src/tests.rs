@@ -31,7 +31,7 @@ impl DtbBuilder {
     }
 
     fn align(&mut self) {
-        while self.struct_block.len() % 4 != 0 {
+        while !self.struct_block.len().is_multiple_of(4) {
             self.struct_block.push(0);
         }
     }
@@ -535,7 +535,7 @@ fn required_console_failure_writes_probe_error_to_ramoops_record() {
     let text = core::str::from_utf8(log.as_bytes()).expect("utf8 log");
     assert!(text.contains("probe /uart@9000000: missing IRQ resource"));
 
-    let board = crate::pstore::RamoopsRegion::new(0x8400_0000, 0x1_0000, 0x4000);
+    let board = crate::pstore::RamoopsRegion::new(0x8400_0000, 0x1_0000, 0x4000, 0x4000);
     let region =
         crate::pstore::select_ramoops(Some(&dtb), Some(board)).expect("board fallback ramoops");
     assert_eq!(region, board);
@@ -596,4 +596,233 @@ fn probe_optional_failures_return_none() {
     ];
     let failure = probe::run(&dtb, &order, &table, &log, |_| {});
     assert_eq!(failure, None);
+}
+
+struct FramebufferSpec<'a> {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: &'a str,
+    base: u32,
+    len: u32,
+}
+
+impl FramebufferSpec<'static> {
+    fn a30s() -> Self {
+        Self {
+            width: 720,
+            height: 1560,
+            stride: 2880,
+            format: "a8r8g8b8",
+            base: 0xec00_0000,
+            len: 0x0044_8e00,
+        }
+    }
+}
+
+fn framebuffer_dtb(
+    spec: &FramebufferSpec<'_>,
+    with_chosen: bool,
+    with_framebuffer: bool,
+) -> Vec<u8> {
+    let mut builder = DtbBuilder::new();
+    builder.begin_node("");
+    builder.prop("#address-cells", &cells(&[2]));
+    builder.prop("#size-cells", &cells(&[1]));
+
+    if with_chosen {
+        builder.begin_node("aliases");
+        builder.prop("display0", &strings(&["/chosen/framebuffer@ec000000"]));
+        builder.end_node();
+
+        builder.begin_node("chosen");
+        builder.prop("#address-cells", &cells(&[2]));
+        builder.prop("#size-cells", &cells(&[1]));
+        builder.prop("stdout-path", &strings(&["display0"]));
+        if with_framebuffer {
+            builder.begin_node("framebuffer@ec000000");
+            builder.prop("compatible", &strings(&["simple-framebuffer"]));
+            builder.prop("reg", &cells(&[0, spec.base, spec.len]));
+            builder.prop("width", &cells(&[spec.width]));
+            builder.prop("height", &cells(&[spec.height]));
+            builder.prop("stride", &cells(&[spec.stride]));
+            builder.prop("format", &strings(&[spec.format]));
+            builder.end_node();
+        }
+        builder.end_node();
+    }
+
+    builder.end_node();
+    builder.end();
+    builder.finish()
+}
+
+#[test]
+fn framebuffer_parses_a30s_chosen_node() {
+    let dtb = framebuffer_dtb(&FramebufferSpec::a30s(), true, true);
+    let info =
+        crate::framebuffer::FramebufferInfo::from_dtb(&dtb).expect("A30s framebuffer node parses");
+    assert_eq!(info.base, 0xec00_0000);
+    assert_eq!(info.len, 0x0044_8e00);
+    assert_eq!(info.width, 720);
+    assert_eq!(info.height, 1560);
+    assert_eq!(info.stride, 2880);
+    assert_eq!(info.validate(), Ok(()));
+}
+
+#[test]
+fn framebuffer_reports_missing_chosen_and_framebuffer() {
+    let dtb = framebuffer_dtb(&FramebufferSpec::a30s(), false, false);
+    assert_eq!(
+        crate::framebuffer::FramebufferInfo::from_dtb(&dtb),
+        Err(crate::framebuffer::FramebufferError::MissingChosen)
+    );
+
+    let dtb = framebuffer_dtb(&FramebufferSpec::a30s(), true, false);
+    assert_eq!(
+        crate::framebuffer::FramebufferInfo::from_dtb(&dtb),
+        Err(crate::framebuffer::FramebufferError::MissingFramebuffer)
+    );
+}
+
+#[test]
+fn framebuffer_rejects_bad_format_geometry_and_bounds() {
+    let bad_format = framebuffer_dtb(
+        &FramebufferSpec {
+            format: "r5g6b5",
+            ..FramebufferSpec::a30s()
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        crate::framebuffer::FramebufferInfo::from_dtb(&bad_format),
+        Err(crate::framebuffer::FramebufferError::InvalidFormat)
+    );
+
+    let narrow_stride = framebuffer_dtb(
+        &FramebufferSpec {
+            stride: 2876,
+            ..FramebufferSpec::a30s()
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        crate::framebuffer::FramebufferInfo::from_dtb(&narrow_stride),
+        Err(crate::framebuffer::FramebufferError::InvalidGeometry)
+    );
+
+    let misaligned = framebuffer_dtb(
+        &FramebufferSpec {
+            base: 0xec00_0001,
+            ..FramebufferSpec::a30s()
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        crate::framebuffer::FramebufferInfo::from_dtb(&misaligned),
+        Err(crate::framebuffer::FramebufferError::InvalidGeometry)
+    );
+
+    let short_region = framebuffer_dtb(
+        &FramebufferSpec {
+            len: 0x1000,
+            ..FramebufferSpec::a30s()
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        crate::framebuffer::FramebufferInfo::from_dtb(&short_region),
+        Err(crate::framebuffer::FramebufferError::RegionTooSmall)
+    );
+
+    let zero_width = framebuffer_dtb(
+        &FramebufferSpec {
+            width: 0,
+            ..FramebufferSpec::a30s()
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        crate::framebuffer::FramebufferInfo::from_dtb(&zero_width),
+        Err(crate::framebuffer::FramebufferError::InvalidGeometry)
+    );
+}
+
+#[test]
+fn framebuffer_renders_glyph_pixels() {
+    let info = crate::framebuffer::FramebufferInfo {
+        base: 0,
+        len: 8 * 8 * 4,
+        width: 8,
+        height: 8,
+        stride: 32,
+    };
+    let (region, fake) = fake_mmio(info.len);
+    let mut console = crate::framebuffer::TextConsole::from_region(info, region)
+        .expect("valid framebuffer region");
+    console.clear().expect("clear framebuffer");
+    assert_eq!(fake.read_u32(0), Some(crate::framebuffer::BACKGROUND));
+
+    console.write_bytes(b"A").expect("render glyph A");
+    assert_eq!(fake.read_u32(0), Some(crate::framebuffer::BACKGROUND));
+    assert_eq!(fake.read_u32(2 * 4), Some(crate::framebuffer::FOREGROUND));
+    assert_eq!(fake.read_u32(32), Some(crate::framebuffer::BACKGROUND));
+    assert_eq!(fake.read_u32(32 + 4), Some(crate::framebuffer::FOREGROUND));
+    assert_eq!(fake.read_u32(5 * 4), Some(crate::framebuffer::BACKGROUND));
+}
+
+#[test]
+fn framebuffer_handles_newline_wrap_and_scroll() {
+    let info = crate::framebuffer::FramebufferInfo {
+        base: 0,
+        len: 8 * 16 * 4,
+        width: 8,
+        height: 16,
+        stride: 32,
+    };
+    let (region, fake) = fake_mmio(info.len);
+    let mut console = crate::framebuffer::TextConsole::from_region(info, region)
+        .expect("valid framebuffer region");
+    console.clear().expect("clear framebuffer");
+    console.write_bytes(b"AB").expect("write two rows");
+    assert_eq!(fake.read_u32(2 * 4), Some(crate::framebuffer::FOREGROUND));
+    assert_eq!(
+        fake.read_u32(8 * 32 + 2 * 4),
+        Some(crate::framebuffer::FOREGROUND)
+    );
+
+    console.write_bytes(b"C").expect("write after wrap");
+    assert_eq!(fake.read_u32(0), Some(crate::framebuffer::FOREGROUND));
+    assert_eq!(fake.read_u32(8 * 32), Some(crate::framebuffer::BACKGROUND));
+    assert_eq!(
+        fake.read_u32(8 * 32 + 4),
+        Some(crate::framebuffer::FOREGROUND)
+    );
+
+    core::fmt::Write::write_str(&mut console, "D").expect("fmt::Write adapter");
+    assert_eq!(
+        fake.read_u32(8 * 32 + 4),
+        Some(crate::framebuffer::FOREGROUND)
+    );
+}
+
+#[test]
+fn framebuffer_console_clips_tiny_geometry() {
+    let info = crate::framebuffer::FramebufferInfo {
+        base: 0,
+        len: 6 * 6 * 4,
+        width: 6,
+        height: 6,
+        stride: 24,
+    };
+    let (region, fake) = fake_mmio(info.len);
+    let mut console = crate::framebuffer::TextConsole::from_region(info, region)
+        .expect("valid framebuffer region");
+    console.write_bytes(b"hello\nworld").expect("clip output");
+    assert_eq!(fake.read_u32(0), Some(0));
 }

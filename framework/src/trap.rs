@@ -145,6 +145,8 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
 
 fn finish_fault(report: &FaultBuffer) {
     let bytes = report.as_bytes();
+    // The complete report, including the register dump, is persisted before
+    // it is written to the console as well.
     let _ = crate::pstore::write_error_record(bytes);
     crate::console::write(bytes);
     if !crate::console::has_writer() {
@@ -227,13 +229,12 @@ fn mode_aarch64(pstate: usize) -> &'static str {
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 fn report_data_abort(report: &mut FaultBuffer, reason: &str, address: u64, frame: &TrapFrame) {
-    report_line(
+    let _ = write_aarch64_data_abort_line(
         report,
-        &format_args!(
-            "fault: data abort ({reason}) at 0x{address:016x} pc=0x{:016x} mode={}",
-            frame.pc,
-            mode_aarch64(frame.pstate)
-        ),
+        reason,
+        address,
+        frame.pc,
+        mode_aarch64(frame.pstate),
     );
 }
 
@@ -269,21 +270,110 @@ fn report_error(report: &mut FaultBuffer, name: &str, address: u64, frame: &Trap
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 fn write_registers_aarch64(report: &mut FaultBuffer, frame: &TrapFrame) {
+    let _ = write_aarch64_registers(report, &frame.regs, frame.sp, frame.pc, frame.pstate);
+}
+
+#[cfg(any(all(target_os = "none", target_arch = "aarch64"), test))]
+pub(crate) fn write_aarch64_data_abort_line<W: Write>(
+    report: &mut W,
+    reason: &str,
+    address: u64,
+    pc: usize,
+    mode: &str,
+) -> fmt::Result {
+    writeln!(
+        report,
+        "fault: data abort ({reason}) at 0x{address:016x} pc=0x{pc:016x} mode={mode}"
+    )
+}
+
+#[cfg(any(all(target_os = "none", target_arch = "aarch64"), test))]
+pub(crate) fn write_aarch64_registers<W: Write>(
+    report: &mut W,
+    regs: &[usize; 31],
+    sp: usize,
+    pc: usize,
+    pstate: usize,
+) -> fmt::Result {
     for index in 0..31 {
-        if let Some(value) = frame.regs.get(index) {
-            let _ = write!(report, "x{index}=0x{value:016x}");
+        if let Some(value) = regs.get(index) {
+            write!(report, "x{index}=0x{value:016x}")?;
             if index % 4 == 3 {
-                let _ = report.write_str("\n");
+                report.write_str("\n")?;
             } else {
-                let _ = report.write_str(" ");
+                report.write_str(" ")?;
             }
         }
     }
-    let _ = writeln!(
+    writeln!(
         report,
         "sp=0x{:016x} pc=0x{:016x} pstate=0x{:016x}",
-        frame.sp, frame.pc, frame.pstate
-    );
+        sp, pc, pstate
+    )
+}
+
+#[cfg(any(all(target_os = "none", target_arch = "riscv64"), test))]
+pub(crate) fn write_riscv_exception_line<W: Write>(
+    report: &mut W,
+    code: u64,
+    stval: u64,
+    pc: usize,
+    page_reason: &str,
+) -> fmt::Result {
+    match code {
+        0 => writeln!(
+            report,
+            "fault: instruction address misaligned at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        1 => writeln!(
+            report,
+            "fault: instruction access fault at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        2 => writeln!(
+            report,
+            "fault: illegal instruction at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        3 => writeln!(
+            report,
+            "fault: breakpoint at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        4 => writeln!(
+            report,
+            "fault: load address misaligned at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        5 => writeln!(
+            report,
+            "fault: load access fault at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        6 => writeln!(
+            report,
+            "fault: store address misaligned at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        7 => writeln!(
+            report,
+            "fault: store access fault at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        8 => writeln!(
+            report,
+            "fault: environment call from S-mode at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        12 => writeln!(
+            report,
+            "fault: instruction page fault ({page_reason}) at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        13 => writeln!(
+            report,
+            "fault: load page fault ({page_reason}) at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        15 => writeln!(
+            report,
+            "fault: store page fault ({page_reason}) at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+        _ => writeln!(
+            report,
+            "fault: unexpected exception (code={code}) at 0x{stval:016x} pc=0x{pc:016x} mode=S"
+        ),
+    }
 }
 
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
@@ -299,77 +389,11 @@ fn report_riscv(report: &mut FaultBuffer, frame: &TrapFrame, scause: u64, stval:
             ),
         );
     } else {
-        match code {
-            0 => report_line(
-                report,
-                &format_args!(
-                    "fault: instruction abort (alignment) at 0x{stval:016x} pc=0x{:016x} mode=S",
-                    frame.pc
-                ),
-            ),
-            1 => report_line(
-                report,
-                &format_args!(
-                    "fault: instruction abort (access) at 0x{stval:016x} pc=0x{:016x} mode=S",
-                    frame.pc
-                ),
-            ),
-            2 => report_line(
-                report,
-                &format_args!(
-                    "fault: undefined instruction at 0x{stval:016x} pc=0x{:016x} mode=S",
-                    frame.pc
-                ),
-            ),
-            3 => report_line(
-                report,
-                &format_args!(
-                    "fault: breakpoint at 0x{stval:016x} pc=0x{:016x} mode=S",
-                    frame.pc
-                ),
-            ),
-            4 | 6 => report_line(
-                report,
-                &format_args!(
-                    "fault: data abort (alignment) at 0x{stval:016x} pc=0x{:016x} mode=S",
-                    frame.pc
-                ),
-            ),
-            5 | 7 => report_line(
-                report,
-                &format_args!(
-                    "fault: data abort (access) at 0x{stval:016x} pc=0x{:016x} mode=S",
-                    frame.pc
-                ),
-            ),
-            12 => {
-                let reason = riscv_page_reason(stval);
-                report_line(
-                    report,
-                    &format_args!(
-                        "fault: instruction abort ({reason}) at 0x{stval:016x} pc=0x{:016x} mode=S",
-                        frame.pc
-                    ),
-                );
-            }
-            13 | 15 => {
-                let reason = riscv_page_reason(stval);
-                report_line(
-                    report,
-                    &format_args!(
-                        "fault: data abort ({reason}) at 0x{stval:016x} pc=0x{:016x} mode=S",
-                        frame.pc
-                    ),
-                );
-            }
-            _ => report_line(
-                report,
-                &format_args!(
-                    "fault: unexpected exception (code={code}) at 0x{stval:016x} pc=0x{:016x} mode=S",
-                    frame.pc
-                ),
-            ),
-        }
+        let reason = match code {
+            12 | 13 | 15 => riscv_page_reason(stval),
+            _ => "",
+        };
+        let _ = write_riscv_exception_line(report, code, stval, frame.pc, reason);
     }
     for index in 1..32 {
         if let Some(value) = frame.regs.get(index) {
@@ -406,3 +430,72 @@ fn report_line(report: &mut FaultBuffer, line: &fmt::Arguments<'_>) {
 core::arch::global_asm!(include_str!("trap/aarch64.S"));
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 core::arch::global_asm!(include_str!("trap/riscv64.S"));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+
+    #[test]
+    fn riscv_fault_names_use_riscv_terminology() {
+        let cases = [
+            (
+                0,
+                "",
+                "fault: instruction address misaligned at 0x0000000000001234 pc=0x0000000000005678 mode=S\n",
+            ),
+            (
+                1,
+                "",
+                "fault: instruction access fault at 0x0000000000001234 pc=0x0000000000005678 mode=S\n",
+            ),
+            (
+                5,
+                "",
+                "fault: load access fault at 0x0000000000001234 pc=0x0000000000005678 mode=S\n",
+            ),
+            (
+                7,
+                "",
+                "fault: store access fault at 0x0000000000001234 pc=0x0000000000005678 mode=S\n",
+            ),
+            (
+                12,
+                "permission",
+                "fault: instruction page fault (permission) at 0x0000000000001234 pc=0x0000000000005678 mode=S\n",
+            ),
+            (
+                13,
+                "translation",
+                "fault: load page fault (translation) at 0x0000000000001234 pc=0x0000000000005678 mode=S\n",
+            ),
+            (
+                15,
+                "permission",
+                "fault: store page fault (permission) at 0x0000000000001234 pc=0x0000000000005678 mode=S\n",
+            ),
+        ];
+        for (code, reason, expected) in cases {
+            let mut line = String::new();
+            assert!(write_riscv_exception_line(&mut line, code, 0x1234, 0x5678, reason).is_ok());
+            assert_eq!(line, expected);
+        }
+    }
+
+    #[test]
+    fn aarch64_keeps_data_abort_name() {
+        let mut line = String::new();
+        assert!(write_aarch64_data_abort_line(
+            &mut line,
+            "permission",
+            0xffff_8000_4000_5000,
+            0xffff_8000_4001_6b08,
+            "EL1"
+        )
+        .is_ok());
+        assert_eq!(
+            line,
+            "fault: data abort (permission) at 0xffff800040005000 pc=0xffff800040016b08 mode=EL1\n"
+        );
+    }
+}

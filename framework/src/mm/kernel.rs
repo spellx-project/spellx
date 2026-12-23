@@ -12,26 +12,16 @@ use crate::mm::frame::{self, FrameError, FrameStats, FRAME_SIZE};
 use crate::mm::paging::{self, Mapping, PageTable, PageTableArch, PageTableError, TableStorage};
 
 #[cfg(target_arch = "aarch64")]
-pub const KERNEL_PHYS_BASE: usize = 0x4000_0000;
-#[cfg(target_arch = "aarch64")]
-pub const KERNEL_VIRT_BASE: usize = 0xffff_8000_4000_0000;
-#[cfg(target_arch = "aarch64")]
 pub const DIRECT_MAP_BASE: usize = 0xffff_8000_8000_0000;
 #[cfg(target_arch = "aarch64")]
 pub const DEVICE_MAP_BASE: usize = 0xffff_8010_0000_0000;
 
 #[cfg(target_arch = "riscv64")]
-pub const KERNEL_PHYS_BASE: usize = 0x8020_0000;
-#[cfg(target_arch = "riscv64")]
-pub const KERNEL_VIRT_BASE: usize = 0xffff_ffc0_8020_0000;
-#[cfg(target_arch = "riscv64")]
 pub const DIRECT_MAP_BASE: usize = 0xffff_ffc1_0000_0000;
 #[cfg(target_arch = "riscv64")]
 pub const DEVICE_MAP_BASE: usize = 0xffff_ffc2_0000_0000;
 
-pub const KERNEL_VIRT_OFFSET: usize = KERNEL_VIRT_BASE - KERNEL_PHYS_BASE;
-
-const MAX_RESERVED: usize = 32;
+const MAX_RESERVED: usize = 64;
 const MAX_DEVICE_REGIONS: usize = 64;
 const MAX_DEVICE_PAGES_BYTES: usize = 0x0400_0000;
 
@@ -52,6 +42,8 @@ unsafe extern "C" {
     static __stack_top: u8;
     static __exception_stack_start: u8;
     static __exception_stack_top: u8;
+    #[cfg(target_arch = "aarch64")]
+    static __kernel_virt_offset: u8;
 }
 
 static MMU_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -133,6 +125,9 @@ impl ReservedRanges {
         if len == 0 {
             return Ok(());
         }
+        if base.checked_add(len).is_none() {
+            return Err(MmError::InvalidKernelLayout);
+        }
         if self.len >= MAX_RESERVED {
             return Err(MmError::TooManyReservedRegions);
         }
@@ -186,11 +181,12 @@ pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
     if kernel_end <= kernel_start || kernel_start % FRAME_SIZE != 0 {
         return Err(MmError::InvalidKernelLayout);
     }
+    let virt_offset = kernel_virt_offset();
     let kernel_phys_start = kernel_start
-        .checked_sub(KERNEL_VIRT_OFFSET)
+        .checked_sub(virt_offset)
         .ok_or(MmError::InvalidKernelLayout)?;
     let kernel_phys_end = kernel_end
-        .checked_sub(KERNEL_VIRT_OFFSET)
+        .checked_sub(virt_offset)
         .ok_or(MmError::InvalidKernelLayout)?;
 
     let mut reserved = ReservedRanges::new();
@@ -331,10 +327,26 @@ fn map_section<A: PageTableArch, S: TableStorage>(
     let aligned_end = align_up(end)?;
     let len = aligned_end - start;
     let physical = start
-        .checked_sub(KERNEL_VIRT_OFFSET)
+        .checked_sub(kernel_virt_offset())
         .ok_or(MmError::InvalidKernelLayout)?;
     table.map_range(start, physical, len, mapping)?;
     Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+fn kernel_virt_offset() -> usize {
+    symbol!(__kernel_virt_offset)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn kernel_virt_offset() -> usize {
+    const KERNEL_VIRT_OFFSET: usize = 0xffff_ffc0_0000_0000;
+    KERNEL_VIRT_OFFSET
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+pub(crate) fn virtual_to_physical(virtual_address: usize) -> Option<usize> {
+    virtual_address.checked_sub(kernel_virt_offset())
 }
 
 fn map_direct_map<A: PageTableArch, S: TableStorage>(
@@ -380,10 +392,10 @@ fn map_devices<A: PageTableArch, S: TableStorage>(
     context: &BootContext,
 ) -> Result<(), MmError> {
     let dtb = context.devicetree();
-    let fdt = match Fdt::parse(dtb) {
-        Ok(fdt) => fdt,
-        Err(_) => return Ok(()),
-    };
+    let mut fdt = Fdt::empty();
+    if fdt.parse_into(dtb).is_err() {
+        return Ok(());
+    }
     let mut regions: [(usize, usize); MAX_DEVICE_REGIONS] = [(0, 0); MAX_DEVICE_REGIONS];
     let mut count = 0usize;
     for node in fdt.nodes() {
@@ -438,11 +450,25 @@ fn map_devices<A: PageTableArch, S: TableStorage>(
         }
     }
     for &(start, end) in &merged[..merged_index] {
-        let va = DEVICE_MAP_BASE
-            .checked_add(start)
-            .ok_or(MmError::InvalidKernelLayout)?;
-        table.map_range(va, start, end - start, Mapping::Device)?;
+        map_device_window::<A, S>(table, start, end)?;
     }
+    Ok(())
+}
+
+fn map_device_window<A: PageTableArch, S: TableStorage>(
+    table: &mut PageTable<A, S>,
+    start: usize,
+    end: usize,
+) -> Result<(), MmError> {
+    if end <= start {
+        return Ok(());
+    }
+    let va = DEVICE_MAP_BASE
+        .checked_add(start)
+        .ok_or(MmError::InvalidKernelLayout)?;
+    // On RISC-V the device mapping selects PBMT=IO when Svpbmt is advertised
+    // and falls back to normal non-executable read-write pages otherwise.
+    table.map_range(va, start, end - start, Mapping::Device)?;
     Ok(())
 }
 
@@ -704,10 +730,10 @@ fn walk_mapped<A: PageTableArch>(root: usize, address: usize) -> bool {
 
 #[cfg(target_arch = "riscv64")]
 fn detect_riscv_svpbmt(dtb: &[u8]) -> bool {
-    let fdt = match Fdt::parse(dtb) {
-        Ok(fdt) => fdt,
-        Err(_) => return false,
-    };
+    let mut fdt = Fdt::empty();
+    if fdt.parse_into(dtb).is_err() {
+        return false;
+    }
     for node in fdt.nodes() {
         for property in ["riscv,isa-extensions", "riscv,isa"] {
             if let Some(value) = node.property(property) {

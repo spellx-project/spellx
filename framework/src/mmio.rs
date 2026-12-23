@@ -257,7 +257,10 @@ pub struct Register32<const OFFSET: usize>;
 
 impl<const OFFSET: usize> Register32<OFFSET> {
     pub const fn new() -> Self {
-        assert!(OFFSET % 4 == 0, "Register32 offset must be 4-byte aligned");
+        assert!(
+            OFFSET.is_multiple_of(4),
+            "Register32 offset must be 4-byte aligned"
+        );
         Self
     }
 

@@ -18,6 +18,7 @@ pub mod boot;
 pub mod console;
 pub mod executor;
 pub mod fdt;
+pub mod framebuffer;
 pub mod gicv3;
 pub mod irq;
 pub mod log;
@@ -26,6 +27,7 @@ pub mod mmio;
 #[cfg(target_os = "none")]
 mod panic;
 pub mod probe;
+pub mod psci;
 pub mod pstore;
 pub mod resources;
 pub mod sbi;

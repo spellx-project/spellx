@@ -16,7 +16,7 @@ const FDT_END: u32 = 9;
 
 const HEADER_LEN: usize = 40;
 
-pub const MAX_NODES: usize = 64;
+pub const MAX_NODES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FdtError {
@@ -257,8 +257,46 @@ pub struct Fdt<'a> {
     node_count: usize,
 }
 
+const fn empty_node<'a>() -> Node<'a> {
+    Node {
+        struct_block: &[],
+        strings: &[],
+        name: "",
+        index: 0,
+        parent: None,
+        phandle: None,
+        props_start: 0,
+        props_end: 0,
+        addr_cells: 2,
+        size_cells: 1,
+        parent_addr_cells: 2,
+        parent_size_cells: 1,
+        mmio_base: None,
+        mmio_len: None,
+        irq_number: None,
+        interrupt_cells: [0; 4],
+        interrupt_cell_count: 0,
+    }
+}
+
 impl<'a> Fdt<'a> {
+    pub const fn empty() -> Self {
+        Self {
+            nodes: [empty_node(); MAX_NODES],
+            node_count: 0,
+        }
+    }
+
     pub fn parse(data: &'a [u8]) -> Result<Self, FdtError> {
+        let mut fdt = Self::empty();
+        fdt.parse_into(data)?;
+        Ok(fdt)
+    }
+
+    /// Parses `data` directly into this value so the node table is not copied
+    /// through several by-value return temporaries on the kernel stack.
+    pub fn parse_into(&mut self, data: &'a [u8]) -> Result<(), FdtError> {
+        self.node_count = 0;
         if data.len() < HEADER_LEN {
             return Err(FdtError::Truncated);
         }
@@ -274,7 +312,7 @@ impl<'a> Fdt<'a> {
         let size_strings = be32_at(data, 32).ok_or(FdtError::Truncated)? as usize;
         let size_struct = be32_at(data, 36).ok_or(FdtError::Truncated)? as usize;
 
-        if off_struct % 4 != 0 {
+        if !off_struct.is_multiple_of(4) {
             return Err(FdtError::InvalidOffset);
         }
         let struct_end = off_struct
@@ -292,26 +330,6 @@ impl<'a> Fdt<'a> {
         let struct_block = &data[off_struct..struct_end];
         let strings = &data[off_strings..strings_end];
 
-        let empty = Node {
-            struct_block: &[],
-            strings: &[],
-            name: "",
-            index: 0,
-            parent: None,
-            phandle: None,
-            props_start: 0,
-            props_end: 0,
-            addr_cells: 2,
-            size_cells: 1,
-            parent_addr_cells: 2,
-            parent_size_cells: 1,
-            mmio_base: None,
-            mmio_len: None,
-            irq_number: None,
-            interrupt_cells: [0; 4],
-            interrupt_cell_count: 0,
-        };
-        let mut nodes = [empty; MAX_NODES];
         let mut node_count = 0usize;
         let mut stack = [0usize; MAX_NODES];
         let mut depth = 0usize;
@@ -334,8 +352,8 @@ impl<'a> Fdt<'a> {
                         return Err(FdtError::TooManyNodes);
                     }
                     if let Some(parent) = depth.checked_sub(1).map(|slot| stack[slot]) {
-                        if nodes[parent].props_end == usize::MAX {
-                            nodes[parent].props_end = token_pos;
+                        if self.nodes[parent].props_end == usize::MAX {
+                            self.nodes[parent].props_end = token_pos;
                         }
                     }
                     let name_end = struct_block[pos..]
@@ -351,7 +369,7 @@ impl<'a> Fdt<'a> {
                     }
                     let parent = depth.checked_sub(1).map(|slot| stack[slot]);
                     let index = node_count;
-                    nodes[index] = Node {
+                    self.nodes[index] = Node {
                         struct_block,
                         strings,
                         name,
@@ -380,8 +398,8 @@ impl<'a> Fdt<'a> {
                     }
                     depth -= 1;
                     let index = stack[depth];
-                    if nodes[index].props_end == usize::MAX {
-                        nodes[index].props_end = token_pos;
+                    if self.nodes[index].props_end == usize::MAX {
+                        self.nodes[index].props_end = token_pos;
                     }
                 }
                 FDT_PROP => {
@@ -405,17 +423,17 @@ impl<'a> Fdt<'a> {
                     match name {
                         "phandle" | "linux,phandle" => {
                             if let Some(phandle) = be32_at(value, 0) {
-                                nodes[index].phandle = Some(phandle);
+                                self.nodes[index].phandle = Some(phandle);
                             }
                         }
                         "#address-cells" => {
                             if let Some(cells) = be32_at(value, 0) {
-                                nodes[index].addr_cells = cells;
+                                self.nodes[index].addr_cells = cells;
                             }
                         }
                         "#size-cells" => {
                             if let Some(cells) = be32_at(value, 0) {
-                                nodes[index].size_cells = cells;
+                                self.nodes[index].size_cells = cells;
                             }
                         }
                         _ => {}
@@ -440,11 +458,12 @@ impl<'a> Fdt<'a> {
         }
 
         for index in 0..node_count {
-            compute_mmio(&mut nodes[..node_count], index);
-            compute_irq(&mut nodes[..node_count], index);
+            compute_mmio(&mut self.nodes[..node_count], index);
+            compute_irq(&mut self.nodes[..node_count], index);
         }
 
-        Ok(Self { nodes, node_count })
+        self.node_count = node_count;
+        Ok(())
     }
 
     pub fn root(&self) -> Node<'a> {

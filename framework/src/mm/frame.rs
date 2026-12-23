@@ -8,7 +8,7 @@ use crate::spin::SpinLock;
 
 pub const FRAME_SIZE: usize = 4096;
 const MAX_REGIONS: usize = 32;
-const MAX_FRAMES: usize = 131_072;
+const MAX_FRAMES: usize = 1_048_576;
 const BITMAP_WORDS: usize = MAX_FRAMES / 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +69,9 @@ struct FrameState {
 }
 
 impl FrameState {
+    // The static initializer creates this state in const context; the host
+    // tests create one allocator per test on the test thread stack.
+    #[allow(clippy::large_unopt_stack_frames)]
     const fn new() -> Self {
         Self {
             regions: [Region::EMPTY; MAX_REGIONS],
@@ -101,6 +104,9 @@ pub struct FrameAllocator {
 pub static GLOBAL: FrameAllocator = FrameAllocator::new();
 
 impl FrameAllocator {
+    // The static initializer creates the allocator in const context; the host
+    // tests create one allocator per test on the test thread stack.
+    #[allow(clippy::large_unopt_stack_frames)]
     pub const fn new() -> Self {
         Self {
             state: SpinLock::new(FrameState::new()),

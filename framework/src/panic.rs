@@ -84,8 +84,10 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     crate::console::write(panic_text);
     crate::console::write(log_bytes);
 
+    let early = crate::console::early_log();
+    let record_log = if early.is_empty() { log_bytes } else { early };
     if let Some(region) = crate::pstore::current_ramoops() {
-        let _ = region.write_panic_record(panic_text, log_bytes);
+        let _ = region.write_panic_record(panic_text, record_log);
     }
 
     arch::halt()

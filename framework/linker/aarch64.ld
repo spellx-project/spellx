@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 KERNEL_PHYS_BASE = 0x40000000;
-KERNEL_VIRT_BASE = 0xffff800040000000;
 KERNEL_VIRT_OFFSET = 0xffff800000000000;
+KERNEL_VIRT_BASE = KERNEL_PHYS_BASE + KERNEL_VIRT_OFFSET;
 
 _start_physical = KERNEL_PHYS_BASE;
 ENTRY(_start_physical)
@@ -92,6 +92,7 @@ SECTIONS
 
     __kernel_start = KERNEL_VIRT_BASE;
     __kernel_end = .;
+    __kernel_image_size = __kernel_end - __kernel_start;
     __kernel_phys_start = KERNEL_PHYS_BASE;
     __kernel_virt_offset = KERNEL_VIRT_OFFSET;
 

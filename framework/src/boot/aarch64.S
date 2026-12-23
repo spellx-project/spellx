@@ -1,7 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 .section .text.boot, "ax"
+.global _start_physical
 .global _start
+
+// arm64 Linux Image header, layout from Linux arch/arm64/include/asm/image.h.
+// Bootloaders enter at the image start and execute the header branch, while
+// QEMU's ELF loader enters at the same symbol because the linker script points
+// ENTRY at the physical image base.
+_start_physical:
+    nop
+    b _start
+    .quad 0
+    .quad __kernel_image_size
+    .quad 0xa
+    .quad 0
+    .quad 0
+    .quad 0
+    .ascii "ARM\x64"
+    .long 0
 
 _start:
     mov x19, x0
@@ -53,17 +70,47 @@ el1_entry:
     add x2, x2, :lo12:__boot_l1_low
     orr x3, x2, #3
     str x3, [x1, #0]
-    ldr x3, =0x0040000040000701
-    str x3, [x2, #8]
+
+    // Identity map the first 4 GiB so early pstore writes and the firmware
+    // devicetree pointer stay reachable after the MMU is enabled and before
+    // the final page tables are installed.
+    ldr x10, =0x701
+    mov x7, #0
+    mov x8, #4
+4:
+    lsl x9, x7, #30
+    orr x9, x9, x10
+    lsl x11, x7, #3
+    add x12, x2, x11
+    str x9, [x12]
+    add x7, x7, #1
+    cmp x7, x8
+    b.lo 4b
+
+    // Both halves describe the same 1 GiB physical block that contains the
+    // kernel: L1 index is (phys_base >> 30) & 511 and the L0 index for the
+    // high half is (virt_base >> 39) & 511.
+    ldr x6, =__kernel_phys_start
+    lsr x7, x6, #30
+    and x7, x7, #511
+    lsl x8, x7, #3
+    lsr x9, x6, #30
+    lsl x9, x9, #30
+    orr x9, x9, x10
 
     adrp x4, __boot_l0_high
     add x4, x4, :lo12:__boot_l0_high
     adrp x5, __boot_l1_high
     add x5, x5, :lo12:__boot_l1_high
-    orr x6, x5, #3
-    str x6, [x4, #2048]
-    ldr x3, =0x0040000040000701
-    str x3, [x5, #8]
+    ldr x11, =__kernel_start
+    lsr x12, x11, #39
+    and x12, x12, #511
+    lsl x13, x12, #3
+    add x14, x4, x13
+    orr x15, x5, #3
+    str x15, [x14]
+    add x15, x5, x8
+    str x9, [x15]
 
     ldr x0, =0x04ff
     msr mair_el1, x0

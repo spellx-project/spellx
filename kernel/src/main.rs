@@ -276,28 +276,30 @@ fn run_probe(context: &framework::BootContext) -> ! {
             print_args(format_args!("probe: recovery reason failed: {error}\n"));
         }
     }
-    print_args(format_args!("probe: resetting through PSCI\n"));
-    if let Err(error) = framework::psci::system_reset() {
-        print_args(format_args!("probe: PSCI reset returned: {error}\n"));
-        #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
-        {
+    #[cfg(all(feature = "galaxy-a30s", feature = "a30s-probe"))]
+    {
+        print_args(format_args!("probe: resetting through PMU SWRESET\n"));
+        if let Err(error) = a30s_recovery::software_reset(context.devicetree()) {
+            print_args(format_args!("probe: PMU software reset failed: {error}\n"));
             if let Err(error) = a30s_recovery::write_twrp_pmsg(
-                b"probe: PSCI failed, requesting PMU reset\n",
+                b"probe: PMU reset failed, requesting PSCI reset\n",
                 framework::console::early_log(),
             ) {
                 print_args(format_args!(
                     "probe: TWRP pmsg fallback record failed: {error}\n"
                 ));
             }
-            if let Err(error) = a30s_recovery::set_recovery_reason(context.devicetree()) {
-                print_args(format_args!(
-                    "probe: fallback recovery reason failed: {error}\n"
-                ));
+            print_args(format_args!("probe: resetting through PSCI\n"));
+            if let Err(error) = framework::psci::system_reset() {
+                print_args(format_args!("probe: PSCI reset returned: {error}\n"));
             }
-            print_args(format_args!("probe: requesting PMU software reset\n"));
-            if let Err(error) = a30s_recovery::software_reset(context.devicetree()) {
-                print_args(format_args!("probe: PMU software reset failed: {error}\n"));
-            }
+        }
+    }
+    #[cfg(not(all(feature = "galaxy-a30s", feature = "a30s-probe")))]
+    {
+        print_args(format_args!("probe: resetting through PSCI\n"));
+        if let Err(error) = framework::psci::system_reset() {
+            print_args(format_args!("probe: PSCI reset returned: {error}\n"));
         }
     }
     arch::halt()

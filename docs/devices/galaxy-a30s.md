@@ -180,12 +180,11 @@ record reaches DRAM.
 
 The probe then prints `probe: auto-reboot in <seconds>s`, waits for
 `auto_reboot_seconds` from `devices/galaxy-a30s/device.toml` (currently 10
-seconds), prints `probe: delay complete` and `probe: resetting through PSCI`,
-and calls PSCI `SYSTEM_RESET`. If PSCI reset returns or is unavailable, the
-probe writes the recovery reason again, prints `probe: requesting PMU software
-reset`, and writes PMU `SWRESET` (`0x0400`) as the Samsung source does. If the
-wait, PSCI or PMU reset hangs, the armed watchdog resets the phone; the early
-recovery reason is intended to make that reset land in TWRP. Build the probe
+seconds), prints `probe: delay complete`, writes the recovery reason again and
+prints `probe: resetting through PMU SWRESET`. It then writes PMU `SWRESET`
+(`0x0400`) as the Samsung source does; if that fails it falls back to PSCI
+`SYSTEM_RESET`. If the wait or reset hangs, the armed watchdog resets the
+phone; the early recovery reason is intended to make that reset land in TWRP. Build the probe
 with `SPELLX_AUTO_REBOOT_SECONDS=<seconds>` to override the metadata delay for
 a local QEMU or image build; the QEMU probe script uses
 `SPELLX_AUTO_REBOOT_SECONDS=1`. If the SpellX ramoops record write fails, the
@@ -424,7 +423,7 @@ region lies inside `80000000-ba5fffff`, while `0xbd800000` falls in the hole
 The probe image writes one record containing `probe: runtime_base=0x...
 entry_el=... dtb_pointer=0x...`, writes a pmsg record for TWRP at
 `0x92404000`, arms the watchdog and recovery reason, waits, then requests
-PSCI reset with a PMU software-reset fallback. The A30s ramoops region and
+PMU software reset with a PSCI fallback. The A30s ramoops region and
 TWRP's pmsg region are inside System RAM according to the `/proc/iomem`
 evidence above. Cache lines are cleaned before reset, but retention across
 this phone's S-Boot reset path is still being tested on hardware; a power loss

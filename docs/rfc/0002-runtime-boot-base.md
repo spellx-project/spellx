@@ -61,10 +61,9 @@ available. The record includes the early boot log after that line. If the
 ramoops write fails, the probe prints the error and halts. Otherwise it prints
 `probe: auto-reboot in <seconds>s`, waits for `auto_reboot_seconds` from
 `device.toml` (default 5 seconds, overridden by `SPELLX_AUTO_REBOOT_SECONDS` at
-build time), prints `probe: delay complete` and `probe: resetting through
-PSCI`, and calls PSCI `SYSTEM_RESET`; if reset is unavailable or returns, it
-prints the failure, writes the Samsung recovery reason and requests a PMU
-`SWRESET` fallback, then halts. The delay uses `Timer::busy_wait` on the
+build time), prints `probe: delay complete` and `probe: resetting through PMU
+SWRESET`, and writes PMU `SWRESET` as Samsung `exynos-reboot.c` does; if that
+write fails it falls back to PSCI `SYSTEM_RESET` and halts. The delay uses `Timer::busy_wait` on the
 architected counter without timer init or interrupts. After final device
 mappings the probe also writes the Samsung recovery reason (`INFORM2`,
 `INFORM3` and `SYSIP_DAT0`) and arms the S3C2410 watchdog so a hang resets back

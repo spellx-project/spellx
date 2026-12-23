@@ -266,6 +266,23 @@ pub fn write_ttbr0_el1(value: u64) {
     }
 }
 
+/// Clears the user translation root while the kernel keeps running in TTBR1.
+pub fn clear_user_page_tables() {
+    // SAFETY: clearing TTBR0 removes only user mappings; the kernel and
+    // exception stacks live in TTBR1. The following barriers and TLBI make
+    // the cleared root effective before returning to the kernel.
+    unsafe {
+        asm!(
+            "msr ttbr0_el1, xzr",
+            options(nomem, nostack, preserves_flags)
+        );
+        asm!("dsb ish", options(nomem, nostack, preserves_flags));
+        asm!("tlbi vmalle1", options(nomem, nostack, preserves_flags));
+        asm!("dsb ish", options(nomem, nostack, preserves_flags));
+        asm!("isb", options(nomem, nostack, preserves_flags));
+    }
+}
+
 pub fn write_ttbr1_el1(value: u64) {
     // SAFETY: root table register write; caller issues barriers/TLBI.
     unsafe {

@@ -49,6 +49,18 @@ static ROOT_PHYSICAL: AtomicUsize = AtomicUsize::new(0);
 static PROTECTION_BITS: AtomicUsize = AtomicUsize::new(0);
 static KERNEL_VIRT_OFFSET_RUNTIME: AtomicUsize = AtomicUsize::new(0);
 
+pub fn kernel_root_physical() -> Option<usize> {
+    if !MMU_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let root = ROOT_PHYSICAL.load(Ordering::Acquire);
+    if root == 0 {
+        None
+    } else {
+        Some(root)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Protections {
     pub wxn: bool,

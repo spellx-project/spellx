@@ -354,6 +354,14 @@ impl Frame<'_> {
         // the direct map exposes the whole page as writable memory.
         unsafe { core::slice::from_raw_parts_mut(virt as *mut u8, FRAME_SIZE) }
     }
+
+    /// Consumes the frame without returning it to the allocator. The caller
+    /// becomes responsible for releasing it with [`FrameAllocator::free_range`].
+    pub fn leak(self) -> usize {
+        let addr = self.addr;
+        core::mem::forget(self);
+        addr
+    }
 }
 
 impl Drop for Frame<'_> {
@@ -403,6 +411,62 @@ impl FrameRange<'_> {
 impl Drop for FrameRange<'_> {
     fn drop(&mut self) {
         self.allocator.release_index(self.index, self.count);
+    }
+}
+
+/// A contiguous run of frames owned by a safe wrapper. The frames are
+/// returned to the global allocator on drop.
+pub struct FrameSpan {
+    base: usize,
+    pages: usize,
+}
+
+impl FrameSpan {
+    pub fn allocate(pages: usize) -> Option<Self> {
+        if pages == 0 {
+            return None;
+        }
+        let range = GLOBAL.allocate_contiguous(pages)?;
+        Some(Self {
+            base: range.leak(),
+            pages,
+        })
+    }
+
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages
+    }
+
+    pub fn len(&self) -> usize {
+        self.pages.saturating_mul(FRAME_SIZE)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pages == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        let virt = GLOBAL.virtual_address(self.base);
+        // SAFETY: this owned span maps validated zeroed physical frames through
+        // the direct map for the lifetime of the borrow.
+        unsafe { core::slice::from_raw_parts(virt as *const u8, self.len()) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        let virt = GLOBAL.virtual_address(self.base);
+        // SAFETY: `&mut self` proves exclusive ownership of the span; the
+        // direct map exposes the whole range as writable memory.
+        unsafe { core::slice::from_raw_parts_mut(virt as *mut u8, self.len()) }
+    }
+}
+
+impl Drop for FrameSpan {
+    fn drop(&mut self) {
+        let _ = GLOBAL.free_range(self.base, self.pages);
     }
 }
 

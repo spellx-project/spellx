@@ -15,7 +15,8 @@ const FAULT_BUFFER_CAPACITY: usize = 2048;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[repr(C)]
-struct TrapFrame {
+#[derive(Clone, Copy)]
+pub struct TrapFrame {
     regs: [usize; 31],
     sp: usize,
     pc: usize,
@@ -24,12 +25,191 @@ struct TrapFrame {
 
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 #[repr(C)]
-struct TrapFrame {
+#[derive(Clone, Copy)]
+pub struct TrapFrame {
     regs: [usize; 32],
     sp: usize,
     pc: usize,
     pstate: usize,
     padding: usize,
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+impl TrapFrame {
+    pub fn user(entry: usize, stack: usize, arg0: usize, arg1: usize) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut regs = [0usize; 31];
+            if let Some(slot) = regs.get_mut(0) {
+                *slot = arg0;
+            }
+            if let Some(slot) = regs.get_mut(1) {
+                *slot = arg1;
+            }
+            Self {
+                regs,
+                sp: stack,
+                pc: entry,
+                pstate: 0,
+            }
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let mut regs = [0usize; 32];
+            if let Some(slot) = regs.get_mut(2) {
+                *slot = stack;
+            }
+            if let Some(slot) = regs.get_mut(10) {
+                *slot = arg0;
+            }
+            if let Some(slot) = regs.get_mut(11) {
+                *slot = arg1;
+            }
+            Self {
+                regs,
+                sp: stack,
+                pc: entry,
+                // UPIE keeps user interrupts enabled across SRET; SPIE
+                // keeps S-mode interrupts enabled after trap entry.
+                pstate: (1 << 4) | (1 << 5),
+                padding: 0,
+            }
+        }
+    }
+
+    pub fn pc(&self) -> usize {
+        self.pc
+    }
+
+    pub fn set_pc(&mut self, pc: usize) {
+        self.pc = pc;
+    }
+
+    pub fn sp(&self) -> usize {
+        self.sp
+    }
+
+    pub fn advance_pc(&mut self, bytes: usize) {
+        self.pc = self.pc.saturating_add(bytes);
+    }
+
+    pub fn syscall_number(&self) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.regs.get(8).copied().unwrap_or(0)
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.regs.get(17).copied().unwrap_or(0)
+        }
+    }
+
+    pub fn syscall_args(&self) -> [usize; 6] {
+        let mut args = [0usize; 6];
+        #[cfg(target_arch = "aarch64")]
+        {
+            for (index, slot) in args.iter_mut().enumerate() {
+                *slot = self.regs.get(index).copied().unwrap_or(0);
+            }
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            for (index, slot) in args.iter_mut().enumerate() {
+                *slot = self.regs.get(10 + index).copied().unwrap_or(0);
+            }
+        }
+        args
+    }
+
+    pub fn set_result(&mut self, value: usize, extra: usize) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if let Some(slot) = self.regs.get_mut(0) {
+                *slot = value;
+            }
+            if let Some(slot) = self.regs.get_mut(1) {
+                *slot = extra;
+            }
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            if let Some(slot) = self.regs.get_mut(10) {
+                *slot = value;
+            }
+            if let Some(slot) = self.regs.get_mut(11) {
+                *slot = extra;
+            }
+        }
+    }
+
+    pub fn is_user(&self) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.pstate & 0xf == 0
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.pstate & (1 << 8) == 0
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserEvent {
+    Syscall,
+    Fault,
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserAction {
+    Resume,
+    Leave,
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub type UserTrapHandler = fn(&mut TrapFrame, UserEvent) -> UserAction;
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+static USER_HANDLER: crate::spin::SpinLock<Option<UserTrapHandler>> =
+    crate::spin::SpinLock::new(None);
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub fn set_user_trap_handler(handler: UserTrapHandler) {
+    *USER_HANDLER.lock() = Some(handler);
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+fn dispatch_user_trap(frame: &mut TrapFrame, event: UserEvent) {
+    let action = match *USER_HANDLER.lock() {
+        Some(handler) => handler(frame, event),
+        None => UserAction::Leave,
+    };
+    if event == UserEvent::Fault || action == UserAction::Leave {
+        crate::user::leave_user();
+    }
 }
 
 struct FaultBuffer {
@@ -103,13 +283,31 @@ extern "C" {
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[unsafe(no_mangle)]
 extern "C" fn spellx_exception_entry(frame: *mut TrapFrame, kind: usize) {
-    if kind == 1 {
+    if kind == 1 || kind == 4 {
         crate::irq::dispatch();
         return;
     }
     // SAFETY: the assembly vector routine passes a valid frame pointer into
     // the dedicated exception stack.
-    let frame = unsafe { &*frame };
+    let frame = unsafe { &mut *frame };
+    if kind == 3 {
+        handle_aarch64_lower_sync(frame);
+        return;
+    }
+    if kind == 5 {
+        let mut report = FaultBuffer::new();
+        let far = aarch64::read_far_el1();
+        report_line(
+            &mut report,
+            &format_args!(
+                "user fault: sError at 0x{far:016x} pc=0x{:016x} mode=EL0",
+                frame.pc
+            ),
+        );
+        crate::console::write(report.as_bytes());
+        dispatch_user_trap(frame, UserEvent::Fault);
+        return;
+    }
     let mut report = FaultBuffer::new();
     if kind == 2 {
         report_error(&mut report, "sError", aarch64::read_far_el1(), frame);
@@ -137,10 +335,116 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
     }
     // SAFETY: the assembly trap entry passes a valid frame pointer on the
     // dedicated exception stack.
-    let frame = unsafe { &*frame };
+    let frame = unsafe { &mut *frame };
+    if frame.is_user() {
+        if code == 8 {
+            frame.advance_pc(4);
+            dispatch_user_trap(frame, UserEvent::Syscall);
+            return;
+        }
+        let mut report = FaultBuffer::new();
+        write_riscv_user_fault(&mut report, code, riscv64::read_stval(), frame.pc);
+        crate::console::write(report.as_bytes());
+        dispatch_user_trap(frame, UserEvent::Fault);
+        return;
+    }
     let mut report = FaultBuffer::new();
     report_riscv(&mut report, frame, scause, riscv64::read_stval());
     finish_fault(&report);
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+fn handle_aarch64_lower_sync(frame: &mut TrapFrame) {
+    let esr = aarch64::read_esr_el1();
+    let far = aarch64::read_far_el1();
+    let ec = (esr >> 26) & 0x3f;
+    let iss = esr & 0x01ff_ffff;
+    if ec == 0x15 {
+        dispatch_user_trap(frame, UserEvent::Syscall);
+        return;
+    }
+    let mut report = FaultBuffer::new();
+    match ec {
+        0x24 | 0x25 => {
+            let reason = abort_reason(iss & 0x3f);
+            report_line(
+                &mut report,
+                &format_args!(
+                    "user fault: data abort ({reason}) at 0x{far:016x} pc=0x{:016x} mode=EL0",
+                    frame.pc
+                ),
+            );
+        }
+        0x20 | 0x21 => {
+            let reason = abort_reason(iss & 0x3f);
+            report_line(
+                &mut report,
+                &format_args!(
+                    "user fault: instruction abort ({reason}) at 0x{far:016x} pc=0x{:016x} mode=EL0",
+                    frame.pc
+                ),
+            );
+        }
+        0x22 => report_line(
+            &mut report,
+            &format_args!(
+                "user fault: instruction alignment at 0x{:016x} pc=0x{:016x} mode=EL0",
+                frame.pc, frame.pc
+            ),
+        ),
+        0x26 => report_line(
+            &mut report,
+            &format_args!(
+                "user fault: data alignment at 0x{far:016x} pc=0x{:016x} mode=EL0",
+                frame.pc
+            ),
+        ),
+        0x2f => report_line(
+            &mut report,
+            &format_args!(
+                "user fault: sError at 0x{far:016x} pc=0x{:016x} mode=EL0",
+                frame.pc
+            ),
+        ),
+        0x00 | 0x07 | 0x18 => report_line(
+            &mut report,
+            &format_args!(
+                "user fault: undefined instruction at 0x0 pc=0x{:016x} mode=EL0",
+                frame.pc
+            ),
+        ),
+        _ => report_line(
+            &mut report,
+            &format_args!(
+                "user fault: unexpected exception (ec=0x{ec:02x}) at 0x{far:016x} pc=0x{:016x} mode=EL0",
+                frame.pc
+            ),
+        ),
+    }
+    crate::console::write(report.as_bytes());
+    dispatch_user_trap(frame, UserEvent::Fault);
+}
+
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+fn write_riscv_user_fault(report: &mut FaultBuffer, code: u64, stval: u64, pc: usize) {
+    let name = match code {
+        0 => "instruction address misaligned",
+        1 => "instruction access fault",
+        2 => "illegal instruction",
+        3 => "breakpoint",
+        4 => "load address misaligned",
+        5 => "load access fault",
+        6 => "store address misaligned",
+        7 => "store access fault",
+        12 => "instruction page fault",
+        13 => "load page fault",
+        15 => "store page fault",
+        _ => "unexpected exception",
+    };
+    let _ = writeln!(
+        report,
+        "user fault: {name} at 0x{stval:016x} pc=0x{pc:016x} mode=U"
+    );
 }
 
 fn finish_fault(report: &FaultBuffer) {

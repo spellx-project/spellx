@@ -31,12 +31,19 @@ pub mod psci;
 pub mod pstore;
 pub mod resources;
 pub mod sbi;
+pub mod slab;
 pub mod spin;
 pub mod stack;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 pub mod timer;
 pub mod trap;
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub mod user;
+pub mod user_abi;
 
 #[cfg(test)]
 mod tests;

@@ -15,6 +15,9 @@ pub enum Mapping {
     ReadWrite,
     ReadExecute,
     Device,
+    UserReadOnly,
+    UserReadWrite,
+    UserReadExecute,
 }
 
 impl Mapping {
@@ -23,15 +26,22 @@ impl Mapping {
     }
 
     pub fn writable(self) -> bool {
-        matches!(self, Self::ReadWrite | Self::Device)
+        matches!(self, Self::ReadWrite | Self::Device | Self::UserReadWrite)
     }
 
     pub fn executable(self) -> bool {
-        matches!(self, Self::ReadExecute)
+        matches!(self, Self::ReadExecute | Self::UserReadExecute)
     }
 
     pub fn is_device(self) -> bool {
         matches!(self, Self::Device)
+    }
+
+    pub fn is_user(self) -> bool {
+        matches!(
+            self,
+            Self::UserReadOnly | Self::UserReadWrite | Self::UserReadExecute
+        )
     }
 }
 
@@ -166,20 +176,26 @@ impl PageTableArch for AArch64 {
 
     fn leaf_descriptor(pa: usize, mapping: Mapping) -> u64 {
         let output = (pa as u64) & Self::ADDR_MASK;
-        let (attr, shareability, ap, pxn) = match mapping {
-            Mapping::ReadOnly => (0u64, 3u64, 2u64, 1u64),
-            Mapping::ReadWrite => (0u64, 3u64, 0u64, 1u64),
-            Mapping::ReadExecute => (0u64, 3u64, 2u64, 0u64),
-            Mapping::Device => (1u64, 0u64, 0u64, 1u64),
+        let (attr, shareability, ap, pxn, uxn) = match mapping {
+            Mapping::ReadOnly => (0u64, 3u64, 2u64, 1u64, true),
+            Mapping::ReadWrite => (0u64, 3u64, 0u64, 1u64, true),
+            Mapping::ReadExecute => (0u64, 3u64, 2u64, 0u64, true),
+            Mapping::Device => (1u64, 0u64, 0u64, 1u64, true),
+            Mapping::UserReadOnly => (0u64, 3u64, 3u64, 1u64, true),
+            Mapping::UserReadWrite => (0u64, 3u64, 1u64, 1u64, true),
+            Mapping::UserReadExecute => (0u64, 3u64, 3u64, 1u64, false),
         };
-        output
+        let mut entry = output
             | Self::VALID
             | Self::AF
-            | Self::UXN
             | (attr << 2)
             | (ap << 6)
             | (shareability << 8)
-            | (pxn << 53)
+            | (pxn << 53);
+        if uxn {
+            entry |= Self::UXN;
+        }
+        entry
     }
 
     fn table_address(entry: u64) -> Option<usize> {
@@ -205,21 +221,22 @@ impl PageTableArch for AArch64 {
         if entry & Self::VALID != Self::VALID || entry & Self::AF == 0 {
             return None;
         }
-        if entry & Self::UXN == 0 {
-            return None;
-        }
         let attr = (entry >> 2) & 0b111;
         let ap = (entry >> 6) & 0b11;
         let sh = (entry >> 8) & 0b11;
+        let uxn = entry & Self::UXN != 0;
         let executable = entry & Self::PXN == 0;
         match attr {
             0 if sh == 3 => match (ap, executable) {
-                (0, false) => Some(Mapping::ReadWrite),
-                (2, false) => Some(Mapping::ReadOnly),
-                (2, true) => Some(Mapping::ReadExecute),
+                (0, false) if uxn => Some(Mapping::ReadWrite),
+                (2, false) if uxn => Some(Mapping::ReadOnly),
+                (2, true) if uxn => Some(Mapping::ReadExecute),
+                (1, false) if uxn => Some(Mapping::UserReadWrite),
+                (3, false) if uxn => Some(Mapping::UserReadOnly),
+                (3, true) if !uxn => Some(Mapping::UserReadExecute),
                 _ => None,
             },
-            1 if sh == 0 && ap == 0 && !executable => Some(Mapping::Device),
+            1 if sh == 0 && ap == 0 && !executable && uxn => Some(Mapping::Device),
             _ => None,
         }
     }
@@ -276,15 +293,22 @@ impl<const SVPBMT: bool> PageTableArch for RiscV<SVPBMT> {
 
     fn leaf_descriptor(pa: usize, mapping: Mapping) -> u64 {
         let ppn = ((pa as u64) >> 12) & Self::PPN_MASK;
-        let flags = match mapping {
-            Mapping::ReadOnly => Self::READ | Self::ACCESSED,
-            Mapping::ReadWrite => Self::READ | Self::WRITE | Self::ACCESSED | Self::DIRTY,
-            Mapping::ReadExecute => Self::READ | Self::EXECUTE | Self::ACCESSED,
-            Mapping::Device => Self::READ | Self::WRITE | Self::ACCESSED | Self::DIRTY,
-        };
-        let pbmt = match mapping {
-            Mapping::Device if SVPBMT => Self::PBMT_IO,
-            _ => 0,
+        let (flags, pbmt) = match mapping {
+            Mapping::ReadOnly => (Self::READ | Self::ACCESSED, 0),
+            Mapping::ReadWrite => (Self::READ | Self::WRITE | Self::ACCESSED | Self::DIRTY, 0),
+            Mapping::ReadExecute => (Self::READ | Self::EXECUTE | Self::ACCESSED, 0),
+            Mapping::Device => (
+                Self::READ | Self::WRITE | Self::ACCESSED | Self::DIRTY,
+                if SVPBMT { Self::PBMT_IO } else { 0 },
+            ),
+            Mapping::UserReadOnly => (Self::READ | Self::USER | Self::ACCESSED, 0),
+            Mapping::UserReadWrite => (
+                Self::READ | Self::WRITE | Self::USER | Self::ACCESSED | Self::DIRTY,
+                0,
+            ),
+            Mapping::UserReadExecute => {
+                (Self::READ | Self::EXECUTE | Self::USER | Self::ACCESSED, 0)
+            }
         };
         (ppn << 10) | flags | Self::VALID | pbmt
     }
@@ -312,7 +336,7 @@ impl<const SVPBMT: bool> PageTableArch for RiscV<SVPBMT> {
     }
 
     fn decode_mapping(entry: u64) -> Option<Mapping> {
-        if entry & Self::VALID == 0 || entry & Self::USER != 0 {
+        if entry & Self::VALID == 0 {
             return None;
         }
         let read = entry & Self::READ != 0;
@@ -320,8 +344,24 @@ impl<const SVPBMT: bool> PageTableArch for RiscV<SVPBMT> {
         let execute = entry & Self::EXECUTE != 0;
         let accessed = entry & Self::ACCESSED != 0;
         let dirty = entry & Self::DIRTY != 0;
+        let user = entry & Self::USER != 0;
         let pbmt = (entry >> 61) & 0b11;
         if write && execute {
+            return None;
+        }
+        if user {
+            if pbmt != 0 {
+                return None;
+            }
+            if read && write && !execute && accessed && dirty {
+                return Some(Mapping::UserReadWrite);
+            }
+            if read && !write && execute && accessed && !dirty {
+                return Some(Mapping::UserReadExecute);
+            }
+            if read && !write && !execute && accessed && !dirty {
+                return Some(Mapping::UserReadOnly);
+            }
             return None;
         }
         match pbmt {
@@ -383,6 +423,21 @@ impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
 
     pub fn root(&self) -> usize {
         self.root
+    }
+
+    pub fn root_entry(&self, index: usize) -> Option<u64> {
+        if index >= A::ENTRY_COUNT {
+            return None;
+        }
+        Some(self.storage.read_entry(self.root, index))
+    }
+
+    pub fn set_root_entry(&mut self, index: usize, value: u64) -> Result<(), PageTableError> {
+        if index >= A::ENTRY_COUNT {
+            return Err(PageTableError::AddressOutOfRange);
+        }
+        self.storage.write_entry(self.root, index, value);
+        Ok(())
     }
 
     pub fn storage(&self) -> &S {

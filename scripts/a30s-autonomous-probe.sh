@@ -7,18 +7,24 @@ usage() {
     cat <<'EOF'
 usage: scripts/a30s-autonomous-probe.sh [options]
 
-Drive a userless probe loop over an already-connected Galaxy A30s running TWRP.
+Drive a userless probe or selftest loop over an already-connected Galaxy A30s
+running TWRP.
 For each iteration this script:
   1. reboots the device into Download mode and waits for Heimdall to see it
-  2. flashes target/a30s/boot-probe.img to BOOT with scripts/a30s-flash.sh --yes
-  3. waits for the probe image to boot, auto-reboot, and return to TWRP over adb
+  2. flashes the selected CI image to BOOT with scripts/a30s-flash.sh --yes
+  3. waits for the image to boot, auto-reboot, and return to TWRP over adb
   4. pulls /sys/fs/pstore with scripts/a30s-read-log.sh and looks for the
-     marker "probe: runtime_base=" in the newest log directory
+     selected marker in the newest log directory
 
 Options:
   --serial SERIAL     adb serial (default: ${A30S_SERIAL:-first adb device})
-  --iterations N      number of probe iterations (default: 1)
+  --iterations N      number of run iterations (default: 1)
   --timeout SECONDS   timeout for each wait in seconds (default: 120)
+  --image PATH        CI image to flash (default: target/a30s/boot-probe.img)
+  --marker TEXT       marker to find in the newest pstore logs
+                      (default: "probe: runtime_base=")
+  --selftest          shorthand for --image target/a30s/boot-selftest.img
+                      --marker "SELFTEST PASS"
   --restore           after the loop, reboot to Download mode and restore the
                       verified Gentoo BOOT backup with scripts/a30s-restore.sh
   --help              show this help and exit
@@ -29,11 +35,16 @@ scripts/a30s-restore.sh.
 EOF
 }
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 serial="${A30S_SERIAL:-}"
 iterations="1"
 timeout_seconds="120"
 restore_after=false
+image_path="$repo_root/target/a30s/boot-probe.img"
+marker="probe: runtime_base="
+selftest=false
+flash_attempted=false
+restore_done=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -77,6 +88,34 @@ while [[ $# -gt 0 ]]; do
             timeout_seconds="${1#*=}"
             shift
             ;;
+        --image)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --image requires a value" >&2
+                exit 2
+            fi
+            image_path="$2"
+            shift 2
+            ;;
+        --image=*)
+            image_path="${1#*=}"
+            shift
+            ;;
+        --marker)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --marker requires a value" >&2
+                exit 2
+            fi
+            marker="$2"
+            shift 2
+            ;;
+        --marker=*)
+            marker="${1#*=}"
+            shift
+            ;;
+        --selftest)
+            selftest=true
+            shift
+            ;;
         --restore)
             restore_after=true
             shift
@@ -104,6 +143,14 @@ if [[ ! "$timeout_seconds" =~ ^[0-9]+$ || "$timeout_seconds" == "0" ]]; then
     echo "error: --timeout must be a positive integer" >&2
     exit 2
 fi
+if [[ "$selftest" == true ]]; then
+    image_path="$repo_root/target/a30s/boot-selftest.img"
+    marker="SELFTEST PASS"
+fi
+if [[ -z "$marker" ]]; then
+    echo "error: --marker must not be empty" >&2
+    exit 2
+fi
 
 for tool in adb heimdall; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -115,7 +162,6 @@ done
 flash_script="$repo_root/scripts/a30s-flash.sh"
 read_log_script="$repo_root/scripts/a30s-read-log.sh"
 restore_script="$repo_root/scripts/a30s-restore.sh"
-probe_image="$repo_root/target/a30s/boot-probe.img"
 pstore_root="$repo_root/target/a30s/pstore"
 
 for script in "$flash_script" "$read_log_script" "$restore_script"; do
@@ -124,8 +170,8 @@ for script in "$flash_script" "$read_log_script" "$restore_script"; do
         exit 1
     fi
 done
-if [[ ! -f "$probe_image" ]]; then
-    echo "error: probe image not found: $probe_image" >&2
+if [[ ! -f "$image_path" ]]; then
+    echo "error: image not found: $image_path" >&2
     echo "hint: fetch images with scripts/a30s-fetch-image.sh" >&2
     exit 1
 fi
@@ -200,7 +246,20 @@ restore_boot_backup() {
         return 1
     fi
     "$restore_script" --yes
+    restore_done=true
 }
+
+cleanup_after_failure() {
+    local status=$?
+    trap - EXIT
+    if [[ "$status" -ne 0 && "$flash_attempted" == true \
+        && "$restore_after" == true && "$restore_done" == false ]]; then
+        echo "error: run failed after flashing; restoring verified Gentoo BOOT backup" >&2
+        restore_boot_backup || true
+    fi
+    exit "$status"
+}
+trap cleanup_after_failure EXIT
 
 if ! resolve_serial; then
     echo "error: no adb device in recovery or device state found" >&2
@@ -210,13 +269,12 @@ if ! resolve_serial; then
 fi
 echo "using adb serial: $serial"
 
-marker="probe: runtime_base="
 found_dir=""
 found_file=""
 iteration=1
 
 while (( iteration <= iterations )); do
-    echo "iteration $iteration/$iterations: starting probe run"
+    echo "iteration $iteration/$iterations: starting run"
 
     if ! require_ready_device; then
         exit 1
@@ -231,10 +289,11 @@ while (( iteration <= iterations )); do
         exit 1
     fi
 
-    echo "iteration $iteration/$iterations: flashing probe image to BOOT"
-    "$flash_script" "$probe_image" --yes
+    echo "iteration $iteration/$iterations: flashing image to BOOT"
+    flash_attempted=true
+    "$flash_script" "$image_path" --yes
 
-    echo "iteration $iteration/$iterations: waiting for probe boot and return to TWRP"
+    echo "iteration $iteration/$iterations: waiting for boot and return to TWRP"
     if ! wait_for_recovery; then
         echo "error: device did not return to recovery within ${timeout_seconds}s" >&2
         exit 1
@@ -284,8 +343,8 @@ if [[ "$restore_after" == true ]]; then
 fi
 
 if [[ -n "$found_file" ]]; then
-    echo "probe marker found; saved path: $found_file"
+    echo "marker found; saved path: $found_file"
     exit 0
 fi
-echo "error: marker '$marker' not found in any of $iterations probe iteration(s)" >&2
+echo "error: marker '$marker' not found in any of $iterations iteration(s)" >&2
 exit 1

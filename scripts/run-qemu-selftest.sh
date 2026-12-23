@@ -9,7 +9,7 @@ if [[ $# -ne 1 ]]; then
 fi
 
 arch="$1"
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 
 case "$arch" in
     aarch64)
@@ -35,7 +35,7 @@ if ! command -v "$qemu_bin" >/dev/null 2>&1; then
     exit 1
 fi
 
-cargo build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
+cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
     --target "$target" --bin spellx --features "$features,selftest"
 
 kernel="$repo_root/target/$target/debug/spellx"
@@ -66,18 +66,34 @@ fi
 
 for expected in \
     "SpellX" \
+    "selftest: boot runtime_base=" \
+    "selftest: memory regions=" \
+    "selftest: irq controller=" \
+    "selftest: timer frequency_hz=" \
     "selftest: sleep elapsed_us=" \
     "selftest: echo ready" \
     "selftest: echo Z" \
     "selftest: echo ok=true" \
     "selftest: alloc " \
     "restored=true" \
+    "selftest: stack size=" \
+    "selftest: watchdog " \
     "SELFTEST PASS"; do
     if ! grep -qF -- "$expected" "$log"; then
         echo "error: expected selftest output not found: $expected" >&2
         exit 1
     fi
 done
+
+if ! grep -qE 'selftest: stack size=[1-9][0-9]* peak=[1-9][0-9]* pass=true' "$log"; then
+    echo "error: stack selftest did not report a passing measured peak" >&2
+    exit 1
+fi
+
+if ! grep -qE 'selftest: timer frequency_hz=[1-9][0-9]* interrupts=[1-9][0-9]*' "$log"; then
+    echo "error: timer selftest did not report frequency and interrupt firing" >&2
+    exit 1
+fi
 
 if grep -qF "SELFTEST FAIL" "$log"; then
     echo "error: selftest reported failure" >&2

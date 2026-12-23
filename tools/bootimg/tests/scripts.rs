@@ -36,6 +36,8 @@ fn qemu_scripts_pass_bash_syntax_check() {
         "run-qemu-aarch64-relocated.sh",
         "run-qemu-probe.sh",
         "run-qemu-riscv64.sh",
+        "run-qemu-selftest.sh",
+        "run-qemu-selftest-wx.sh",
     ];
     for script in scripts {
         let path = repo_root.join("scripts").join(script);
@@ -112,6 +114,41 @@ fn a30s_flashing_scripts_only_target_boot_partition() {
     let restore = read_script(&repo_root, "a30s-restore.sh");
     assert!(restore.contains("Type \"restore\" to confirm"));
     assert!(restore.contains("--save-backup"));
+}
+
+#[test]
+fn autonomous_script_supports_probe_and_selftest_selection() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = read_script(&repo_root, "a30s-autonomous-probe.sh");
+    for required in [
+        "--image",
+        "--marker",
+        "--selftest",
+        "boot-selftest.img",
+        "SELFTEST PASS",
+        "boot-probe.img",
+        "probe: runtime_base=",
+        "--restore",
+        "a30s-flash.sh",
+        "a30s-read-log.sh",
+        "a30s-restore.sh",
+        "rev-parse --show-toplevel",
+        "trap cleanup_after_failure EXIT",
+        "restore_done=true",
+    ] {
+        assert!(
+            script.contains(required),
+            "a30s-autonomous-probe.sh is missing {required:?}"
+        );
+    }
+    assert!(
+        !script.contains("heimdall flash"),
+        "a30s-autonomous-probe.sh must flash only through a30s-flash.sh"
+    );
+    assert!(
+        script.contains("SPDX-License-Identifier: GPL-2.0-only"),
+        "a30s-autonomous-probe.sh is missing the SPDX header"
+    );
 }
 
 #[test]

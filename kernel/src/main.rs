@@ -61,33 +61,48 @@ mod a30s_recovery {
     const TWRP_RAMOOPS_PMSG_BASE: usize = 0x9240_0000 + TWRP_RAMOOPS_RECORD_SIZE;
     const TWRP_RAMOOPS_PMSG_SIZE: usize = 0x4000;
 
-    fn pmu_region(dtb: &[u8]) -> Result<MmioRegion, &'static str> {
-        let fdt = Fdt::parse(dtb).map_err(|_| "invalid devicetree")?;
-        let reboot = fdt
-            .nodes()
-            .iter()
-            .find(|node| {
-                node.compatibles()
-                    .any(|compatible| compatible == "exynos,reboot")
-            })
-            .ok_or("missing exynos,reboot node")?;
-        let pmu_base = reboot.u32_property("pmu_base").ok_or("missing pmu_base")? as usize;
-        let pmu = fdt
-            .nodes()
-            .iter()
-            .find(|node| {
-                node.compatibles()
-                    .any(|compatible| compatible == "samsung,exynos7885-pmu")
-            })
-            .ok_or("missing exynos7885 PMU node")?;
-        let region = pmu.mmio().ok_or("missing PMU MMIO region")?;
-        if region.base() != pmu_base {
-            return Err("PMU base does not match reboot node");
-        }
-        Ok(region)
+    // Fdt values are large enough that parsing one on the kernel stack during
+    // recovery setup overflows the stack; keep the parsed node table in BSS.
+    static RECOVERY_FDT: framework::spin::SpinLock<Fdt<'static>> =
+        framework::spin::SpinLock::new(Fdt::empty());
+
+    fn with_recovery_fdt<T>(
+        dtb: &'static [u8],
+        inspect: impl FnOnce(&Fdt<'static>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let mut fdt = RECOVERY_FDT.lock();
+        fdt.parse_into(dtb).map_err(|_| "invalid devicetree")?;
+        inspect(&fdt)
     }
 
-    pub fn set_recovery_reason(dtb: &[u8]) -> Result<(), &'static str> {
+    fn pmu_region(dtb: &'static [u8]) -> Result<MmioRegion, &'static str> {
+        with_recovery_fdt(dtb, |fdt| {
+            let reboot = fdt
+                .nodes()
+                .iter()
+                .find(|node| {
+                    node.compatibles()
+                        .any(|compatible| compatible == "exynos,reboot")
+                })
+                .ok_or("missing exynos,reboot node")?;
+            let pmu_base = reboot.u32_property("pmu_base").ok_or("missing pmu_base")? as usize;
+            let pmu = fdt
+                .nodes()
+                .iter()
+                .find(|node| {
+                    node.compatibles()
+                        .any(|compatible| compatible == "samsung,exynos7885-pmu")
+                })
+                .ok_or("missing exynos7885 PMU node")?;
+            let region = pmu.mmio().ok_or("missing PMU MMIO region")?;
+            if region.base() != pmu_base {
+                return Err("PMU base does not match reboot node");
+            }
+            Ok(region)
+        })
+    }
+
+    pub fn set_recovery_reason(dtb: &'static [u8]) -> Result<(), &'static str> {
         let region = pmu_region(dtb)?;
         EXYNOS_PMU_INFORM2
             .write(&region, SEC_POWER_RESET)
@@ -102,7 +117,7 @@ mod a30s_recovery {
         Ok(())
     }
 
-    pub fn software_reset(dtb: &[u8]) -> Result<(), &'static str> {
+    pub fn software_reset(dtb: &'static [u8]) -> Result<(), &'static str> {
         let region = pmu_region(dtb)?;
         EXYNOS_PMU_SWRESET
             .write(&region, 1)
@@ -111,19 +126,20 @@ mod a30s_recovery {
         Ok(())
     }
 
-    pub fn arm_watchdog(dtb: &[u8]) -> Result<(), &'static str> {
-        let fdt = Fdt::parse(dtb).map_err(|_| "invalid devicetree")?;
-        let watchdog = fdt
-            .nodes()
-            .iter()
-            .find(|node| {
-                node.compatibles()
-                    .any(|compatible| compatible == "samsung,exynos8-wdt")
-            })
-            .ok_or("missing watchdog node")?;
-        let timeout_sec = watchdog.u32_property("timeout-sec").unwrap_or(30);
-        let mut driver =
-            S3c2410Wdt::probe(watchdog.resources()).map_err(|_| "watchdog probe failed")?;
+    pub fn arm_watchdog(dtb: &'static [u8]) -> Result<(), &'static str> {
+        let (resources, timeout_sec) = with_recovery_fdt(dtb, |fdt| {
+            let watchdog = fdt
+                .nodes()
+                .iter()
+                .find(|node| {
+                    node.compatibles()
+                        .any(|compatible| compatible == "samsung,exynos8-wdt")
+                })
+                .ok_or("missing watchdog node")?;
+            let timeout_sec = watchdog.u32_property("timeout-sec").unwrap_or(30);
+            Ok((watchdog.resources(), timeout_sec))
+        })?;
+        let mut driver = S3c2410Wdt::probe(resources).map_err(|_| "watchdog probe failed")?;
         driver
             .configure(OSCCLK_HZ, timeout_sec)
             .map_err(|_| "watchdog configure failed")?;

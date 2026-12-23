@@ -91,6 +91,36 @@ fn print_platform(memory: &framework::mm::MemoryInfo) {
     ));
 }
 
+#[cfg(feature = "a30s-probe")]
+fn run_probe(context: &framework::BootContext) -> ! {
+    let mut line = [0u8; 128];
+    let Some(len) = framework::boot::format_probe_line(
+        &mut line,
+        context.kernel_physical_base,
+        context.entry_el,
+        context.boot_dtb_pointer,
+    ) else {
+        print_args(format_args!(
+            "probe: could not format runtime boot fields\n"
+        ));
+        arch::halt();
+    };
+    let bytes = line.get(..len).unwrap_or(&[]);
+    let record = framework::pstore::write_record(bytes, framework::console::early_log());
+    framework::console::write(bytes);
+    if let Err(error) = record {
+        print_args(format_args!("probe: ramoops record failed: {error}\n"));
+        arch::halt();
+    }
+    print_args(format_args!(
+        "probe: ramoops record written; resetting through PSCI\n"
+    ));
+    if let Err(error) = framework::psci::system_reset() {
+        print_args(format_args!("probe: PSCI reset returned: {error}\n"));
+    }
+    arch::halt()
+}
+
 #[cfg(feature = "selftest")]
 async fn selftest_echo() -> bool {
     framework::console::write(b"selftest: echo ready\n");
@@ -223,60 +253,66 @@ fn kmain(context: framework::BootContext) -> ! {
     }
     print_platform(&memory);
 
-    #[cfg(feature = "selftest-wx")]
-    {
-        framework::console::write(b"selftest: writing kernel text\n");
-        framework::mm::selftest_write_text();
-    }
+    #[cfg(feature = "a30s-probe")]
+    run_probe(&context);
 
-    #[cfg(not(feature = "selftest-wx"))]
+    #[cfg(not(feature = "a30s-probe"))]
     {
-        let timer_result = framework::timer::init(context.devicetree());
-        #[cfg(feature = "selftest")]
-        let timer_ready = match timer_result {
-            Ok(()) => true,
-            Err(error) => {
-                print_args(format_args!("timer: init failed: {error}\n"));
-                false
-            }
-        };
-        #[cfg(not(feature = "selftest"))]
-        if let Err(error) = timer_result {
-            print_args(format_args!("timer: init failed: {error}\n"));
+        #[cfg(feature = "selftest-wx")]
+        {
+            framework::console::write(b"selftest: writing kernel text\n");
+            framework::mm::selftest_write_text();
         }
 
-        arch::enable_interrupts();
-
-        #[cfg(feature = "selftest")]
+        #[cfg(not(feature = "selftest-wx"))]
         {
-            match framework::psci::park_secondaries(context.devicetree()) {
-                Ok(report) => print_args(format_args!(
-                    "selftest: park requested={} parked={} already_on={} failed={}\n",
-                    report.requested, report.parked, report.already_on, report.failed
-                )),
-                Err(error) => print_args(format_args!("selftest: park skipped: {error}\n")),
-            }
-            let passed = executor::block_on(run_selftest(has_serial, timer_ready));
-            let marker: &[u8] = if passed {
-                b"SELFTEST PASS\n"
-            } else {
-                b"SELFTEST FAIL\n"
+            let timer_result = framework::timer::init(context.devicetree());
+            #[cfg(feature = "selftest")]
+            let timer_ready = match timer_result {
+                Ok(()) => true,
+                Err(error) => {
+                    print_args(format_args!("timer: init failed: {error}\n"));
+                    false
+                }
             };
-            framework::console::write(marker);
-            if let Err(error) =
-                framework::pstore::write_record(marker, framework::console::early_log())
-            {
-                print_args(format_args!("ramoops: selftest record failed: {error}\n"));
+            #[cfg(not(feature = "selftest"))]
+            if let Err(error) = timer_result {
+                print_args(format_args!("timer: init failed: {error}\n"));
             }
-            if !has_serial {
-                if let Err(error) = framework::psci::system_reset() {
-                    print_args(format_args!("psci: system reset failed: {error}\n"));
-                    let _ = framework::pstore::write_error_record(marker);
+
+            arch::enable_interrupts();
+
+            #[cfg(feature = "selftest")]
+            {
+                match framework::psci::park_secondaries(context.devicetree()) {
+                    Ok(report) => print_args(format_args!(
+                        "selftest: park requested={} parked={} already_on={} failed={}\n",
+                        report.requested, report.parked, report.already_on, report.failed
+                    )),
+                    Err(error) => print_args(format_args!("selftest: park skipped: {error}\n")),
+                }
+                let passed = executor::block_on(run_selftest(has_serial, timer_ready));
+                let marker: &[u8] = if passed {
+                    b"SELFTEST PASS\n"
+                } else {
+                    b"SELFTEST FAIL\n"
+                };
+                framework::console::write(marker);
+                if let Err(error) =
+                    framework::pstore::write_record(marker, framework::console::early_log())
+                {
+                    print_args(format_args!("ramoops: selftest record failed: {error}\n"));
+                }
+                if !has_serial {
+                    if let Err(error) = framework::psci::system_reset() {
+                        print_args(format_args!("psci: system reset failed: {error}\n"));
+                        let _ = framework::pstore::write_error_record(marker);
+                    }
                 }
             }
-        }
 
-        arch::halt()
+            arch::halt()
+        }
     }
 }
 

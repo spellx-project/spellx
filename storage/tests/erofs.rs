@@ -140,9 +140,12 @@ fn raw_node(folder: &Path, number: u64) -> String {
         return String::new();
     };
     let first = u32::from_le_bytes(bytes[1064..1068].try_into().unwrap());
-    let start = (u64::from(first) * 4096 + number * 32) as usize;
-    let end = bytes.len().min(start + 160);
-    format!("{:02x?}", bytes.get(start..end))
+    let start = (u64::from(first) * 4096).wrapping_add(number.wrapping_mul(32)) as usize;
+    let end = bytes.len().min(start.saturating_add(160));
+    format!(
+        "node {number:#x} at {start:#x}: {:02x?}",
+        bytes.get(start..end)
+    )
 }
 
 fn list(image: &Erofs, directory: &Node) -> Result<BTreeMap<Vec<u8>, (u64, Kind)>, FsError> {
@@ -249,13 +252,28 @@ fn files_in_chunks_are_read_back() {
 fn compressed_files_are_read_back() {
     compare_images(
         "erofs-lz4",
-        &[
-            &["-zlz4"],
-            &["-zlz4hc,12"],
-            &["-zlz4", "-Elegacy-compress"],
-            &["-zlz4hc", "-Ededupe"],
-        ],
+        &[&["-zlz4"], &["-zlz4hc,12"], &["-zlz4", "-Elegacy-compress"]],
     );
+}
+
+// Version 1.9 of mkfs.erofs makes images with this option that lack most files. Its own
+// fsck.erofs refuses them too, so it is asked first.
+#[test]
+fn compressed_extents_that_files_share_are_read_back() {
+    let options = &["-zlz4hc", "-Ededupe"][..];
+    let folder = Folder::new("erofs-lz4-shared");
+    if image(&folder, options).is_none() {
+        return;
+    }
+    let check = Command::new("fsck.erofs")
+        .arg(folder.0.join("image"))
+        .output()
+        .unwrap();
+    if check.status.success() {
+        compare_images("erofs-lz4-shared", &[options]);
+    } else {
+        eprintln!("skipped, because fsck.erofs refuses the image of mkfs.erofs");
+    }
 }
 
 #[test]

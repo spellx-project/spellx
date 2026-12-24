@@ -120,8 +120,8 @@ fn open(bytes: Vec<u8>) -> Result<Erofs, FsError> {
 }
 
 /// What `dump.erofs` says about a file, for the message of a failed test.
-fn describe(folder: &Path, name: &OsStr) -> String {
-    let path = Path::new("/").join(name);
+fn describe(folder: &Path, name: &[u8]) -> String {
+    let path = Path::new("/").join(OsStr::from_bytes(name));
     let output = Command::new("dump.erofs")
         .arg("-e")
         .arg("--path")
@@ -136,7 +136,9 @@ fn describe(folder: &Path, name: &OsStr) -> String {
 
 /// The start of a node and what follows it, for the same purpose.
 fn raw_node(folder: &Path, number: u64) -> String {
-    let bytes = fs::read(folder.join("image")).unwrap();
+    let Ok(bytes) = fs::read(folder.join("image")) else {
+        return String::new();
+    };
     let first = u32::from_le_bytes(bytes[1064..1068].try_into().unwrap());
     let start = (u64::from(first) * 4096 + number * 32) as usize;
     let end = bytes.len().min(start + 160);

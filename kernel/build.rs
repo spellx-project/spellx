@@ -1116,7 +1116,11 @@ fn generate_board(
     }
     out.push_str("];\n\n");
 
-    out.push_str("pub struct Board {\n    pub serial: Option<Device>,\n    pub watchdog: Option<Device>,\n    pub disks: alloc::vec::Vec<block::Disk>,\n}\n\n");
+    out.push_str(
+        "pub struct Board {\n    pub serial: Option<Device>,\n    pub watchdog: Option<Device>,\n",
+    );
+    // The boot probe of a phone looks at no disk.
+    out.push_str("    #[allow(dead_code)]\n    pub disks: alloc::vec::Vec<block::Disk>,\n}\n\n");
     out.push_str("pub fn probe(\n");
     out.push_str("    dtb: &[u8],\n");
     out.push_str("    log: &framework::log::Buffer,\n");

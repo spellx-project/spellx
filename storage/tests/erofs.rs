@@ -119,6 +119,35 @@ fn open(bytes: Vec<u8>) -> Result<Erofs, FsError> {
     now(Erofs::open(disk(bytes, 512).0))
 }
 
+/// What `dump.erofs` says about a file, for the message of a failed test.
+fn describe(folder: &Path, name: &[u8]) -> String {
+    let path = Path::new("/").join(OsStr::from_bytes(name));
+    let output = Command::new("dump.erofs")
+        .arg("-e")
+        .arg("--path")
+        .arg(path)
+        .arg(folder.join("image"))
+        .output();
+    output.map_or_else(
+        |error| error.to_string(),
+        |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// The start of a node and what follows it, for the same purpose.
+fn raw_node(folder: &Path, number: u64) -> String {
+    let Ok(bytes) = fs::read(folder.join("image")) else {
+        return String::new();
+    };
+    let first = u32::from_le_bytes(bytes[1064..1068].try_into().unwrap());
+    let start = (u64::from(first) * 4096).wrapping_add(number.wrapping_mul(32)) as usize;
+    let end = bytes.len().min(start.saturating_add(160));
+    format!(
+        "node {number:#x} at {start:#x}: {:02x?}",
+        bytes.get(start..end)
+    )
+}
+
 fn list(image: &Erofs, directory: &Node) -> Result<BTreeMap<Vec<u8>, (u64, Kind)>, FsError> {
     let mut names = BTreeMap::new();
     let mut block = 0;
@@ -143,8 +172,15 @@ fn compare(image: &Erofs, directory: &Node, original: &Path) -> usize {
         let (number, kind) = names
             .remove(name)
             .unwrap_or_else(|| panic!("{} is missing", path.display()));
-        let node = now(image.lookup(directory, name))
-            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let node = now(image.lookup(directory, name)).unwrap_or_else(|error| {
+            let folder = original.parent().unwrap();
+            panic!(
+                "{}: {error}\n{}\n{}",
+                path.display(),
+                describe(folder, name),
+                raw_node(folder, number)
+            )
+        });
         assert_eq!((node.number, node.kind), (number, kind));
         let metadata = fs::symlink_metadata(&path).unwrap();
         assert_eq!(u32::from(node.permissions), metadata.mode() & 0o7777);
@@ -216,13 +252,28 @@ fn files_in_chunks_are_read_back() {
 fn compressed_files_are_read_back() {
     compare_images(
         "erofs-lz4",
-        &[
-            &["-zlz4"],
-            &["-zlz4hc,12"],
-            &["-zlz4", "-Elegacy-compress"],
-            &["-zlz4hc", "-Ededupe"],
-        ],
+        &[&["-zlz4"], &["-zlz4hc,12"], &["-zlz4", "-Elegacy-compress"]],
     );
+}
+
+// Version 1.9 of mkfs.erofs makes images with this option that lack most files. Its own
+// fsck.erofs refuses them too, so it is asked first.
+#[test]
+fn compressed_extents_that_files_share_are_read_back() {
+    let options = &["-zlz4hc", "-Ededupe"][..];
+    let folder = Folder::new("erofs-lz4-shared");
+    if image(&folder, options).is_none() {
+        return;
+    }
+    let check = Command::new("fsck.erofs")
+        .arg(folder.0.join("image"))
+        .output()
+        .unwrap();
+    if check.status.success() {
+        compare_images("erofs-lz4-shared", &[options]);
+    } else {
+        eprintln!("skipped, because fsck.erofs refuses the image of mkfs.erofs");
+    }
 }
 
 #[test]

@@ -118,4 +118,261 @@
         interrupt-parent = <&gic>;
         clocks = <&fixed_clock>;
     };
+
+    // QEMU has 32 slots and fills them from the last one.
+    virtio_mmio@a000000 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a000000 0x0 0x200>;
+        interrupts = <0 16 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a000200 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a000200 0x0 0x200>;
+        interrupts = <0 17 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a000400 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a000400 0x0 0x200>;
+        interrupts = <0 18 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a000600 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a000600 0x0 0x200>;
+        interrupts = <0 19 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a000800 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a000800 0x0 0x200>;
+        interrupts = <0 20 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a000a00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a000a00 0x0 0x200>;
+        interrupts = <0 21 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a000c00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a000c00 0x0 0x200>;
+        interrupts = <0 22 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a000e00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a000e00 0x0 0x200>;
+        interrupts = <0 23 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a001000 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a001000 0x0 0x200>;
+        interrupts = <0 24 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a001200 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a001200 0x0 0x200>;
+        interrupts = <0 25 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a001400 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a001400 0x0 0x200>;
+        interrupts = <0 26 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a001600 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a001600 0x0 0x200>;
+        interrupts = <0 27 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a001800 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a001800 0x0 0x200>;
+        interrupts = <0 28 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a001a00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a001a00 0x0 0x200>;
+        interrupts = <0 29 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a001c00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a001c00 0x0 0x200>;
+        interrupts = <0 30 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a001e00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a001e00 0x0 0x200>;
+        interrupts = <0 31 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a002000 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a002000 0x0 0x200>;
+        interrupts = <0 32 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a002200 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a002200 0x0 0x200>;
+        interrupts = <0 33 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a002400 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a002400 0x0 0x200>;
+        interrupts = <0 34 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a002600 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a002600 0x0 0x200>;
+        interrupts = <0 35 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a002800 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a002800 0x0 0x200>;
+        interrupts = <0 36 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a002a00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a002a00 0x0 0x200>;
+        interrupts = <0 37 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a002c00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a002c00 0x0 0x200>;
+        interrupts = <0 38 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a002e00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a002e00 0x0 0x200>;
+        interrupts = <0 39 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a003000 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a003000 0x0 0x200>;
+        interrupts = <0 40 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a003200 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a003200 0x0 0x200>;
+        interrupts = <0 41 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a003400 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a003400 0x0 0x200>;
+        interrupts = <0 42 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a003600 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a003600 0x0 0x200>;
+        interrupts = <0 43 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a003800 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a003800 0x0 0x200>;
+        interrupts = <0 44 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a003a00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a003a00 0x0 0x200>;
+        interrupts = <0 45 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a003c00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a003c00 0x0 0x200>;
+        interrupts = <0 46 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
+
+    virtio_mmio@a003e00 {
+        compatible = "virtio,mmio";
+        reg = <0x0 0x0a003e00 0x0 0x200>;
+        interrupts = <0 47 1>;
+        interrupt-parent = <&gic>;
+        dma-coherent;
+    };
 };

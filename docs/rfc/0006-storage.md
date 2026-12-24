@@ -2,7 +2,8 @@
 
 # RFC 0006: Storage
 
-The DMA types and the kernel tasks exist. The rest is not implemented yet.
+The DMA types, the kernel tasks, the block class, virtio-blk, ranges and the partition
+table exist. The rest is not implemented yet.
 
 ## Summary
 
@@ -32,9 +33,9 @@ Existing drivers, handles and system calls keep their behaviour.
 
 | Layer | Place | Task |
 |---|---|---|
-| File system | `kernel/`, or a process for foreign media | names, directories, free space |
-| Verification | `kernel/` | checks each block of a read-only image against a hash tree |
-| Block range | `kernel/` | a partition or a part of one, with rights |
+| File system | `storage/`, or a process for foreign media | names, directories, free space |
+| Verification | `storage/` | checks each block of a read-only image against a hash tree |
+| Block range | `storage/` | a partition or a part of one, with rights |
 | Block class | `class/block/` | the interface every disk driver implements |
 | Driver | `drivers/block/<name>/` | one controller |
 | DMA buffers | `framework/` | the only part with `unsafe` |
@@ -56,12 +57,12 @@ It accepts four requests:
 | Request | Meaning |
 |---|---|
 | read | fill a buffer from consecutive blocks |
-| write | store a buffer, optionally durable before it completes |
+| write | store a buffer |
 | flush | make every write that completed before this request durable |
 | discard | the contents of these blocks are no longer needed |
 
 Requests may complete in any order. A completed write is visible to later reads,
-but it survives a power cut only after a flush, or if it was marked durable. A
+but it survives a power cut only after a flush. A
 file system therefore orders its writes by waiting, not by the order in which it
 submits them. This matches what disks do, so a driver never has to emulate more.
 

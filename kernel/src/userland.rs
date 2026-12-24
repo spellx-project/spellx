@@ -3348,7 +3348,6 @@ fn wait_for_process_key(cpu: usize, key: SlabKey) -> bool {
 }
 
 /// Runs this CPU like any other until `done` returns true or `limit` has passed.
-#[cfg(feature = "selftest")]
 pub fn run_until(limit: Duration, done: impl Fn() -> bool) -> bool {
     let cpu = cpu::current_id();
     let frequency = Timer::frequency_hz();

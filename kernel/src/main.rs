@@ -34,6 +34,8 @@ use framework::framebuffer::{Framebuffer, FramebufferInfo, TextConsole};
 use framework::timer::Timer;
 use serial::Serial;
 
+#[cfg_attr(any(feature = "selftest-wx", feature = "a30s-probe"), allow(dead_code))]
+mod disks;
 mod elf;
 #[cfg(feature = "selftest")]
 mod latency;
@@ -1108,6 +1110,8 @@ fn kmain(context: framework::BootContext) -> ! {
                 Err(error) => print_args(format_args!("smp: {error}\n")),
             }
 
+            disks::start(core::mem::take(&mut board.disks));
+
             #[cfg(feature = "selftest")]
             {
                 print_args(format_args!(
@@ -1207,6 +1211,24 @@ fn kmain(context: framework::BootContext) -> ! {
                     "selftest: boot initramfs pass={boot_initramfs_ok}\n"
                 ));
                 let mut passed = executor::block_on(run_selftest(has_serial, timer_ready));
+                match disks::selftest(framework::boot::initramfs_bytes(&context)) {
+                    Some(report) => {
+                        print_args(format_args!(
+                            "selftest: disks count={} compared={} written={} write_refused={} pass={}\n",
+                            report.disks,
+                            report.compared,
+                            report.written,
+                            report.refused,
+                            report.pass
+                        ));
+                        print_args(format_args!(
+                            "latency: disk_read_us={} disk_mb_per_s={}\n",
+                            report.read_us, report.megabytes_per_second
+                        ));
+                        passed &= report.pass;
+                    }
+                    None => print_args(format_args!("selftest: disks count=0\n")),
+                }
                 passed &= platform_ok;
                 passed &= boot_initramfs_ok;
                 #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]

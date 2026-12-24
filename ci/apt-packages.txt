@@ -4,5 +4,5 @@
 # An alternative in a package slot is written as a|b; the first package that
 # exists in the configured apt sources is installed.
 dtc device-tree-compiler
-qemu-arm device-tree-compiler qemu-system-arm
-qemu-riscv device-tree-compiler qemu-system-riscv|qemu-system-misc
+qemu-arm device-tree-compiler fdisk qemu-system-arm
+qemu-riscv device-tree-compiler fdisk qemu-system-riscv|qemu-system-misc

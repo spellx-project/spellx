@@ -16,18 +16,22 @@ bench = false
 
 [dependencies]
 framework = { path = "../framework" }
+block = { path = "../class/block" }
 serial = { path = "../class/serial" }
+storage = { path = "../storage" }
 pl011 = { path = "../drivers/serial/pl011", optional = true }
 ns16550 = { path = "../drivers/serial/ns16550", optional = true }
 gic-v2 = { package = "gic-v2", path = "../drivers/irq/gic-v2", optional = true }
 gic-v3 = { package = "gic-v3", path = "../drivers/irq/gic-v3", optional = true }
 plic = { path = "../drivers/irq/plic", optional = true }
+virtio = { path = "../bus/virtio", optional = true }
+virtio-blk = { path = "../drivers/block/virtio-blk", optional = true }
 s3c2410-wdt = { package = "s3c2410-wdt", path = "../drivers/watchdog/s3c2410", optional = true }
 
 [features]
 default = []
-qemu-virt-aarch64 = ["driver-pl011", "driver-gic-v3"]
-qemu-virt-riscv64 = ["driver-ns16550", "driver-plic"]
+qemu-virt-aarch64 = ["driver-pl011", "driver-gic-v3", "driver-virtio-blk"]
+qemu-virt-riscv64 = ["driver-ns16550", "driver-plic", "driver-virtio-blk"]
 galaxy-a30s = ["driver-gic-v2", "driver-s3c2410", "console-shell"]
 driver-pl011 = ["dep:pl011"]
 driver-ns16550 = ["dep:ns16550"]
@@ -35,6 +39,7 @@ driver-gic-v2 = ["dep:gic-v2"]
 driver-gic-v3 = ["dep:gic-v3"]
 driver-plic = ["dep:plic"]
 driver-s3c2410 = ["dep:s3c2410-wdt"]
+driver-virtio-blk = ["dep:virtio", "dep:virtio-blk"]
 selftest = []
 selftest-wx = []
 a30s-probe = []

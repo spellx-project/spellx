@@ -47,6 +47,8 @@ safety stays small enough to review.
 | `kernel/` | handles, channels, rings, processes, the scheduler, display and input services |
 | `class/<class>/` | the trait that every driver of a kind implements |
 | `drivers/<class>/<name>/` | one crate per driver |
+| `bus/<name>/` | finds the devices of a bus, for example virtio |
+| `storage/` | partitions, and later file systems |
 | `devices/<name>/` | one board: `device.toml` and a devicetree |
 | `chips/<name>/` | notes shared by boards with the same chip |
 | `idl/` | interface definitions and their generator |
@@ -328,13 +330,39 @@ Kernel drivers are optional crates behind features. The board feature selects th
 [Writing a driver](writing-a-driver.md) and [Adding a board](adding-a-board.md) show
 the steps.
 
-**Buses.** USB and PCI devices will be found at runtime by a bus core under `bus/`,
-with separate crates for the controller and for each device. `driver.toml` already
-accepts their IDs, but no bus exists yet.
+**Buses.** A bus core under `bus/` finds its devices at runtime and gives each one to
+the driver whose `driver.toml` names its ID. The first one is virtio, for the devices of a
+hypervisor. The devicetree lists its slots, and an empty slot is not an error. USB and PCI
+have no bus core yet.
 
 **GPU.** A GPU driver will consist of a part in the kernel, which owns memory and
 submission, and a part in user space. Programs will get buffers only as handles.
 Nothing of it exists yet.
+
+## Storage
+
+```
+file system → range → disk → driver
+```
+
+- A **driver** implements `BlockDevice` from `class/block/` and knows only its hardware.
+- A **disk** checks each request once for all drivers and never gives the device more
+  requests than it can take. Further ones wait.
+- A **range** is a partition or a part of one. It can become smaller or read-only, but
+  never the reverse, and it has no way to reach the blocks around it.
+
+A request owns its buffer until the device has finished. Whoever waits for it can stop
+waiting at any time, and the buffer still stays allocated until then. If the device fails
+for good, the buffer is never used again, because the device might still write to it.
+
+Interrupts of a disk are handled by an urgent task. When the kernel starts, it reads the
+GUID partition table of every disk. It checks both checksums, uses the second copy when
+the first one is damaged, and refuses a table with entries that overlap or leave the disk.
+
+A write is durable only after a flush. The disk may complete requests in any order, so
+whoever needs an order waits for one request before the next.
+
+Programs cannot use disks yet, and there is no file system. RFC 0006 describes both.
 
 ## User programs
 
@@ -381,7 +409,7 @@ that breaks users needs an RFC in `docs/rfc/`, and its commit names the number.
 
 ## What is missing
 
-Storage, networking, USB, PCI, GPU drivers, clocks, regulators and other power
+File systems, disks for programs, networking, USB, PCI, GPU drivers, clocks, regulators and other power
 management, demand paging, several threads per process, priorities and an energy model
 for the scheduler, timers for programs, and running Linux programs.
 

@@ -26,7 +26,7 @@ Four scripts check rules that the compiler does not know:
 
 ## In QEMU
 
-You need `qemu-system-aarch64`, `qemu-system-riscv64` and `dtc`. Each script builds the
+You need `qemu-system-aarch64`, `qemu-system-riscv64`, `dtc` and `sfdisk`. Each script builds the
 kernel, starts it, checks what it prints and returns an error if a line is missing.
 
 | Script | What it shows |
@@ -60,6 +60,9 @@ selftest: channel ping across cpus pass=true
 SELFTEST PASS
 ```
 
+The script gives the kernel two disk images. The kernel reads and writes them from all
+CPUs, and the script then checks that what the kernel wrote is in the image.
+
 Search the output for `pass=false` to find what failed. If the output just stops, the test
 after the last line hangs. The same image runs on a phone, see
 [Galaxy A30s](devices/galaxy-a30s.md).
@@ -81,7 +84,10 @@ The lines that start with `latency:` are measurements, not tests:
 | `wake_busy_ns` | the same on a CPU that runs a normal task |
 | `timer_late_ns` | how late a sleep of one millisecond ends |
 
-The last three are the median and the worst of 101 samples. Compare only optimised builds
+| `disk_read_us` | the median time to read 4 KiB from a disk |
+| `disk_mb_per_s` | reading a partition in requests of 1 MiB |
+
+The three values with two numbers are the median and the worst of 101 samples. Compare only optimised builds
 from the same computer. QEMU translates code and has no real caches, so its numbers say
 nothing about a phone.
 

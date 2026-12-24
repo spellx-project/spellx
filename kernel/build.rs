@@ -11,6 +11,11 @@ use framework::boot::MemoryRegion;
 use framework::fdt::{Fdt, Node};
 use framework::pstore::RamoopsRegion;
 
+/// The devicetree describes a virtio slot with this string, whatever is in it.
+const VIRTIO_COMPATIBLE: &str = "virtio,mmio";
+/// Stands for the bus where the name of a driver is expected.
+const VIRTIO_BUS: &str = "virtio-bus";
+
 fn main() -> Result<(), io::Error> {
     let manifest_dir = PathBuf::from(env_var("CARGO_MANIFEST_DIR")?);
     let repo_root = manifest_dir.join("..");
@@ -85,7 +90,10 @@ fn main() -> Result<(), io::Error> {
     }
 
     for driver in &drivers {
-        if !matches!(driver.class.as_str(), "serial" | "irq" | "watchdog") {
+        if !matches!(
+            driver.class.as_str(),
+            "serial" | "irq" | "watchdog" | "block"
+        ) {
             return Err(invalid_data(format!(
                 "driver '{}' has unsupported class '{}'",
                 driver.name, driver.class
@@ -103,6 +111,7 @@ fn main() -> Result<(), io::Error> {
         })
         .collect();
 
+    let has_virtio = tree_matches(&fdt, &[VIRTIO_COMPATIBLE.to_owned()]);
     let mut feature_enabled: Vec<&Driver> = Vec::new();
     for driver in &active {
         let enabled = driver_feature_env(&driver.name)
@@ -110,7 +119,9 @@ fn main() -> Result<(), io::Error> {
             .unwrap_or(false);
         if enabled {
             feature_enabled.push(*driver);
-        } else if tree_matches(&fdt, &driver.compatibles) {
+        } else if tree_matches(&fdt, &driver.compatibles)
+            || (has_virtio && !driver.virtio_devices.is_empty())
+        {
             return Err(invalid_data(format!(
                 "driver '{}' matches the {board_name} devicetree but its feature is not enabled; build with --features {board_name}",
                 driver.name
@@ -145,7 +156,26 @@ fn main() -> Result<(), io::Error> {
         }
     }
 
-    let resolved_drivers: BTreeSet<String> = bindings.values().cloned().collect();
+    // The devicetree only names the slots. What sits in one shows when the kernel looks.
+    let mut virtio = BTreeMap::new();
+    for driver in &feature_enabled {
+        for device in &driver.virtio_devices {
+            if let Some(existing) = virtio.insert(*device, driver.name.clone()) {
+                return Err(invalid_data(format!(
+                    "virtio device {device} is claimed by both '{existing}' and '{}'",
+                    driver.name
+                )));
+            }
+        }
+    }
+    if has_virtio && !virtio.is_empty() {
+        bindings.insert(VIRTIO_COMPATIBLE.to_owned(), VIRTIO_BUS.to_owned());
+    } else {
+        virtio.clear();
+    }
+
+    let resolved_drivers: BTreeSet<String> =
+        bindings.values().chain(virtio.values()).cloned().collect();
 
     let has_match = fdt.nodes().any(|node| {
         node.compatibles()
@@ -206,6 +236,7 @@ fn main() -> Result<(), io::Error> {
     let path = out_dir.join("board.rs");
     let generated = generate_board(
         &bindings,
+        &virtio,
         &classes,
         &probe_order,
         &required_paths,
@@ -458,6 +489,7 @@ struct Driver {
     name: String,
     class: String,
     compatibles: Vec<String>,
+    virtio_devices: Vec<u32>,
 }
 
 fn select_board(target_arch: &str) -> Result<(&'static str, &'static str), io::Error> {
@@ -628,6 +660,7 @@ fn driver_feature_env(name: &str) -> Option<&'static str> {
         "gic-v3" => Some("CARGO_FEATURE_DRIVER_GIC_V3"),
         "plic" => Some("CARGO_FEATURE_DRIVER_PLIC"),
         "s3c2410-wdt" => Some("CARGO_FEATURE_DRIVER_S3C2410"),
+        "virtio-blk" => Some("CARGO_FEATURE_DRIVER_VIRTIO_BLK"),
         _ => None,
     }
 }
@@ -662,17 +695,23 @@ fn load_drivers(repo_root: &Path) -> Result<Vec<Driver>, io::Error> {
             let meta = metadata::parse_driver(&content)
                 .map_err(|error| schema_error(&toml_path, error))?;
             let mut compatibles = Vec::new();
+            let mut virtio_devices = Vec::new();
             for entry in &meta.matches {
-                // Bus matches need bus cores that do not exist yet; the
-                // metadata parser still validates those entries.
-                if let metadata::Match::Compatible(compatible) = entry {
-                    compatibles.push(compatible.clone());
+                match entry {
+                    metadata::Match::Compatible(compatible) => {
+                        compatibles.push(compatible.clone());
+                    }
+                    metadata::Match::Virtio(device) => virtio_devices.push(*device),
+                    // USB and PCI have no bus core yet. The metadata parser still
+                    // validates these entries.
+                    metadata::Match::Bus { .. } => {}
                 }
             }
             drivers.push(Driver {
                 name: meta.name,
                 class: meta.class,
                 compatibles,
+                virtio_devices,
             });
         }
     }
@@ -897,6 +936,7 @@ fn collect_reserved_memory(fdt: &Fdt<'_>) -> Vec<MemoryRegion> {
 #[allow(clippy::too_many_arguments)]
 fn generate_board(
     compatibles: &BTreeMap<String, String>,
+    virtio: &BTreeMap<u32, String>,
     classes: &BTreeMap<String, String>,
     probe_order: &[String],
     required_paths: &BTreeSet<String>,
@@ -908,8 +948,8 @@ fn generate_board(
     auto_reboot_seconds: u64,
 ) -> String {
     let mut drivers: Vec<String> = Vec::new();
-    for driver in compatibles.values() {
-        if !drivers.contains(driver) {
+    for driver in compatibles.values().chain(virtio.values()) {
+        if driver != VIRTIO_BUS && !drivers.contains(driver) {
             drivers.push(driver.clone());
         }
     }
@@ -973,6 +1013,8 @@ fn generate_board(
         out.push_str("    }\n");
         out.push_str("}\n\n");
     } else {
+        out.push_str("// Exists only between the probe of a device and its place in the kernel.\n");
+        out.push_str("#[allow(clippy::large_enum_variant)]\n");
         out.push_str("pub enum Device {\n");
         for driver in &drivers {
             let variant = to_camel_case(driver);
@@ -1024,7 +1066,10 @@ fn generate_board(
         out.push_str("    }\n");
         out.push_str("}\n\n");
 
-        for driver in &drivers {
+        for driver in drivers
+            .iter()
+            .filter(|driver| compatibles.values().any(|bound| bound == *driver))
+        {
             let variant = to_camel_case(driver);
             let krate = crate_ident(driver);
             out.push_str(&format!(
@@ -1036,6 +1081,21 @@ fn generate_board(
             ));
             out.push_str("}\n\n");
         }
+    }
+
+    if !virtio.is_empty() {
+        out.push_str("fn probe_virtio_bus(resources: framework::Resources) -> Result<Device, framework::DriverError> {\n");
+        out.push_str("    let device = virtio::Device::open(resources)?;\n");
+        out.push_str("    match device.id() {\n");
+        for (device, driver) in virtio {
+            let variant = to_camel_case(driver);
+            let krate = crate_ident(driver);
+            out.push_str(&format!(
+                "        {device} => {krate}::{variant}::probe(device).map(Device::{variant}),\n"
+            ));
+        }
+        out.push_str("        id => Err(framework::DriverError::UnknownDevice(id)),\n");
+        out.push_str("    }\n}\n\n");
     }
 
     out.push_str("static DRIVER_TABLE: &[framework::probe::DriverEntry<Device>] = &[\n");
@@ -1056,13 +1116,13 @@ fn generate_board(
     }
     out.push_str("];\n\n");
 
-    out.push_str("pub struct Board {\n    pub serial: Option<Device>,\n    pub watchdog: Option<Device>,\n}\n\n");
+    out.push_str("pub struct Board {\n    pub serial: Option<Device>,\n    pub watchdog: Option<Device>,\n    pub disks: alloc::vec::Vec<block::Disk>,\n}\n\n");
     out.push_str("pub fn probe(\n");
     out.push_str("    dtb: &[u8],\n");
     out.push_str("    log: &framework::log::Buffer,\n");
     out.push_str(") -> (Board, Option<framework::probe::RequiredDeviceFailure>) {\n");
     out.push_str(
-        "    let mut board = Board {\n        serial: None,\n        watchdog: None,\n    };\n",
+        "    let mut board = Board {\n        serial: None,\n        watchdog: None,\n        disks: alloc::vec::Vec::new(),\n    };\n",
     );
     out.push_str("    let failure = framework::probe::run(\n");
     out.push_str("        dtb,\n");
@@ -1085,6 +1145,12 @@ fn generate_board(
         } else if class == "watchdog" {
             out.push_str(&format!(
                 "                Device::{variant}(driver) => {{\n                    if board.watchdog.is_none() {{\n                        board.watchdog = Some(Device::{variant}(driver));\n                    }}\n                }}\n"
+            ));
+        } else if class == "block" {
+            // `Disk::new` refuses a device that describes itself in a way that makes no
+            // sense.
+            out.push_str(&format!(
+                "                Device::{variant}(driver) => {{\n                    match block::Disk::new(alloc::boxed::Box::new(driver)) {{\n                        Some(disk) => board.disks.push(disk),\n                        None => log.error(format_args!(\"{driver}: impossible geometry\")),\n                    }}\n                }}\n"
             ));
         } else {
             out.push_str(&format!(

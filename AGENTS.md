@@ -10,7 +10,8 @@ These rules apply to automated agents and human contributors working in this rep
 - `kernel/`: kernel services and the bare-metal binary.
 - `class/<class>/`: traits shared by every driver of a kind, for example `class/serial/`.
 - `drivers/<class>/<name>/`: one driver per crate, for example `drivers/serial/pl011/`.
-- `bus/`: future bus cores such as `usb-core` and `pci-core`, one crate each. Controller and device drivers on a bus are separate crates with explicit dependencies.
+- `bus/`: bus cores, one crate each, for example `bus/virtio/`. Controller and device drivers on a bus are separate crates with explicit dependencies.
+- `storage/`: partitions and file systems. Everything they read is untrusted input.
 - `chips/`: support shared by boards with the same SoC.
 - `devices/<name>/`: board definitions with `device.toml` and a devicetree.
 - `tools/metadata/`: host crate that parses and validates `device.toml` and `driver.toml` and generates driver tables at build time.

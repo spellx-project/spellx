@@ -92,6 +92,7 @@ dependencies = [
 name = "spellx-kernel"
 version = "0.1.0"
 dependencies = [
+ "block",
  "framework",
  "gic-v2",
  "gic-v3",
@@ -101,6 +102,9 @@ dependencies = [
  "plic",
  "s3c2410-wdt",
  "serial",
+ "storage",
+ "virtio",
+ "virtio-blk",
 ]
 
 [[package]]

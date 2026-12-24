@@ -55,7 +55,8 @@ The tests also measure timing, so they can fail while the computer is busy. Then
 |---|---|
 | `framework/` | boot, memory, interrupts, timers: everything that touches hardware |
 | `kernel/` | handles, channels, processes, scheduling |
-| `class/`, `drivers/` | what each kind of driver must do, and the drivers |
+| `class/`, `drivers/`, `bus/` | what each kind of driver must do, the drivers, and the buses they sit on |
+| `storage/` | partitions, and later file systems |
 | `devices/`, `chips/` | boards and the chips they share |
 | `tools/`, `scripts/` | board and driver descriptions, boot images, QEMU runs, checks |
 | `docs/` | design, drivers, devices, RFCs |

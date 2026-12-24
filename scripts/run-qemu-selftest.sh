@@ -38,10 +38,12 @@ else
     busy_cpus=3
 fi
 
-if ! command -v "$qemu_bin" >/dev/null 2>&1; then
-    echo "error: $qemu_bin not found" >&2
-    exit 1
-fi
+for tool in "$qemu_bin" sfdisk; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "error: $tool not found" >&2
+        exit 1
+    fi
+done
 
 profile="${SELFTEST_PROFILE:-dev}"
 case "$profile" in
@@ -66,6 +68,22 @@ if [[ "$arch" == "aarch64" ]]; then
     kernel="$raw"
 fi
 
+# Two disks for the storage tests. Both hold a copy of the initramfs, which the kernel
+# compares with the one in memory. The second one is read-only, and its first partition table
+# is damaged.
+disk="$repo_root/target/qemu-selftest-$arch.img"
+locked="$repo_root/target/qemu-selftest-$arch-locked.img"
+rm -f "$disk" "$locked"
+truncate -s 16M "$disk" "$locked"
+printf '%s\n' 'label: gpt' \
+    'start=2048, size=16384, name="selftest-read"' \
+    'start=18432, size=8192, name="selftest-write"' | sfdisk --quiet "$disk"
+printf '%s\n' 'label: gpt' 'start=2048, size=16384, name="selftest-locked"' |
+    sfdisk --quiet "$locked"
+dd if="$initrd" of="$disk" bs=1M seek=1 conv=notrunc status=none
+dd if="$initrd" of="$locked" bs=1M seek=1 conv=notrunc status=none
+dd if=/dev/zero of="$locked" bs=512 seek=1 count=1 conv=notrunc status=none
+
 echo "$("$qemu_bin" --version | sed -n '1p')"
 
 # Stop QEMU as soon as the verdict is printed; the timeout only catches hangs.
@@ -83,6 +101,11 @@ timeout "${QEMU_TIMEOUT:-60}" "$qemu_bin" \
     -monitor none \
     -serial stdio \
     -initrd "$initrd" \
+    -global virtio-mmio.force-legacy=false \
+    -drive "if=none,id=disk,format=raw,file=$disk" \
+    -device virtio-blk-device,drive=disk \
+    -drive "if=none,id=locked,format=raw,readonly=on,file=$locked" \
+    -device virtio-blk-device,drive=locked \
     -kernel "$kernel" >"$log" 2>&1 <&3 &
 qemu_pid=$!
 # A key sent before the driver has set up the UART would be lost.
@@ -163,6 +186,9 @@ for expected in \
     "latency: process_us=" \
     "selftest: latency measured pass=true" \
     "selftest: malformed system calls pass=true" \
+    "partitions: 1, read-only, first copy of the table damaged" \
+    "selftest: disks count=2 " \
+    "write_refused=true pass=true" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \
     "selftest: memory exhaustion pass=true" \
     "selftest: damaged programs pass=true" \
@@ -216,6 +242,12 @@ fi
 
 if ! grep -qE 'selftest: user memory free_before=[1-9][0-9]* free_after=[1-9][0-9]* objects_before=[1-9][0-9]* objects_after=[1-9][0-9]* pass=true' "$log"; then
     echo "error: userspace frame accounting did not report full restoration" >&2
+    exit 1
+fi
+
+# What the kernel wrote has to be on the disk and not only in its own memory.
+if [[ "$(dd if="$disk" bs=512 skip=18432 count=1 status=none | head -c 18)" != "written by SpellX" ]]; then
+    echo "error: the disk does not contain what the selftest wrote" >&2
     exit 1
 fi
 

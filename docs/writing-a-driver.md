@@ -28,10 +28,10 @@ section = "3.3 Programmer's model"
 
 | Key | Values |
 |---|---|
-| `class` | `serial`, `irq` or `watchdog`. Another class needs a trait in `class/` and support in `kernel/build.rs` |
+| `class` | `serial`, `irq`, `watchdog` or `block`. Another class needs a trait in `class/` and support in `kernel/build.rs` |
 | `resources` | `mmio`, `mmio2`, `irq`, `dma` |
 | `status` | `supported`, `experimental` or `unsupported` |
-| `[[match]]` | a `compatible` string of the devicetree |
+| `[[match]]` | a `compatible` string of the devicetree, or `bus = "virtio"` with the number of the `device` |
 | `[[sources]]` | the public document that the driver was written from |
 
 Do not copy code from another kernel. Its behaviour may point you to a document, and the
@@ -119,6 +119,8 @@ assert!(device.is_ok());
 assert_eq!(registers.read_u32(0x18), Some(0));
 ```
 
+`registers.on_write` calls the test after each write of the driver, so that the test can
+answer like the device, and `raise_irq` ends a wait for an interrupt.
 `executor::block_on` runs a method, `fake_dma` hands out memory, and `device_read` and
 `device_write` access that memory as the device would. Test at least a missing resource, a
 region that is too short, the values written during the probe, and every error the device

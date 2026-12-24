@@ -97,6 +97,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtio"
+version = "0.1.0"
+dependencies = [
+ "framework",
+ "virtio",
+]
+
+[[package]]
 name = "watchdog"
 version = "0.1.0"
 dependencies = [

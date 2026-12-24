@@ -76,7 +76,10 @@ pub fn run<D>(
         match (driver.probe)(resources(&fdt, node)) {
             Ok(driver) => sink(driver),
             Err(error) => {
-                log.error(format_args!("probe {path}: {error}"));
+                // An empty slot is worth a message only when something should be there.
+                if entry.required || error != DriverError::NotPresent {
+                    log.error(format_args!("probe {path}: {error}"));
+                }
                 record_failure(&mut first_required_failure);
             }
         }

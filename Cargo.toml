@@ -5,6 +5,7 @@ resolver = "2"
 members = [
     "framework",
     "kernel",
+    "bus/virtio",
     "class/serial",
     "class/irq",
     "class/watchdog",
@@ -21,6 +22,7 @@ members = [
 # Host-testable crates; the kernel binary only builds for bare-metal targets.
 default-members = [
     "framework",
+    "bus/virtio",
     "class/serial",
     "class/irq",
     "class/watchdog",

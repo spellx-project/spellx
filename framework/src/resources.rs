@@ -22,6 +22,12 @@ pub enum DriverError {
     MissingIrq,
     MissingDma,
     InvalidSpecifier,
+    /// The devicetree describes a place for a device, and it is empty.
+    NotPresent,
+    /// The device speaks another version of its interface.
+    UnsupportedVersion,
+    /// A bus found a device that no driver of this kernel knows.
+    UnknownDevice(u32),
     Device,
     Mmio(MmioError),
     Dma(DmaError),
@@ -35,6 +41,9 @@ impl fmt::Display for DriverError {
             Self::MissingIrq => f.write_str("missing IRQ resource"),
             Self::MissingDma => f.write_str("missing DMA resource"),
             Self::InvalidSpecifier => f.write_str("invalid interrupt specifier"),
+            Self::NotPresent => f.write_str("no device"),
+            Self::UnsupportedVersion => f.write_str("unsupported version of the device"),
+            Self::UnknownDevice(id) => write!(f, "no driver for device {id}"),
             Self::Device => f.write_str("device error"),
             Self::Mmio(error) => write!(f, "MMIO error: {error}"),
             Self::Dma(error) => write!(f, "DMA error: {error}"),

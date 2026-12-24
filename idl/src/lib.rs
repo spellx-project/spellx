@@ -485,6 +485,9 @@ fn validate_schema(schema: &Schema) -> Result<(), String> {
             validate_type(schema, &field.ty)?;
         }
     }
+    for item in &schema.structs {
+        type_size(schema, &Type::Named(item.name.clone()))?;
+    }
     for item in &schema.enums {
         if item.variants.is_empty() {
             return Err(format!("enum '{}' has no variants", item.name));
@@ -504,8 +507,12 @@ fn validate_schema(schema: &Schema) -> Result<(), String> {
         }
     }
     if let Some(error) = &schema.interface.error {
-        if find_enum(schema, error).is_none() {
+        let Some(item) = find_enum(schema, error) else {
             return Err(format!("unknown error enum '{error}'"));
+        };
+        // A response starts with the error value, and zero there means success.
+        if item.variants.iter().any(|(_, value)| *value == 0) {
+            return Err(format!("error enum '{error}' uses the value 0"));
         }
     }
     let mut member_names = BTreeSet::new();
@@ -561,6 +568,9 @@ fn validate_schema(schema: &Schema) -> Result<(), String> {
             return Err(format!("duplicate interface member '{}'", event.name));
         }
         if let Some(payload) = &event.payload {
+            if payload.is_handle() {
+                return Err(format!("event '{}' cannot carry a handle", event.name));
+            }
             validate_type(schema, payload)?;
             let size = type_size(schema, payload)?;
             if WIRE_HEADER + size > WIRE_MAX_MESSAGE {
@@ -593,6 +603,10 @@ fn validate_type(schema: &Schema, ty: &Type) -> Result<(), String> {
 }
 
 fn type_size(schema: &Schema, ty: &Type) -> Result<usize, String> {
+    nested_type_size(schema, ty, 0)
+}
+
+fn nested_type_size(schema: &Schema, ty: &Type, depth: usize) -> Result<usize, String> {
     match ty {
         Type::U32 | Type::I32 => Ok(4),
         Type::U64 | Type::I64 => Ok(8),
@@ -602,10 +616,14 @@ fn type_size(schema: &Schema, ty: &Type) -> Result<usize, String> {
                 return Ok(4);
             }
             let item = find_struct(schema, name).ok_or_else(|| format!("unknown type '{name}'"))?;
+            // Nesting deeper than the number of structs has to repeat one.
+            if depth >= schema.structs.len() {
+                return Err(format!("struct '{name}' contains itself"));
+            }
             let mut total = 0usize;
             for field in &item.fields {
                 total = total
-                    .checked_add(type_size(schema, &field.ty)?)
+                    .checked_add(nested_type_size(schema, &field.ty, depth + 1)?)
                     .ok_or_else(|| String::from("message size overflow"))?;
             }
             Ok(total)

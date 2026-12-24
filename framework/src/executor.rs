@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+//! Runs one future per CPU to completion and queues work for the scheduler.
+
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
+use crate::cpu;
 use crate::spin::IrqSpinLock;
 
 const RUN_QUEUE_CAPACITY: usize = 64;
@@ -78,86 +81,70 @@ impl Default for RunQueue {
     }
 }
 
-static RUN_QUEUE: RunQueue = RunQueue::new();
-static NEXT_TASK_ID: AtomicUsize = AtomicUsize::new(1);
+/// Set when a task that a CPU waits for in `block_on` may make progress.
+static WOKEN: [AtomicBool; cpu::MAX_CPUS] = [const { AtomicBool::new(false) }; cpu::MAX_CPUS];
 
-struct TaskState {
-    id: usize,
-    woken: AtomicBool,
+static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, drop_waker);
+
+/// The waker holds only a CPU number, so one that outlives its `block_on`, for
+/// example because an interrupt on another CPU is about to use it, stays valid.
+fn raw_waker(cpu: usize) -> RawWaker {
+    RawWaker::new(core::ptr::without_provenance(cpu), &VTABLE)
 }
 
-static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
-
 unsafe fn clone(data: *const ()) -> RawWaker {
-    RawWaker::new(data, &VTABLE)
+    raw_waker(data.addr())
 }
 
 unsafe fn wake(data: *const ()) {
-    // SAFETY: the pointer comes from the TaskState on the block_on stack,
-    // which remains alive until the future completes and all waits clear
-    // their stored wakers.
-    unsafe { wake_by_ref(data) }
-}
-
-unsafe fn wake_by_ref(data: *const ()) {
-    // SAFETY: see `wake`; the state is alive for the duration of the waker.
-    let state = unsafe { &*(data as *const TaskState) };
-    state.woken.store(true, Ordering::Release);
-    let _ = RUN_QUEUE.push(state.id);
+    let cpu = data.addr();
+    if let Some(woken) = WOKEN.get(cpu) {
+        woken.store(true, Ordering::Release);
+    }
+    // The interrupt that wakes the task may be delivered to another CPU than the
+    // one that sleeps.
+    if cpu != cpu::current_id() {
+        let _ = crate::ipi::send(cpu);
+    }
 }
 
 unsafe fn drop_waker(_data: *const ()) {}
 
+/// Runs `future` to completion on this CPU and sleeps while it is pending.
 pub fn block_on<F: Future>(future: F) -> F::Output {
-    let state = TaskState {
-        id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
-        woken: AtomicBool::new(false),
-    };
-    // SAFETY: `state` lives on this stack frame until the function returns;
-    // stored wakers are cleared by the futures' Drop implementations before
-    // returning, and no other core exists.
-    let raw = RawWaker::new(&state as *const TaskState as *const (), &VTABLE);
-    // SAFETY: `raw` follows the RawWaker contract for this vtable.
-    let waker = unsafe { Waker::from_raw(raw) };
+    let cpu = cpu::current_id();
+    // SAFETY: the vtable functions accept any data value and own no resources,
+    // so they uphold the RawWaker contract.
+    let waker = unsafe { Waker::from_raw(raw_waker(cpu)) };
     let mut cx = Context::from_waker(&waker);
     let mut future = core::pin::pin!(future);
 
     loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            drain_task(state.id);
+            // This call may run inside the poll of another `block_on`, for
+            // example to print, and may have used up its wakeup.
+            if let Some(woken) = WOKEN.get(cpu) {
+                woken.store(true, Ordering::Release);
+            }
             return output;
         }
-        wait_for_wake(&state);
+        wait_for_wake(cpu);
     }
 }
 
-fn drain_task(task_id: usize) {
-    while let Some(id) = RUN_QUEUE.pop() {
-        if id == task_id {
-            continue;
+/// Returns when the task may have been woken. An early return only costs a poll.
+fn wait_for_wake(cpu: usize) {
+    // Check and sleep with IRQs masked so an interrupt cannot arrive between the
+    // wake flag check and WFI. A pending interrupt still wakes WFI even while
+    // masked; interrupts are unmasked right afterwards.
+    crate::arch::without_interrupts(|| {
+        let woken = WOKEN
+            .get(cpu)
+            .is_none_or(|woken| woken.swap(false, Ordering::AcqRel));
+        if !woken {
+            crate::arch::wait_for_interrupt();
         }
-    }
-}
-
-fn wait_for_wake(state: &TaskState) {
-    loop {
-        if state.woken.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        match RUN_QUEUE.pop() {
-            Some(id) if id == state.id => return,
-            Some(_) => continue,
-            None => {}
-        }
-        // Check and sleep with IRQs masked so an interrupt cannot arrive
-        // between the wake flag check and WFI. A pending interrupt still wakes
-        // WFI even while masked; interrupts are unmasked right afterwards.
-        crate::arch::without_interrupts(|| {
-            if !state.woken.load(Ordering::Acquire) && RUN_QUEUE.is_empty() {
-                crate::arch::wait_for_interrupt();
-            }
-        });
-    }
+    });
 }
 
 pub struct YieldNow {

@@ -186,6 +186,10 @@ pub fn write_satp(value: u64) {
     }
 }
 
+pub fn flush_user_tlb() {
+    flush_tlb();
+}
+
 pub fn flush_tlb() {
     // SAFETY: invalidating all supervisor translations after switching roots.
     unsafe {

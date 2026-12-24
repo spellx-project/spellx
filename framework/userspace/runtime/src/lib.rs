@@ -7,6 +7,13 @@
 #[path = "../../../src/user_abi.rs"]
 pub mod abi;
 
+#[path = "../../../src/font.rs"]
+pub mod font;
+
+#[path = "../../../../idl/generated/spellx_ipc.rs"]
+#[rustfmt::skip]
+pub mod ipc;
+
 #[cfg(target_arch = "aarch64")]
 unsafe fn syscall6(
     number: u64,
@@ -167,6 +174,24 @@ pub fn memory_map(handle: u64) -> Result<u64, i64> {
     result(first)
 }
 
+pub fn memory_unmap(address: u64) -> Result<(), i64> {
+    let (first, _) = syscall_raw(abi::SYSCALL_MEMORY_UNMAP, address, 0, 0, 0, 0, 0);
+    result(first).map(|_| ())
+}
+
+pub fn initramfs_open(handle: u64, path: &[u8]) -> Result<u64, i64> {
+    let (first, _) = syscall_raw(
+        abi::SYSCALL_INITRAMFS_OPEN,
+        handle,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        0,
+        0,
+        0,
+    );
+    result(first)
+}
+
 pub fn ring_enter(handle: u64, min_complete: u64) -> Result<u64, i64> {
     let (first, _) = syscall_raw(abi::SYSCALL_RING_ENTER, handle, min_complete, 0, 0, 0, 0);
     result(first)
@@ -297,6 +322,153 @@ pub fn trigger_user_fault() -> ! {
     // SAFETY: the address is intentionally unmapped to trigger a user fault.
     let _ = unsafe { core::ptr::read_volatile(pointer) };
     exit(2)
+}
+
+pub struct ChannelTransport {
+    channel: u64,
+}
+
+impl ChannelTransport {
+    pub fn new(channel: u64) -> Self {
+        Self { channel }
+    }
+}
+
+impl ipc::Transport for ChannelTransport {
+    fn call(
+        &mut self,
+        request: &[u8],
+        handles: &[u64],
+        response: &mut [u8],
+        response_handles: &mut [u64],
+    ) -> Result<(usize, usize), i64> {
+        channel_write(self.channel, request, handles)?;
+        channel_read(self.channel, response, response_handles)
+    }
+
+    fn send_event(&mut self, event: &[u8], handles: &[u64]) -> Result<usize, i64> {
+        channel_write(self.channel, event, handles)
+    }
+
+    fn receive_event(
+        &mut self,
+        event: &mut [u8],
+        handles: &mut [u64],
+    ) -> Result<(usize, usize), i64> {
+        channel_read(self.channel, event, handles)
+    }
+}
+
+pub fn read_u64(address: u64, offset: usize) -> u64 {
+    let target = (address as usize).wrapping_add(offset) as *const u64;
+    // SAFETY: callers only pass offsets inside a mapped memory object.
+    unsafe { core::ptr::read_unaligned(target) }
+}
+
+pub fn write_u64(address: u64, offset: usize, value: u64) {
+    let target = (address as usize).wrapping_add(offset) as *mut u64;
+    // SAFETY: callers only pass offsets inside a mapped memory object.
+    unsafe { core::ptr::write_unaligned(target, value) };
+}
+
+pub struct Surface {
+    address: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+impl Surface {
+    pub fn new(address: u64, width: u32, height: u32, stride: u32) -> Option<Self> {
+        let minimum = u64::from(width).checked_mul(4)?;
+        if width == 0 || height == 0 || u64::from(stride) < minimum {
+            return None;
+        }
+        let len = usize::try_from(u64::from(stride).checked_mul(u64::from(height))?).ok()?;
+        let address = usize::try_from(address).ok()?;
+        address.checked_add(len)?;
+        Some(Self {
+            address,
+            width,
+            height,
+            stride,
+        })
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        let len = (self.stride as usize).saturating_mul(self.height as usize);
+        // SAFETY: the kernel mapped this memory object read-write at this address
+        // for the lifetime of the shell process.
+        unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, len) }
+    }
+
+    pub fn fill_rect(&mut self, x: u32, y: u32, width: u32, height: u32, color: u32) {
+        let end_x = match x.checked_add(width) {
+            Some(value) if value <= self.width => value,
+            _ => return,
+        };
+        let end_y = match y.checked_add(height) {
+            Some(value) if value <= self.height => value,
+            _ => return,
+        };
+        let pixel = color.to_le_bytes();
+        let mut row = y;
+        while row < end_y {
+            let row_start = match (row as usize).checked_mul(self.stride as usize) {
+                Some(value) => value,
+                None => return,
+            };
+            let start = match row_start.checked_add(x as usize * 4) {
+                Some(value) => value,
+                None => return,
+            };
+            let end = match row_start.checked_add(end_x as usize * 4) {
+                Some(value) => value,
+                None => return,
+            };
+            let bytes = self.bytes();
+            if let Some(slice) = bytes.get_mut(start..end) {
+                for chunk in slice.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&pixel);
+                }
+            }
+            row = row.saturating_add(1);
+        }
+    }
+
+    pub fn draw_text(
+        &mut self,
+        x: u32,
+        y: u32,
+        scale: u32,
+        text: &[u8],
+        foreground: u32,
+        background: u32,
+    ) {
+        let scale = scale.max(1);
+        let mut cursor = x;
+        for &byte in text {
+            if byte == b'\n' {
+                continue;
+            }
+            let glyph = font::glyph(byte);
+            for glyph_y in 0..font::GLYPH_HEIGHT {
+                let bits = glyph.get(glyph_y as usize).copied().unwrap_or(0);
+                for glyph_x in 0..font::GLYPH_WIDTH {
+                    let mask = 0x80u8 >> glyph_x;
+                    let color = if bits & mask != 0 {
+                        foreground
+                    } else {
+                        background
+                    };
+                    let px = cursor.saturating_add(glyph_x.saturating_mul(scale));
+                    let py = y.saturating_add(glyph_y.saturating_mul(scale));
+                    self.fill_rect(px, py, scale, scale, color);
+                }
+            }
+            cursor = cursor.saturating_add(font::GLYPH_WIDTH.saturating_add(1).saturating_mul(scale));
+        }
+    }
 }
 
 #[macro_export]

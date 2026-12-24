@@ -79,6 +79,7 @@ pub enum PageTableError {
     AddressOverflow,
     AddressOutOfRange,
     AlreadyMapped,
+    NotMapped,
     OutOfMemory,
     InvalidDescriptor,
     InvalidTableAddress,
@@ -92,6 +93,7 @@ impl fmt::Display for PageTableError {
             Self::AddressOverflow => "address range overflows",
             Self::AddressOutOfRange => "address is outside the architecture range",
             Self::AlreadyMapped => "page is already mapped",
+            Self::NotMapped => "page is not mapped",
             Self::OutOfMemory => "no memory for a page table",
             Self::InvalidDescriptor => "invalid page table descriptor",
             Self::InvalidTableAddress => "page table address is not a valid page",
@@ -524,6 +526,55 @@ impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
                 .checked_add(offset)
                 .ok_or(PageTableError::AddressOverflow)?;
             self.map_page(page_va, page_pa, mapping)?;
+        }
+        Ok(())
+    }
+
+    pub fn unmap_page(&mut self, va: usize) -> Result<(), PageTableError> {
+        if !va.is_multiple_of(PAGE_SIZE) {
+            return Err(PageTableError::InvalidAlignment);
+        }
+        if !A::valid_va(va) {
+            return Err(PageTableError::AddressOutOfRange);
+        }
+        let mut table = self.root;
+        let mut level = A::ROOT_LEVEL;
+        loop {
+            let index = A::index(va, level).ok_or(PageTableError::InvalidDescriptor)?;
+            if index >= A::ENTRY_COUNT {
+                return Err(PageTableError::AddressOutOfRange);
+            }
+            let entry = self.storage.read_entry(table, index);
+            if level == A::LEAF_LEVEL {
+                if entry == 0 {
+                    return Err(PageTableError::NotMapped);
+                }
+                self.storage.write_entry(table, index, 0);
+                return Ok(());
+            }
+            if entry == 0 {
+                return Err(PageTableError::NotMapped);
+            }
+            table = A::table_address(entry).ok_or(PageTableError::InvalidDescriptor)?;
+            level = A::child_level(level).ok_or(PageTableError::InvalidDescriptor)?;
+        }
+    }
+
+    pub fn unmap_range(&mut self, va: usize, len: usize) -> Result<(), PageTableError> {
+        if !va.is_multiple_of(PAGE_SIZE) {
+            return Err(PageTableError::InvalidAlignment);
+        }
+        if !len.is_multiple_of(PAGE_SIZE) {
+            return Err(PageTableError::InvalidLength);
+        }
+        va.checked_add(len).ok_or(PageTableError::AddressOverflow)?;
+        let pages = len / PAGE_SIZE;
+        for page in 0..pages {
+            let offset = page * PAGE_SIZE;
+            let page_va = va
+                .checked_add(offset)
+                .ok_or(PageTableError::AddressOverflow)?;
+            self.unmap_page(page_va)?;
         }
         Ok(())
     }

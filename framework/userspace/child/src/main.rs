@@ -15,6 +15,8 @@ fn main(arg: u64) -> ! {
         1 => runtime::trigger_user_fault(),
         2 => run_selftests(),
         3 => run_busy_worker(),
+        6 => run_unmap_first(),
+        7 => run_unmap_second(),
         _ => runtime::exit(2),
     }
 }
@@ -514,6 +516,223 @@ fn test_ring_handle_transfer() -> bool {
     ok
 }
 
+const MEMORY_MAGIC: u64 = 0x5350_454c_4c58_3031;
+
+fn test_memory_rights_and_zero() -> bool {
+    let handle = match runtime::memory_create(4096) {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    let address = match runtime::memory_map(handle) {
+        Ok(address) => address,
+        Err(_) => {
+            let _ = runtime::handle_close(handle);
+            return false;
+        }
+    };
+    let mut ok = runtime::read_u64(address, 0) == 0
+        && runtime::read_u64(address, 4088) == 0;
+    runtime::write_u64(address, 0, MEMORY_MAGIC);
+    runtime::write_u64(address, 4088, MEMORY_MAGIC ^ 0x55);
+    let read_only = match runtime::handle_duplicate(handle, abi::RIGHT_READ | abi::RIGHT_MAP) {
+        Ok(handle) => handle,
+        Err(_) => {
+            let _ = runtime::handle_close(handle);
+            return false;
+        }
+    };
+    let read_only_address = match runtime::memory_map(read_only) {
+        Ok(address) => address,
+        Err(_) => {
+            let _ = runtime::handle_close(read_only);
+            let _ = runtime::handle_close(handle);
+            return false;
+        }
+    };
+    ok = ok && runtime::read_u64(read_only_address, 0) == MEMORY_MAGIC;
+    let write_only = match runtime::handle_duplicate(handle, abi::RIGHT_WRITE | abi::RIGHT_MAP) {
+        Ok(handle) => handle,
+        Err(_) => {
+            let _ = runtime::handle_close(read_only);
+            let _ = runtime::handle_close(handle);
+            return false;
+        }
+    };
+    ok = ok && matches!(runtime::memory_map(write_only), Err(abi::ERR_ACCESS_DENIED));
+    let _ = runtime::handle_close(write_only);
+    let _ = runtime::handle_close(handle);
+    ok = ok && runtime::read_u64(read_only_address, 0) == MEMORY_MAGIC;
+    ok = ok && runtime::memory_unmap(read_only_address).is_ok();
+    ok = ok && matches!(runtime::memory_unmap(read_only_address), Err(abi::ERR_INVALID_ARGUMENT));
+    ok = ok && runtime::memory_unmap(address).is_ok();
+    let _ = runtime::handle_close(read_only);
+
+    let recycled = match runtime::memory_create(4096) {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    let recycled_address = match runtime::memory_map(recycled) {
+        Ok(address) => address,
+        Err(_) => {
+            let _ = runtime::handle_close(recycled);
+            return false;
+        }
+    };
+    ok = ok
+        && runtime::read_u64(recycled_address, 0) == 0
+        && runtime::read_u64(recycled_address, 4088) == 0;
+    let _ = runtime::memory_unmap(recycled_address);
+    let _ = runtime::handle_close(recycled);
+    ok
+}
+
+fn test_memory_share() -> bool {
+    let handle = match runtime::memory_create(4096) {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    let address = match runtime::memory_map(handle) {
+        Ok(address) => address,
+        Err(_) => {
+            let _ = runtime::handle_close(handle);
+            return false;
+        }
+    };
+    runtime::write_u64(address, 0, MEMORY_MAGIC);
+    let shared = match runtime::handle_duplicate(
+        handle,
+        abi::RIGHT_READ | abi::RIGHT_MAP | abi::RIGHT_TRANSFER,
+    ) {
+        Ok(handle) => handle,
+        Err(_) => {
+            let _ = runtime::memory_unmap(address);
+            let _ = runtime::handle_close(handle);
+            return false;
+        }
+    };
+    let (a, b) = match runtime::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = runtime::memory_unmap(address);
+            let _ = runtime::handle_close(shared);
+            let _ = runtime::handle_close(handle);
+            return false;
+        }
+    };
+    let mut ok = runtime::channel_write(a, b"m", &[shared]).is_ok();
+    let mut data = [0u8; 4];
+    let mut handles = [0u64; abi::MAX_MESSAGE_HANDLES];
+    let received = match runtime::channel_read(b, &mut data, &mut handles) {
+        Ok((1, 1)) => handles.first().copied(),
+        _ => None,
+    };
+    let Some(received) = received else {
+        let _ = runtime::handle_close(a);
+        let _ = runtime::handle_close(b);
+        let _ = runtime::memory_unmap(address);
+        let _ = runtime::handle_close(handle);
+        return false;
+    };
+    ok = ok
+        && runtime::handle_rights(received)
+            == Ok(abi::RIGHT_READ | abi::RIGHT_MAP | abi::RIGHT_TRANSFER);
+    let received_address = match runtime::memory_map(received) {
+        Ok(address) => address,
+        Err(_) => {
+            let _ = runtime::handle_close(a);
+            let _ = runtime::handle_close(b);
+            let _ = runtime::memory_unmap(address);
+            let _ = runtime::handle_close(received);
+            let _ = runtime::handle_close(handle);
+            return false;
+        }
+    };
+    let _ = runtime::handle_close(received);
+    let _ = runtime::handle_close(handle);
+    ok = ok && runtime::read_u64(received_address, 0) == MEMORY_MAGIC;
+    ok = ok && runtime::memory_unmap(received_address).is_ok();
+    let _ = runtime::memory_unmap(address);
+    let _ = runtime::handle_close(a);
+    let _ = runtime::handle_close(b);
+    ok
+}
+
+fn test_memory_unmap() -> bool {
+    let handle = match runtime::memory_create(8192) {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    let address = match runtime::memory_map(handle) {
+        Ok(address) => address,
+        Err(_) => {
+            let _ = runtime::handle_close(handle);
+            return false;
+        }
+    };
+    runtime::write_u64(address, 0, MEMORY_MAGIC);
+    let ok = runtime::memory_unmap(address).is_ok()
+        && matches!(runtime::memory_unmap(address), Err(abi::ERR_INVALID_ARGUMENT))
+        && runtime::handle_close(handle).is_ok();
+    ok
+}
+
+fn run_unmap_first() -> ! {
+    let memory = abi::initial_handle(0);
+    let address = match runtime::memory_map(memory) {
+        Ok(address) => address,
+        Err(_) => runtime::exit(1),
+    };
+    runtime::write_u64(address, 0, MEMORY_MAGIC);
+    runtime::write_u64(address, 8, 0);
+    runtime::write_u64(address, 16, 0);
+    let mut spins = 0u32;
+    while runtime::read_u64(address, 8) == 0 && spins < 2_000_000 {
+        let _ = runtime::yield_now();
+        spins = spins.saturating_add(1);
+    }
+    if spins >= 2_000_000 {
+        runtime::exit(3);
+    }
+    runtime::write_u64(address, 16, 1);
+    if runtime::memory_unmap(address).is_err() {
+        runtime::exit(4);
+    }
+    let _ = runtime::handle_close(memory);
+    runtime::exit(0)
+}
+
+fn run_unmap_second() -> ! {
+    let memory = abi::initial_handle(0);
+    let address = match runtime::memory_map(memory) {
+        Ok(address) => address,
+        Err(_) => runtime::exit(1),
+    };
+    runtime::write_u64(address, 8, 1);
+    let mut spins = 0u32;
+    while runtime::read_u64(address, 16) == 0 && spins < 2_000_000 {
+        let _ = runtime::yield_now();
+        spins = spins.saturating_add(1);
+    }
+    if spins >= 2_000_000 {
+        runtime::exit(5);
+    }
+    let mut index = 0u32;
+    while index < 250_000 {
+        if runtime::read_u64(address, 0) != MEMORY_MAGIC {
+            runtime::exit(6);
+        }
+        if index.is_multiple_of(256) {
+            let _ = runtime::yield_now();
+        }
+        index = index.saturating_add(1);
+    }
+    if runtime::memory_unmap(address).is_err() {
+        runtime::exit(7);
+    }
+    let _ = runtime::handle_close(memory);
+    runtime::exit(0)
+}
+
 fn run_selftests() -> ! {
     let log = abi::initial_handle(0);
     let mut all = true;
@@ -614,6 +833,33 @@ fn run_selftests() -> ! {
         pass,
         b"selftest: ring handle transfer pass=true\n",
         b"selftest: ring handle transfer pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_memory_rights_and_zero();
+    report(
+        log,
+        pass,
+        b"selftest: memory rights and zero pass=true\n",
+        b"selftest: memory rights and zero pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_memory_share();
+    report(
+        log,
+        pass,
+        b"selftest: memory share rights pass=true\n",
+        b"selftest: memory share rights pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_memory_unmap();
+    report(
+        log,
+        pass,
+        b"selftest: memory unmap tlb pass=true\n",
+        b"selftest: memory unmap tlb pass=false\n",
     );
     all = all && pass;
 

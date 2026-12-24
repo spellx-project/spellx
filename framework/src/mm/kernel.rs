@@ -691,6 +691,17 @@ pub fn protections() -> Protections {
     }
 }
 
+pub fn direct_map_bytes(base: usize, len: usize) -> Option<&'static [u8]> {
+    if !MMU_ACTIVE.load(Ordering::Acquire) || len == 0 {
+        return None;
+    }
+    base.checked_add(len)?;
+    let virt = DIRECT_MAP_BASE.checked_add(base)?;
+    // SAFETY: the direct map covers every RAM region from the boot memory map
+    // and the caller only passes a validated initramfs region inside RAM.
+    Some(unsafe { core::slice::from_raw_parts(virt as *const u8, len) })
+}
+
 pub(crate) fn memory_address(phys: usize) -> usize {
     if MMU_ACTIVE.load(Ordering::Acquire) {
         DIRECT_MAP_BASE.wrapping_add(phys)

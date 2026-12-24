@@ -194,6 +194,58 @@ impl MmioRegion {
         }
     }
 
+    pub fn write_bytes(&self, offset: usize, bytes: &[u8]) -> Result<(), MmioError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(bytes.len()).ok_or(MmioError::OutOfBounds)?;
+        if end > self.len {
+            return Err(MmioError::OutOfBounds);
+        }
+        self.base
+            .checked_add(offset)
+            .and_then(|address| address.checked_add(bytes.len()))
+            .ok_or(MmioError::OutOfBounds)?;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let mut memory = self.memory.borrow_mut();
+            let target = memory
+                .get_mut(offset..end)
+                .ok_or(MmioError::OutOfBounds)?;
+            target.copy_from_slice(bytes);
+            Ok(())
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            let address = self.address(offset);
+            match self.kind {
+                RegionKind::Memory => {
+                    // SAFETY: the region is validated RAM, the range was
+                    // bounds-checked, and direct-map memory is writable.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            address as *mut u8,
+                            bytes.len(),
+                        );
+                    }
+                    Ok(())
+                }
+                RegionKind::Device => {
+                    for (index, &byte) in bytes.iter().enumerate() {
+                        let target = address
+                            .checked_add(index)
+                            .ok_or(MmioError::OutOfBounds)?;
+                        // SAFETY: check_access validated each byte of the
+                        // device range before the loop.
+                        unsafe { core::ptr::write_volatile(target as *mut u8, byte) };
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+
     pub fn base(&self) -> usize {
         self.base
     }

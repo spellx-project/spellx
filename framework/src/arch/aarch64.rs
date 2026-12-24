@@ -290,6 +290,18 @@ pub fn write_ttbr1_el1(value: u64) {
     }
 }
 
+pub fn flush_user_tlb() {
+    // SAFETY: invalidating all EL1 stage-1 translations for the current
+    // address space is required after clearing user leaves; TTBR0 stays
+    // intact because this may run from a trap returning to user mode.
+    unsafe {
+        asm!("dsb ishst", options(nomem, nostack, preserves_flags));
+        asm!("tlbi vmalle1", options(nomem, nostack, preserves_flags));
+        asm!("dsb ish", options(nomem, nostack, preserves_flags));
+        asm!("isb", options(nomem, nostack, preserves_flags));
+    }
+}
+
 pub fn tlb_flush_all() {
     // SAFETY: invalidating all EL1 stage-1 translations is safe and required
     // after replacing the page tables.

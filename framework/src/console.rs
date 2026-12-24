@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::spin::SpinLock;
 
@@ -25,10 +25,19 @@ static EARLY_LOG: EarlyLog = EarlyLog(UnsafeCell::new(EarlyState {
 }));
 
 static WRITER: AtomicUsize = AtomicUsize::new(0);
+static PANIC_MODE: AtomicBool = AtomicBool::new(false);
 static WRITE_LOCK: SpinLock<()> = SpinLock::new(());
 
 pub fn set_writer(writer: fn(&[u8])) {
     WRITER.store(writer as usize, Ordering::Release);
+}
+
+pub fn begin_panic() {
+    PANIC_MODE.store(true, Ordering::Release);
+}
+
+pub fn in_panic() -> bool {
+    PANIC_MODE.load(Ordering::Acquire)
 }
 
 pub fn has_writer() -> bool {

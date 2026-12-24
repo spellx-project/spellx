@@ -18,6 +18,8 @@ pub const SYSCALL_EVENT_SIGNAL: u64 = 12;
 pub const SYSCALL_SPAWN: u64 = 13;
 pub const SYSCALL_PROCESS_WAIT: u64 = 14;
 pub const SYSCALL_YIELD: u64 = 15;
+pub const SYSCALL_MEMORY_UNMAP: u64 = 16;
+pub const SYSCALL_INITRAMFS_OPEN: u64 = 17;
 
 pub const RIGHT_READ: u32 = 1 << 0;
 pub const RIGHT_WRITE: u32 = 1 << 1;
@@ -38,6 +40,7 @@ pub const ERR_PEER_CLOSED: i64 = -6;
 pub const ERR_NO_MEMORY: i64 = -7;
 pub const ERR_NO_SPACE: i64 = -8;
 pub const ERR_UNSUPPORTED: i64 = -9;
+pub const ERR_NOT_FOUND: i64 = -10;
 
 pub const MAX_MESSAGE_BYTES: usize = 256;
 pub const MAX_MESSAGE_HANDLES: usize = 4;

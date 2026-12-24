@@ -170,6 +170,24 @@ impl UserSpace {
             .map_range(va, pa, len, mapping)
             .map_err(UserError::PageTable)
     }
+
+    pub fn unmap_range(&mut self, va: usize, len: usize) -> Result<(), UserError> {
+        self.table
+            .unmap_range(va, len)
+            .map_err(UserError::PageTable)
+    }
+}
+
+/// Invalidates user translations on the current CPU without changing the
+/// active address-space root. Safe to call from an interrupt handler.
+pub fn flush_local_tlb() {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        crate::arch::flush_user_tlb();
+    }
 }
 
 fn read_physical_u64(address: usize) -> Option<u64> {

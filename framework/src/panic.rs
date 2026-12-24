@@ -75,6 +75,7 @@ impl fmt::Write for PanicBuffer {
 ))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    crate::console::begin_panic();
     let log_bytes = crate::log::global().as_bytes();
 
     let mut panic_buffer = PanicBuffer::new();

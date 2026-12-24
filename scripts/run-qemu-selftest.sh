@@ -65,7 +65,6 @@ stdin="$(mktemp -u)"
 mkfifo "$stdin"
 exec 3<>"$stdin"
 rm -f "$stdin"
-( sleep 1; printf 'Z' >&3 ) &
 timeout "${QEMU_TIMEOUT:-60}" "$qemu_bin" \
     "${qemu_args[@]}" \
     -m 256M \
@@ -76,10 +75,16 @@ timeout "${QEMU_TIMEOUT:-60}" "$qemu_bin" \
     -initrd "$initrd" \
     -kernel "$kernel" >"$log" 2>&1 <&3 &
 qemu_pid=$!
+# A key sent before the driver has set up the UART would be lost.
+key_sent=0
 while kill -0 "$qemu_pid" 2>/dev/null; do
     if grep -qaE '^SELFTEST (PASS|FAIL)' "$log"; then
         kill "$qemu_pid" 2>/dev/null || true
         break
+    fi
+    if [[ "$key_sent" == 0 ]] && grep -qa '^selftest: echo ready' "$log"; then
+        printf 'Z' >&3
+        key_sent=1
     fi
     sleep 0.5
 done

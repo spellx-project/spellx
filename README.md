@@ -30,7 +30,7 @@ These parts work and are tested in QEMU on AArch64 and RISC-V with every change:
 
 The kernel's tests also pass on a real phone, the Samsung Galaxy A30s, on all eight cores.
 
-Missing so far: storage, networking, USB, graphics beyond a text screen, power management and running Linux programs.
+Missing so far: storage on real hardware, networking, USB, graphics beyond a text screen, power management and running Linux programs.
 
 ## Try it
 

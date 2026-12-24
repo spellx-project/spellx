@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::mm::frame;
+use crate::mm::frame::{self, FrameSpan, SharedBytes};
 use crate::mm::paging::{
     Mapping, PageTable, PageTableArch, PageTableError, TableStorage, PAGE_SIZE,
 };
@@ -111,6 +111,11 @@ impl Drop for UserStorage {
     }
 }
 
+/// The page-table root of a [`UserSpace`]. Only a live space hands one out, so
+/// kernel code cannot make up an address to walk or to run from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserRoot(usize);
+
 pub struct UserSpace {
     table: PageTable<Platform, UserStorage>,
 }
@@ -143,37 +148,27 @@ impl UserSpace {
         Ok(Self { table })
     }
 
-    pub fn root_physical(&self) -> usize {
-        self.table.root()
+    pub fn root(&self) -> UserRoot {
+        UserRoot(self.table.root())
     }
 
-    pub fn map_page(&mut self, va: usize, pa: usize, mapping: Mapping) -> Result<(), UserError> {
-        if !mapping.is_user() || (mapping.writable() && mapping.executable()) {
-            return Err(UserError::NotUserMapping);
-        }
-        if mapping.executable() {
-            crate::arch::sync_instruction_cache(frame::GLOBAL.virtual_address(pa), PAGE_SIZE);
-        }
-        self.table
-            .map_page(va, pa, mapping)
-            .map_err(UserError::PageTable)
-    }
-
-    pub fn map_range(
+    /// Maps all of `span`. The caller keeps the span alive until the mapping is
+    /// gone from every CPU.
+    pub fn map_span(
         &mut self,
         va: usize,
-        pa: usize,
-        len: usize,
+        span: &FrameSpan,
         mapping: Mapping,
     ) -> Result<(), UserError> {
         if !mapping.is_user() || (mapping.writable() && mapping.executable()) {
             return Err(UserError::NotUserMapping);
         }
         if mapping.executable() {
-            crate::arch::sync_instruction_cache(frame::GLOBAL.virtual_address(pa), len);
+            let address = frame::GLOBAL.virtual_address(span.base());
+            crate::arch::sync_instruction_cache(address, span.len());
         }
         self.table
-            .map_range(va, pa, len, mapping)
+            .map_range(va, span.base(), span.len(), mapping)
             .map_err(UserError::PageTable)
     }
 
@@ -203,8 +198,8 @@ fn read_physical_u64(address: usize) -> Option<u64> {
     Some(unsafe { core::ptr::read_volatile(virt as *const u64) })
 }
 
-fn walk_user(root: usize, va: usize) -> Option<(usize, Mapping)> {
-    let mut table = root;
+fn walk_user(root: UserRoot, va: usize) -> Option<(usize, Mapping)> {
+    let mut table = root.0;
     let mut level = Platform::ROOT_LEVEL;
     loop {
         let index = Platform::index(va, level)?;
@@ -227,7 +222,7 @@ fn walk_user(root: usize, va: usize) -> Option<(usize, Mapping)> {
     }
 }
 
-pub fn copy_from_user(root: usize, va: usize, len: usize) -> Result<Vec<u8>, UserCopyError> {
+pub fn copy_from_user(root: UserRoot, va: usize, len: usize) -> Result<Vec<u8>, UserCopyError> {
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -235,7 +230,7 @@ pub fn copy_from_user(root: usize, va: usize, len: usize) -> Result<Vec<u8>, Use
         return Err(UserCopyError::TooLarge);
     }
     let end = va.checked_add(len).ok_or(UserCopyError::Overflow)?;
-    let mut output = Vec::with_capacity(len);
+    let mut output = alloc::vec![0u8; len];
     let mut cursor = va;
     while cursor < end {
         let (physical, mapping) = walk_user(root, cursor).ok_or(UserCopyError::BadPointer)?;
@@ -246,16 +241,20 @@ pub fn copy_from_user(root: usize, va: usize, len: usize) -> Result<Vec<u8>, Use
         let available = PAGE_SIZE - page_offset;
         let take = (end - cursor).min(available);
         let virt = frame::GLOBAL.virtual_address(physical);
+        let offset = cursor - va;
+        let target = output
+            .get_mut(offset..offset + take)
+            .ok_or(UserCopyError::Overflow)?;
         // SAFETY: the physical range belongs to a validated user page and is
-        // reachable through the writable kernel direct map.
-        let bytes = unsafe { core::slice::from_raw_parts(virt as *const u8, take) };
-        output.extend_from_slice(bytes);
+        // reachable through the kernel direct map.
+        let source = unsafe { SharedBytes::from_raw(virt, take) };
+        source.read(0, target);
         cursor = cursor.checked_add(take).ok_or(UserCopyError::Overflow)?;
     }
     Ok(output)
 }
 
-pub fn copy_to_user(root: usize, va: usize, data: &[u8]) -> Result<(), UserCopyError> {
+pub fn copy_to_user(root: UserRoot, va: usize, data: &[u8]) -> Result<(), UserCopyError> {
     if data.is_empty() {
         return Ok(());
     }
@@ -287,10 +286,12 @@ pub fn copy_to_user(root: usize, va: usize, data: &[u8]) -> Result<(), UserCopyE
             .get(offset..offset.saturating_add(take))
             .ok_or(UserCopyError::BadPointer)?;
         let virt = frame::GLOBAL.virtual_address(physical);
-        // SAFETY: the destination was validated as writable user memory and is
-        // reachable through the kernel direct map.
-        let destination = unsafe { core::slice::from_raw_parts_mut(virt as *mut u8, take) };
-        destination.copy_from_slice(source);
+        for (index, byte) in source.iter().enumerate() {
+            // SAFETY: the destination was validated as writable user memory and is
+            // reachable through the kernel direct map. A volatile write tolerates
+            // a program that uses the same memory on another CPU.
+            unsafe { core::ptr::write_volatile((virt + index) as *mut u8, *byte) };
+        }
         offset = offset.saturating_add(take);
         cursor = cursor.checked_add(take).ok_or(UserCopyError::Overflow)?;
     }
@@ -298,7 +299,7 @@ pub fn copy_to_user(root: usize, va: usize, data: &[u8]) -> Result<(), UserCopyE
 }
 
 pub fn validate_user_range(
-    root: usize,
+    root: UserRoot,
     va: usize,
     len: usize,
     writable: bool,
@@ -333,10 +334,10 @@ extern "C" {
     fn spellx_return_to_kernel() -> !;
 }
 
-pub fn enter_user(root: usize, frame: &TrapFrame) -> usize {
+pub fn enter_user(root: UserRoot, frame: &TrapFrame) -> usize {
     // SAFETY: the caller supplies a live user page-table root and a valid trap
     // frame; the assembly routine restores only kernel context on return.
-    let result = unsafe { spellx_enter_user(root, frame as *const TrapFrame) };
+    let result = unsafe { spellx_enter_user(root.0, frame as *const TrapFrame) };
     crate::arch::enable_interrupts();
     result
 }

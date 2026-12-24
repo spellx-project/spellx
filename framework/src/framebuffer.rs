@@ -5,6 +5,7 @@
 use core::fmt;
 
 use crate::fdt::{Fdt, FdtError, Node};
+use crate::mm::SharedBytes;
 use crate::mmio::{MmioError, MmioRegion};
 
 pub const PIXEL_FORMAT_A8R8G8B8: &str = "a8r8g8b8";
@@ -201,7 +202,7 @@ impl Framebuffer {
 
     pub fn present_damage(
         &self,
-        source: &[u8],
+        source: SharedBytes<'_>,
         damage: DamageRect,
     ) -> Result<(), FramebufferError> {
         self.info.validate()?;
@@ -247,15 +248,24 @@ impl Framebuffer {
             let source_start = row_offset
                 .checked_add(x_bytes)
                 .ok_or(FramebufferError::InvalidGeometry)?;
-            let source_end = source_start
-                .checked_add(row_len)
-                .ok_or(FramebufferError::InvalidGeometry)?;
-            let source_row = source
-                .get(source_start..source_end)
-                .ok_or(FramebufferError::RegionTooSmall)?;
-            self.region
-                .write_bytes(source_start, source_row)
-                .map_err(|_| FramebufferError::RegionTooSmall)?;
+            let mut copied = 0usize;
+            while copied < row_len {
+                let mut chunk = [0u8; 256];
+                let take = (row_len - copied).min(chunk.len());
+                let chunk = chunk
+                    .get_mut(..take)
+                    .ok_or(FramebufferError::RegionTooSmall)?;
+                let offset = source_start
+                    .checked_add(copied)
+                    .ok_or(FramebufferError::InvalidGeometry)?;
+                if !source.read(offset, chunk) {
+                    return Err(FramebufferError::RegionTooSmall);
+                }
+                self.region
+                    .write_bytes(offset, chunk)
+                    .map_err(|_| FramebufferError::RegionTooSmall)?;
+                copied += take;
+            }
             #[cfg(target_os = "none")]
             crate::mm::kernel::flush_memory_range(self.info.base + source_start, row_len);
             row = row.saturating_add(1);

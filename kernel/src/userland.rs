@@ -13,7 +13,7 @@ use framework::cpu::{self, MAX_CPUS};
 use framework::framebuffer::{DamageRect, Framebuffer};
 use framework::initramfs;
 use framework::mm::paging::{Mapping, PAGE_SIZE};
-use framework::mm::FrameSpan;
+use framework::mm::{FrameSpan, SharedBytes};
 use framework::slab::{Slab, SlabKey};
 use framework::spin::SpinLock;
 use framework::timer::{self, Timer};
@@ -759,10 +759,10 @@ fn decode_handles(bytes: &[u8]) -> Option<Vec<u64>> {
     Some(handles)
 }
 
-fn process_root(process: &ProcessObject) -> Option<usize> {
+fn process_root(process: &ProcessObject) -> Option<user::UserRoot> {
     let space_key = { *process.space.lock() }?;
     let space = get_space(space_key.slot)?;
-    let root = space.inner.lock().space.root_physical();
+    let root = space.inner.lock().space.root();
     Some(root)
 }
 
@@ -795,15 +795,7 @@ fn memory_backing_bytes(memory: &MemoryObject) -> Option<(Vec<u8>, bool)> {
     let backing = memory.backing.lock();
     match &*backing {
         MemoryBacking::Static(bytes) => Some((bytes.to_vec(), false)),
-        MemoryBacking::Frames(span) => Some((span.as_slice().to_vec(), true)),
-    }
-}
-
-fn memory_frame_range(memory: &MemoryObject) -> Option<(usize, usize)> {
-    let backing = memory.backing.lock();
-    match &*backing {
-        MemoryBacking::Static(_) => None,
-        MemoryBacking::Frames(span) => Some((span.base(), span.len())),
+        MemoryBacking::Frames(span) => Some((span.shared().to_vec(), true)),
     }
 }
 
@@ -2083,7 +2075,8 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
     let Some(memory_object) = get_memory(memory.slot) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
     };
-    let Some((base, len)) = memory_frame_range(&memory_object) else {
+    let backing = memory_object.backing.lock();
+    let MemoryBacking::Frames(span) = &*backing else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
     };
     let Some(space_key) = *process.space.lock() else {
@@ -2104,13 +2097,14 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
         if va == 0 {
             return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
         }
-        if let Err(error) = inner.space.map_range(va, base, len, mapping) {
+        if let Err(error) = inner.space.map_span(va, span, mapping) {
             let code = match error {
                 framework::user::UserError::PageTable(_) => ERR_NO_SPACE,
                 _ => ERR_INVALID_ARGUMENT,
             };
             return DispatchOutcome::Return(SyscallReturn::error(code));
         }
+        let len = span.len();
         let Some(next) = va.checked_add(len) else {
             return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
         };
@@ -2912,7 +2906,7 @@ fn elapsed_us(start: u64) -> u32 {
 
 fn present_source(
     pid: u64,
-    source: &[u8],
+    source: SharedBytes<'_>,
     damage: DamageRect,
 ) -> Result<crate::ipc::display::PresentResult, crate::ipc::display::Error> {
     let start = framework::arch::timer_counter();
@@ -2991,7 +2985,7 @@ impl crate::ipc::display::DisplayServer for KernelDisplayServer<'_> {
         };
         present_source(
             self.pid,
-            span.as_slice(),
+            span.shared(),
             DamageRect {
                 x: damage.x,
                 y: damage.y,
@@ -3641,9 +3635,9 @@ pub fn selftest_display() -> DisplaySelftest {
         width: info.width,
         height: info.height,
     };
-    let full = present_source(100, span.as_slice(), full_damage);
+    let full = present_source(100, span.shared(), full_damage);
     let rejected = matches!(
-        present_source(101, span.as_slice(), full_damage),
+        present_source(101, span.shared(), full_damage),
         Err(crate::ipc::display::Error::AccessDenied)
     );
     release_display_owner(100);
@@ -3653,7 +3647,7 @@ pub fn selftest_display() -> DisplaySelftest {
         width: info.width.min(32),
         height: info.height.min(32),
     };
-    let damage = present_source(101, span.as_slice(), small_damage);
+    let damage = present_source(101, span.shared(), small_damage);
     release_display_owner(101);
     result.rejected = rejected;
     let full_ok = full.is_ok();

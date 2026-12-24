@@ -7,7 +7,8 @@ pub mod kernel;
 pub mod paging;
 
 pub use frame::{
-    Frame, FrameAllocator, FrameError, FrameRange, FrameSpan, FrameStats, FRAME_SIZE, GLOBAL,
+    Frame, FrameAllocator, FrameError, FrameRange, FrameSpan, FrameStats, SharedBytes, FRAME_SIZE,
+    GLOBAL,
 };
 pub use heap::{format_oom, Heap};
 pub use paging::{

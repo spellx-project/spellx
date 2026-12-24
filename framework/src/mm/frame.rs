@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+use alloc::vec::Vec;
 use core::fmt;
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::boot::MemoryRegion;
@@ -228,7 +230,7 @@ impl FrameAllocator {
     /// Returns a previously allocated range to the allocator. The caller must
     /// own every frame in the range; addresses that are unaligned, reserved,
     /// out of range, or not currently allocated are rejected.
-    pub fn free_range(&self, base_addr: usize, count: usize) -> bool {
+    pub(crate) fn free_range(&self, base_addr: usize, count: usize) -> bool {
         if count == 0 || count > MAX_FRAMES || !base_addr.is_multiple_of(FRAME_SIZE) {
             return false;
         }
@@ -356,7 +358,7 @@ impl Frame<'_> {
     }
 
     /// Consumes the frame without returning it to the allocator. The caller
-    /// becomes responsible for releasing it with [`FrameAllocator::free_range`].
+    /// becomes responsible for releasing it with `FrameAllocator::free_range`.
     pub fn leak(self) -> usize {
         let addr = self.addr;
         core::mem::forget(self);
@@ -396,7 +398,7 @@ impl FrameRange<'_> {
 
     /// Consumes the range and returns its physical base without freeing the
     /// frames. The caller becomes responsible for returning them with
-    /// [`FrameAllocator::free_range`].
+    /// `FrameAllocator::free_range`.
     pub fn leak(self) -> usize {
         let addr = self.base_addr;
         core::mem::forget(self);
@@ -411,6 +413,89 @@ impl FrameRange<'_> {
 impl Drop for FrameRange<'_> {
     fn drop(&mut self) {
         self.allocator.release_index(self.index, self.count);
+    }
+}
+
+/// Memory that another CPU or a running program may write at the same time. It
+/// can only be copied, because a `&[u8]` would promise that it does not change.
+#[derive(Clone, Copy)]
+pub struct SharedBytes<'a> {
+    address: usize,
+    len: usize,
+    lifetime: PhantomData<&'a [u8]>,
+}
+
+impl<'a> SharedBytes<'a> {
+    pub fn from_slice(bytes: &'a [u8]) -> Self {
+        Self {
+            address: bytes.as_ptr() as usize,
+            len: bytes.len(),
+            lifetime: PhantomData,
+        }
+    }
+
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    /// Memory at a kernel virtual address.
+    ///
+    /// # Safety
+    ///
+    /// The range has to stay mapped and readable for the lifetime `'a`.
+    pub(crate) unsafe fn from_raw(address: usize, len: usize) -> Self {
+        Self {
+            address,
+            len,
+            lifetime: PhantomData,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Copies `output.len()` bytes from `offset`. Returns false and copies nothing
+    /// when the range is outside the memory.
+    pub fn read(&self, offset: usize, output: &mut [u8]) -> bool {
+        if offset
+            .checked_add(output.len())
+            .is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        let mut address = self.address + offset;
+        let mut output = output;
+        while !output.is_empty() {
+            let word = size_of::<u64>();
+            if address.is_multiple_of(word) && output.len() >= word {
+                // SAFETY: the word lies inside the readable range checked above
+                // and is aligned. A volatile read tolerates concurrent writes.
+                let value = unsafe { core::ptr::read_volatile(address as *const u64) };
+                let (head, tail) = output.split_at_mut(word);
+                head.copy_from_slice(&value.to_ne_bytes());
+                output = tail;
+                address += word;
+            } else {
+                // SAFETY: as above, for a single byte.
+                let value = unsafe { core::ptr::read_volatile(address as *const u8) };
+                let (head, tail) = output.split_at_mut(1);
+                head.fill(value);
+                output = tail;
+                address += 1;
+            }
+        }
+        true
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut output = alloc::vec![0u8; self.len];
+        self.read(0, &mut output);
+        output
     }
 }
 
@@ -449,13 +534,40 @@ impl FrameSpan {
         self.pages == 0
     }
 
-    pub fn as_slice(&self) -> &[u8] {
-        let virt = GLOBAL.virtual_address(self.base);
-        // SAFETY: this owned span maps validated zeroed physical frames through
-        // the direct map for the lifetime of the borrow.
-        unsafe { core::slice::from_raw_parts(virt as *const u8, self.len()) }
+    /// The contents, which programs that map the span may change at any time.
+    pub fn shared(&self) -> SharedBytes<'_> {
+        SharedBytes {
+            address: GLOBAL.virtual_address(self.base),
+            len: self.len(),
+            lifetime: PhantomData,
+        }
     }
 
+    /// Writes `input` at `offset` while programs may be using the span. Returns
+    /// false and writes nothing when the range is outside the span. Aligned words
+    /// are written in one piece.
+    pub fn write_shared(&self, offset: usize, input: &[u8]) -> bool {
+        if offset
+            .checked_add(input.len())
+            .is_none_or(|end| end > self.len())
+        {
+            return false;
+        }
+        let address = GLOBAL.virtual_address(self.base) + offset;
+        if let (true, Ok(word)) = (address.is_multiple_of(4), <[u8; 4]>::try_from(input)) {
+            // SAFETY: the range was checked, the address is aligned and the span
+            // owns writable frames. A volatile write tolerates concurrent use.
+            unsafe { core::ptr::write_volatile(address as *mut u32, u32::from_ne_bytes(word)) };
+            return true;
+        }
+        for (index, byte) in input.iter().enumerate() {
+            // SAFETY: as above, for a single byte.
+            unsafe { core::ptr::write_volatile((address + index) as *mut u8, *byte) };
+        }
+        true
+    }
+
+    /// The contents of a span that no program has mapped yet.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         let virt = GLOBAL.virtual_address(self.base);
         // SAFETY: `&mut self` proves exclusive ownership of the span; the

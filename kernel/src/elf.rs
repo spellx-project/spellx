@@ -197,7 +197,7 @@ pub fn load_image(image: &[u8]) -> Result<LoadedImage, ElfError> {
                 destination.copy_from_slice(source);
             }
             space
-                .map_range(vaddr, span.base(), len, mapping)
+                .map_span(vaddr, &span, mapping)
                 .map_err(ElfError::User)?;
             frames.push(span);
             ranges.push((vaddr, end));
@@ -215,12 +215,7 @@ pub fn load_image(image: &[u8]) -> Result<LoadedImage, ElfError> {
 
     let stack_span = FrameSpan::allocate(USER_STACK_PAGES).ok_or(ElfError::OutOfMemory)?;
     space
-        .map_range(
-            stack_bottom,
-            stack_span.base(),
-            stack_len,
-            Mapping::UserReadWrite,
-        )
+        .map_span(stack_bottom, &stack_span, Mapping::UserReadWrite)
         .map_err(ElfError::User)?;
     frames.push(stack_span);
 

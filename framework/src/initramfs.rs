@@ -194,6 +194,8 @@ pub fn parse(bytes: &[u8]) -> Result<Archive<'_>, InitramfsError> {
                 archive_len: next,
             });
         }
+        // `find . | cpio` writes names that start with "./".
+        let name = name.strip_prefix("./").unwrap_or(name);
         validate_name(name)?;
         if entries.iter().any(|entry: &Entry<'_>| entry.name == name) {
             return Err(InitramfsError::DuplicateEntry);
@@ -274,6 +276,40 @@ mod tests {
             assert!(parsed.lookup("./dir/file").is_some());
             assert!(parsed.lookup("missing").is_none());
             assert_eq!(parsed.archive_len(), bytes.len());
+        }
+    }
+
+    #[test]
+    fn leading_dot_slash_in_names_is_ignored() {
+        let mut bytes = Vec::new();
+        build_entry(&mut bytes, ".", b"", 1);
+        build_entry(&mut bytes, "./init", b"hello", 2);
+        build_entry(&mut bytes, TRAILER, b"", 3);
+        let parsed = parse(&bytes);
+        assert!(parsed.is_ok_and(|archive| archive
+            .lookup("/init")
+            .is_some_and(|entry| entry.data == b"hello")));
+
+        let mut twice = Vec::new();
+        build_entry(&mut twice, "init", b"a", 1);
+        build_entry(&mut twice, "./init", b"b", 2);
+        build_entry(&mut twice, TRAILER, b"", 3);
+        assert_eq!(parse(&twice), Err(InitramfsError::DuplicateEntry));
+    }
+
+    #[test]
+    fn damaged_archives_never_panic() {
+        let bytes = archive();
+        for index in 0..bytes.len() {
+            for value in [0u8, b'0', b'f', b'/', b'.', 0xff] {
+                let mut damaged = bytes.clone();
+                if let Some(byte) = damaged.get_mut(index) {
+                    *byte = value;
+                }
+                if let Ok(parsed) = parse(&damaged) {
+                    assert!(parsed.archive_len() <= damaged.len());
+                }
+            }
         }
     }
 

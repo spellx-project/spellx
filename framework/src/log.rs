@@ -2,29 +2,62 @@
 
 use core::cell::UnsafeCell;
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::spin::IrqSpinLock;
 
 const CAPACITY: usize = 1024;
 
-struct State {
-    bytes: [u8; CAPACITY],
-    len: usize,
+/// A fixed-size log that only grows. Any CPU may append while others read.
+pub(crate) struct AppendLog<const N: usize> {
+    bytes: UnsafeCell<[u8; N]>,
+    len: AtomicUsize,
+    append: IrqSpinLock<()>,
+}
+
+// SAFETY: `append` admits one writer at a time, and it only touches bytes past
+// `len`. Readers only touch bytes before `len`, which never change again.
+unsafe impl<const N: usize> Sync for AppendLog<N> {}
+
+impl<const N: usize> AppendLog<N> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            bytes: UnsafeCell::new([0; N]),
+            len: AtomicUsize::new(0),
+            append: IrqSpinLock::new(()),
+        }
+    }
+
+    /// Appends as much of `input` as fits.
+    pub(crate) fn append(&self, input: &[u8]) {
+        let _guard = self.append.lock();
+        let len = self.len.load(Ordering::Relaxed);
+        let take = input.len().min(N.saturating_sub(len));
+        // SAFETY: `len + take` is at most N, and the guard makes this the only
+        // writer of the bytes past `len`.
+        unsafe {
+            let target = self.bytes.get().cast::<u8>().add(len);
+            core::ptr::copy_nonoverlapping(input.as_ptr(), target, take);
+        }
+        self.len.store(len + take, Ordering::Release);
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        let len = self.len.load(Ordering::Acquire);
+        // SAFETY: the bytes before `len` are written before `len` is published
+        // and never change afterwards.
+        unsafe { core::slice::from_raw_parts(self.bytes.get().cast::<u8>(), len) }
+    }
 }
 
 pub struct Buffer {
-    state: UnsafeCell<State>,
+    log: AppendLog<CAPACITY>,
 }
-
-// SAFETY: the buffer is written from single-threaded boot and panic paths; no
-// interrupt handler or other core mutates it concurrently with those paths.
-unsafe impl Sync for Buffer {}
 
 impl Buffer {
     pub const fn new() -> Self {
         Self {
-            state: UnsafeCell::new(State {
-                bytes: [0; CAPACITY],
-                len: 0,
-            }),
+            log: AppendLog::new(),
         }
     }
 
@@ -34,13 +67,7 @@ impl Buffer {
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: the buffer is only mutated by `error` on the boot/panic path,
-        // which does not overlap with readers of the returned slice.
-        let state = unsafe { &*self.state.get() };
-        match state.bytes.get(..state.len) {
-            Some(bytes) => bytes,
-            None => &[],
-        }
+        self.log.as_bytes()
     }
 }
 
@@ -62,24 +89,7 @@ struct Writer<'a> {
 
 impl fmt::Write for Writer<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        // SAFETY: see the Sync justification on `Buffer`; the exclusive
-        // reference is limited to this call and no other writer is active.
-        let state = unsafe { &mut *self.buffer.state.get() };
-        for character in text.chars() {
-            let mut encoded = [0u8; 4];
-            let bytes = character.encode_utf8(&mut encoded).as_bytes();
-            let Some(new_len) = state.len.checked_add(bytes.len()) else {
-                break;
-            };
-            if new_len > CAPACITY {
-                break;
-            }
-            let Some(slot) = state.bytes.get_mut(state.len..new_len) else {
-                break;
-            };
-            slot.copy_from_slice(bytes);
-            state.len = new_len;
-        }
+        self.buffer.log.append(text.as_bytes());
         Ok(())
     }
 }

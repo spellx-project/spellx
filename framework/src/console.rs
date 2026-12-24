@@ -1,28 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::log::AppendLog;
 use crate::spin::SpinLock;
 
 const EARLY_CAPACITY: usize = 12288;
 
-struct EarlyState {
-    bytes: [u8; EARLY_CAPACITY],
-    len: usize,
-}
+/// Attempts to take the console lock during a panic before going on without it.
+const PANIC_LOCK_ATTEMPTS: usize = 1_000_000;
 
-struct EarlyLog(UnsafeCell<EarlyState>);
-
-// SAFETY: early console writes happen on the boot and panic paths; only one
-// writer appends at a time and readers run after boot output has stopped or
-// during fault persistence.
-unsafe impl Sync for EarlyLog {}
-
-static EARLY_LOG: EarlyLog = EarlyLog(UnsafeCell::new(EarlyState {
-    bytes: [0; EARLY_CAPACITY],
-    len: 0,
-}));
+static EARLY_LOG: AppendLog<EARLY_CAPACITY> = AppendLog::new();
 
 static WRITER: AtomicUsize = AtomicUsize::new(0);
 static PANIC_MODE: AtomicBool = AtomicBool::new(false);
@@ -45,29 +33,27 @@ pub fn has_writer() -> bool {
 }
 
 pub fn early_log() -> &'static [u8] {
-    // SAFETY: the log is only mutated by the boot/panic writer paths, which do
-    // not overlap with readers of the returned slice.
-    let state = unsafe { &*EARLY_LOG.0.get() };
-    state.bytes.get(..state.len).unwrap_or(&[])
+    EARLY_LOG.as_bytes()
 }
 
 pub fn write(bytes: &[u8]) {
     crate::arch::without_interrupts(|| {
-        let _guard = WRITE_LOCK.lock();
-        // SAFETY: see the Sync justification on EarlyLog; the exclusive
-        // reference is limited to this call and no other writer is active.
-        let state = unsafe { &mut *EARLY_LOG.0.get() };
-        let remaining = EARLY_CAPACITY.saturating_sub(state.len);
-        let take = bytes.len().min(remaining);
-        if take > 0 {
-            let end = state.len.saturating_add(take);
-            if let (Some(target), Some(source)) =
-                (state.bytes.get_mut(state.len..end), bytes.get(..take))
-            {
-                target.copy_from_slice(source);
-                state.len = end;
+        let mut attempts = 0usize;
+        // The code that failed may hold the lock itself, and its report matters
+        // more than a clean line, so a panic goes on without the lock.
+        let _guard = loop {
+            if let Some(guard) = WRITE_LOCK.try_lock() {
+                break Some(guard);
             }
-        }
+            if in_panic() {
+                attempts += 1;
+                if attempts > PANIC_LOCK_ATTEMPTS {
+                    break None;
+                }
+            }
+            core::hint::spin_loop();
+        };
+        EARLY_LOG.append(bytes);
         let _ = crate::pstore::write_console(bytes);
         let raw = WRITER.load(Ordering::Acquire);
         if raw == 0 {

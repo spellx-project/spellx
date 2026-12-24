@@ -504,6 +504,7 @@ fn write_riscv_user_fault(report: &mut FaultBuffer, code: u64, stval: u64, pc: u
 }
 
 fn finish_fault(report: &FaultBuffer) {
+    crate::console::begin_panic();
     let bytes = report.as_bytes();
     // The complete report, including the register dump, is persisted before
     // it is written to the console as well.

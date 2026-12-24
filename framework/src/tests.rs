@@ -401,6 +401,24 @@ fn log_buffer_truncates_at_capacity() {
 }
 
 #[test]
+fn log_buffer_accepts_writers_on_several_threads() {
+    let buffer = Buffer::new();
+    std::thread::scope(|scope| {
+        for name in ["a", "b", "c", "d"] {
+            let buffer = &buffer;
+            scope.spawn(move || {
+                for _ in 0..200 {
+                    buffer.error(name);
+                    let text = buffer.as_bytes();
+                    assert!(text.iter().all(|byte| b"abcd\n".contains(byte)));
+                }
+            });
+        }
+    });
+    assert_eq!(buffer.as_bytes().len(), 1024);
+}
+
+#[test]
 fn spin_lock_guards_mutation_and_try_lock_reports_contention() {
     let lock = SpinLock::new(7u32);
     {

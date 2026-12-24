@@ -29,7 +29,8 @@ static PREEMPT_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 pub enum Stop {
     /// The thread called `give_way`.
     GaveWay,
-    /// An interrupt stopped the thread, which has more to do.
+    /// An interrupt stopped the thread, which has more to do. It may not even have
+    /// started.
     Preempted,
 }
 
@@ -81,6 +82,12 @@ impl KernelThread {
             crate::arch::restore_interrupts(state);
             return Stop::GaveWay;
         };
+        // An interrupt that came while the scheduler still ran is over, and nothing would
+        // ask the thread to stop for it. From here on, interrupts wait for the thread.
+        if must_stop() {
+            crate::arch::restore_interrupts(state);
+            return Stop::Preempted;
+        }
         let frame: *mut TrapFrame = &mut *self.frame;
         running.store(frame, Ordering::Relaxed);
         // SAFETY: the frame belongs to a thread that is not running, and its stack
@@ -126,20 +133,24 @@ pub fn set_preempt_hook(hook: fn() -> bool) {
     PREEMPT_HOOK.store(hook as *mut (), Ordering::Release);
 }
 
+fn must_stop() -> bool {
+    let hook = PREEMPT_HOOK.load(Ordering::Acquire);
+    if hook.is_null() {
+        return false;
+    }
+    // SAFETY: only `set_preempt_hook` stores a value here, and it stores a function
+    // of this type.
+    let hook: fn() -> bool = unsafe { core::mem::transmute::<*mut (), fn() -> bool>(hook) };
+    hook()
+}
+
 /// Called at the end of an interrupt that arrived in the kernel.
 pub(crate) fn after_interrupt(frame: &TrapFrame) {
     let Some(running) = RUNNING.get(cpu::current_id()) else {
         return;
     };
     let target = running.load(Ordering::Relaxed);
-    let hook = PREEMPT_HOOK.load(Ordering::Acquire);
-    if target.is_null() || hook.is_null() {
-        return;
-    }
-    // SAFETY: only `set_preempt_hook` stores a value here, and it stores a function
-    // of this type.
-    let hook: fn() -> bool = unsafe { core::mem::transmute::<*mut (), fn() -> bool>(hook) };
-    if !hook() {
+    if target.is_null() || !must_stop() {
         return;
     }
     if cpu::holds_lock() {

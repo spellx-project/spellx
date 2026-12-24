@@ -3144,8 +3144,13 @@ fn run_normal_tasks(cpu: usize, scheduler: &CpuScheduler) -> bool {
     true
 }
 
+/// Whether the work of this CPU should give way to an urgent task or to the next in line.
+pub fn must_reschedule(cpu: usize) -> bool {
+    framework::task::ready(cpu, Priority::Urgent) || slice_expired(cpu)
+}
+
 /// Whether the running work has used up its time slice.
-pub fn slice_expired(cpu: usize) -> bool {
+fn slice_expired(cpu: usize) -> bool {
     cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.preempt.load(Ordering::Acquire))
 }
 
@@ -3159,7 +3164,16 @@ fn start_slice(cpu: usize, scheduler: &CpuScheduler) {
         let deadline = framework::arch::timer_counter().saturating_add(ticks);
         timer::set_tick_deadline(cpu, Some(deadline));
     }
+    #[cfg(feature = "selftest")]
+    if LONG_START.load(Ordering::Relaxed) == cpu {
+        LONG_START.store(usize::MAX, Ordering::Relaxed);
+        Timer::busy_wait(Duration::from_millis(2 * policy::SLICE_MS));
+    }
 }
+
+/// The next time slice on this CPU ends before its work has started. A test sets it. A
+/// host that stops a virtual CPU at the wrong moment has the same effect.
+pub static LONG_START: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 fn run_process(cpu: usize, key: SlabKey) {
     let Some(scheduler) = cpu_scheduler(cpu) else {
@@ -3189,7 +3203,18 @@ fn run_process(cpu: usize, key: SlabKey) {
     };
     *scheduler.current.lock() = Some(key);
     start_slice(cpu, scheduler);
-    framework::arch::enable_interrupts();
+    // An interrupt from here on is taken in the program, which then gives up the CPU. One
+    // that came before would be noticed only at the next interrupt, and when it was the
+    // end of the time slice, there would be none.
+    let _ = framework::arch::disable_interrupts();
+    if must_reschedule(cpu) {
+        framework::arch::enable_interrupts();
+        timer::set_tick_deadline(cpu, None);
+        let _ = scheduler.current.lock().take();
+        process.state.lock().saved_frame = Some(frame);
+        enqueue_on_cpu(cpu, key, &process);
+        return;
+    }
     let _ = user::enter_user(root, &frame);
     #[cfg(feature = "selftest")]
     if let Some(cpus) =
@@ -4230,6 +4255,15 @@ pub fn time_program(child_image: &'static [u8], arg: u64, cpu: usize) -> Option<
 
 pub fn run_preempt_scenario(child_image: &'static [u8]) -> bool {
     run_sharing_pair(child_image, 3, 3)
+}
+
+/// A program whose first time slice ends before it starts is still interrupted later.
+pub fn run_late_start_scenario(child_image: &'static [u8]) -> bool {
+    let target = cpu::count() - 1;
+    let before = PREEMPTION_COUNT.load(Ordering::Acquire);
+    LONG_START.store(target, Ordering::Relaxed);
+    let ran = time_program(child_image, 3, target).is_some();
+    ran && PREEMPTION_COUNT.load(Ordering::Acquire) > before
 }
 
 /// Two processes on one CPU that keep different values in every floating-point

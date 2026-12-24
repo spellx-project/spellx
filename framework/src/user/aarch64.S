@@ -13,12 +13,16 @@ spellx_enter_user:
     // overwrite the user frame and the saved kernel context. ERET restores the
     // user interrupt state.
     msr daifset, #0xf
-    stp x19, x20, [sp, #-96]!
+    stp x19, x20, [sp, #-160]!
     stp x21, x22, [sp, #16]
     stp x23, x24, [sp, #32]
     stp x25, x26, [sp, #48]
     stp x27, x28, [sp, #64]
     stp x29, x30, [sp, #80]
+    stp d8, d9, [sp, #96]
+    stp d10, d11, [sp, #112]
+    stp d12, d13, [sp, #128]
+    stp d14, d15, [sp, #144]
     mrs x2, tpidr_el1
     mov x3, sp
     str x3, [x2, #8]
@@ -31,7 +35,7 @@ spellx_enter_user:
 
     mrs x3, tpidr_el1
     ldr x3, [x3, #0]
-    sub sp, x3, #272
+    sub sp, x3, #800
     mov x2, #0
 1:
     add x6, x1, x2
@@ -39,9 +43,29 @@ spellx_enter_user:
     add x7, sp, x2
     stp x4, x5, [x7]
     add x2, x2, #16
-    cmp x2, #272
+    cmp x2, #800
     b.lo 1b
 
+    ldp q0, q1, [sp, #272]
+    ldp q2, q3, [sp, #304]
+    ldp q4, q5, [sp, #336]
+    ldp q6, q7, [sp, #368]
+    ldp q8, q9, [sp, #400]
+    ldp q10, q11, [sp, #432]
+    ldp q12, q13, [sp, #464]
+    ldp q14, q15, [sp, #496]
+    ldp q16, q17, [sp, #528]
+    ldp q18, q19, [sp, #560]
+    ldp q20, q21, [sp, #592]
+    ldp q22, q23, [sp, #624]
+    ldp q24, q25, [sp, #656]
+    ldp q26, q27, [sp, #688]
+    ldp q28, q29, [sp, #720]
+    ldp q30, q31, [sp, #752]
+    ldr x2, [sp, #784]
+    ldr x3, [sp, #792]
+    msr fpcr, x2
+    msr fpsr, x3
     ldr x2, [sp, #264]
     msr spsr_el1, x2
     ldr x2, [sp, #256]
@@ -64,7 +88,7 @@ spellx_enter_user:
     ldp x28, x29, [sp, #224]
     ldr x30, [sp, #240]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #272
+    add sp, sp, #800
     eret
 
 .global spellx_return_to_kernel
@@ -78,6 +102,10 @@ spellx_return_to_kernel:
     ldp x25, x26, [sp, #48]
     ldp x27, x28, [sp, #64]
     ldp x29, x30, [sp, #80]
-    add sp, sp, #96
+    ldp d8, d9, [sp, #96]
+    ldp d10, d11, [sp, #112]
+    ldp d12, d13, [sp, #128]
+    ldp d14, d15, [sp, #144]
+    add sp, sp, #160
     mov x0, xzr
     ret

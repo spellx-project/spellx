@@ -13,6 +13,11 @@ use crate::arch::riscv64;
 
 const FAULT_BUFFER_CAPACITY: usize = 2048;
 
+/// The registers a trap saves. The entry and return code in `trap/aarch64.S` and
+/// `user/aarch64.S` use these offsets.
+///
+/// The SIMD registers belong to it because the compiler uses them for ordinary
+/// code, in the kernel as well as in programs.
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -21,8 +26,21 @@ pub struct TrapFrame {
     sp: usize,
     pc: usize,
     pstate: usize,
+    simd: [[u64; 2]; 32],
+    fpcr: usize,
+    fpsr: usize,
 }
 
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+const _: () = {
+    assert!(core::mem::offset_of!(TrapFrame, simd) == 272);
+    assert!(core::mem::offset_of!(TrapFrame, fpcr) == 784);
+    assert!(core::mem::size_of::<TrapFrame>() == 800);
+};
+
+/// The registers a trap saves. The entry and return code in `trap/riscv64.S` and
+/// `user/riscv64.S` use these offsets. The floating-point registers are saved
+/// only for user traps, because the kernel never uses them.
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -31,8 +49,16 @@ pub struct TrapFrame {
     sp: usize,
     pc: usize,
     pstate: usize,
-    padding: usize,
+    fcsr: usize,
+    float: [u64; 32],
 }
+
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+const _: () = {
+    assert!(core::mem::offset_of!(TrapFrame, fcsr) == 280);
+    assert!(core::mem::offset_of!(TrapFrame, float) == 288);
+    assert!(core::mem::size_of::<TrapFrame>() == 544);
+};
 
 #[cfg(all(
     target_os = "none",
@@ -54,6 +80,9 @@ impl TrapFrame {
                 sp: stack,
                 pc: entry,
                 pstate: 0,
+                simd: [[0; 2]; 32],
+                fpcr: 0,
+                fpsr: 0,
             }
         }
         #[cfg(target_arch = "riscv64")]
@@ -73,9 +102,11 @@ impl TrapFrame {
                 sp: stack,
                 pc: entry,
                 // UPIE keeps user interrupts enabled across SRET; SPIE
-                // keeps S-mode interrupts enabled after trap entry.
-                pstate: (1 << 4) | (1 << 5),
-                padding: 0,
+                // keeps S-mode interrupts enabled after trap entry. FS starts
+                // as Initial, which gives the program its zeroed registers.
+                pstate: (1 << 4) | (1 << 5) | (1 << 13),
+                fcsr: 0,
+                float: [0; 32],
             }
         }
     }

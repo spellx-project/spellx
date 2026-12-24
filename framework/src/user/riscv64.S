@@ -38,7 +38,7 @@ spellx_enter_user:
 
     ld t0, 0(tp)
     csrw sscratch, t0
-    addi t0, t0, -288
+    addi t0, t0, -544
     li t2, 0
 1:
     add t3, a1, t2
@@ -46,7 +46,7 @@ spellx_enter_user:
     add t5, t0, t2
     sd t4, 0(t5)
     addi t2, t2, 8
-    li t6, 288
+    li t6, 544
     blt t2, t6, 1b
 
     mv sp, t0
@@ -54,6 +54,40 @@ spellx_enter_user:
     csrw sepc, t0
     ld t0, 272(sp)
     csrw sstatus, t0
+    ld t0, 280(sp)
+    fscsr t0
+    fld f0, 288(sp)
+    fld f1, 296(sp)
+    fld f2, 304(sp)
+    fld f3, 312(sp)
+    fld f4, 320(sp)
+    fld f5, 328(sp)
+    fld f6, 336(sp)
+    fld f7, 344(sp)
+    fld f8, 352(sp)
+    fld f9, 360(sp)
+    fld f10, 368(sp)
+    fld f11, 376(sp)
+    fld f12, 384(sp)
+    fld f13, 392(sp)
+    fld f14, 400(sp)
+    fld f15, 408(sp)
+    fld f16, 416(sp)
+    fld f17, 424(sp)
+    fld f18, 432(sp)
+    fld f19, 440(sp)
+    fld f20, 448(sp)
+    fld f21, 456(sp)
+    fld f22, 464(sp)
+    fld f23, 472(sp)
+    fld f24, 480(sp)
+    fld f25, 488(sp)
+    fld f26, 496(sp)
+    fld f27, 504(sp)
+    fld f28, 512(sp)
+    fld f29, 520(sp)
+    fld f30, 528(sp)
+    fld f31, 536(sp)
     ld ra, 8(sp)
     ld gp, 24(sp)
     ld t1, 48(sp)
@@ -88,7 +122,7 @@ spellx_enter_user:
     mv sp, t0
     csrrw sp, sscratch, sp
     ld t0, 0(tp)
-    addi t0, t0, -288
+    addi t0, t0, -544
     ld t0, 40(t0)
     sret
 

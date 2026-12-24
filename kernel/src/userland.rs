@@ -461,8 +461,7 @@ static TLB_LOCK: SpinLock<()> = SpinLock::new(());
 static TLB_SHOOTDOWN_SEQ: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_COUNT: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_LAST_ACKS: AtomicU64 = AtomicU64::new(0);
-static TLB_SHOOTDOWN_ACK: [AtomicU64; MAX_CPUS] =
-    [const { AtomicU64::new(0) }; MAX_CPUS];
+static TLB_SHOOTDOWN_ACK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static DISPLAY: SpinLock<DisplayState> = SpinLock::new(DisplayState {
     framebuffer: None,
     owner_pid: None,
@@ -889,10 +888,7 @@ fn decode_shell_event(bytes: &[u8], pending: &mut Vec<u8>) -> bool {
     crate::ipc::shell::dispatch_console_shell_event(&mut sink, bytes).is_ok()
 }
 
-fn move_out_handles(
-    process: &ProcessObject,
-    handle_ids: &[u64],
-) -> Result<Vec<HandleEntry>, i64> {
+fn move_out_handles(process: &ProcessObject, handle_ids: &[u64]) -> Result<Vec<HandleEntry>, i64> {
     let mut seen = Vec::with_capacity(handle_ids.len());
     for id in handle_ids {
         if seen.contains(id) {
@@ -966,7 +962,9 @@ fn channel_write_internal(
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                framework::console::write(format!("debug: display request error {error}\n").as_bytes());
+                framework::console::write(
+                    format!("debug: display request error {error}\n").as_bytes(),
+                );
                 return Err(error);
             }
         };
@@ -1461,7 +1459,9 @@ fn handle_ipi() {
 
 fn shootdown_user_tlb() {
     let guard = TLB_LOCK.lock();
-    let sequence = TLB_SHOOTDOWN_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let sequence = TLB_SHOOTDOWN_SEQ
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     let sequence = if sequence == 0 { 1 } else { sequence };
     framework::user::flush_local_tlb();
     let current = cpu::current_id();
@@ -2953,7 +2953,9 @@ fn process_display_request(
     let response = match crate::ipc::display::dispatch_display(&mut server, bytes, handles.len()) {
         Ok(response) => response,
         Err(error) => {
-            framework::console::write(format!("debug: display decode error {error:?}\n").as_bytes());
+            framework::console::write(
+                format!("debug: display decode error {error:?}\n").as_bytes(),
+            );
             return Err(ERR_INVALID_ARGUMENT);
         }
     };
@@ -2961,7 +2963,9 @@ fn process_display_request(
     let length = match response.encode(&mut output) {
         Ok(length) => length,
         Err(error) => {
-            framework::console::write(format!("debug: display encode error {error:?}\n").as_bytes());
+            framework::console::write(
+                format!("debug: display encode error {error:?}\n").as_bytes(),
+            );
             return Err(ERR_NO_SPACE);
         }
     };
@@ -3422,15 +3426,13 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 pub fn run_init_scenario(init_image: &'static [u8], _child_image: &'static [u8]) -> bool {
-    let init_key = match start_init_image(
-        init_image,
-        crate::user_images::INITRAMFS_IMAGE,
-        7,
-    ) {
+    let init_key = match start_init_image(init_image, crate::user_images::INITRAMFS_IMAGE, 7) {
         Ok(key) => key,
         Err(_) => return false,
     };
@@ -3677,10 +3679,8 @@ pub fn selftest_input_queue() -> InputSelftest {
     let fake = ProcessObject::new(0, false);
     let handle = initial_handle(0);
     result.scope = matches!(lookup_handle(&fake, handle, 0), Err(ERR_BAD_HANDLE));
-    result.pass = result.keys == 8
-        && result.lost_events == 1
-        && result.dropped == 2
-        && result.scope;
+    result.pass =
+        result.keys == 8 && result.lost_events == 1 && result.dropped == 2 && result.scope;
     result
 }
 
@@ -3775,8 +3775,7 @@ pub fn selftest_init_loader() -> InitLoaderSelftest {
     let mut archive = Vec::new();
     append_test_cpio(&mut archive, "shell", b"shell", 1);
     append_test_cpio(&mut archive, "TRAILER!!!", &[], 2);
-    let missing = initramfs::parse(&archive)
-        .is_ok_and(|archive| archive.lookup("/init").is_none());
+    let missing = initramfs::parse(&archive).is_ok_and(|archive| archive.lookup("/init").is_none());
 
     let mut truncated = archive.clone();
     truncated.truncate(10);
@@ -3791,10 +3790,7 @@ pub fn selftest_init_loader() -> InitLoaderSelftest {
         .is_some_and(|data| matches!(elf::load_image(data), Err(ElfError::InvalidHeader)));
 
     let wx_elf = test_elf(true);
-    let write_execute = matches!(
-        elf::load_image(&wx_elf),
-        Err(ElfError::WriteExecuteSegment)
-    );
+    let write_execute = matches!(elf::load_image(&wx_elf), Err(ElfError::WriteExecuteSegment));
     InitLoaderSelftest {
         missing,
         malformed: malformed && malformed_elf,
@@ -3841,9 +3837,12 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
     let (key_a, key_b) = match (first, second) {
         (Ok((first, _)), Ok((second, _))) => (first.slot, second.slot),
         (first, second) => {
-            for key in [first.ok().map(|(key, _)| key.slot), second.ok().map(|(key, _)| key.slot)]
-                .into_iter()
-                .flatten()
+            for key in [
+                first.ok().map(|(key, _)| key.slot),
+                second.ok().map(|(key, _)| key.slot),
+            ]
+            .into_iter()
+            .flatten()
             {
                 cleanup_process_resources(key);
                 let removed = PROCESSES.lock().remove(key);
@@ -3876,10 +3875,7 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
     let after = tlb_shootdown_stats();
     report.acks = after.1;
     report.shootdowns = after.0;
-    report.pass = first_ok
-        && second_ok
-        && after.0 > before.0
-        && after.1 == report.online as u64;
+    report.pass = first_ok && second_ok && after.0 > before.0 && after.1 == report.online as u64;
     report
 }
 

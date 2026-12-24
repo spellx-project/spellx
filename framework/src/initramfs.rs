@@ -334,8 +334,12 @@ mod tests {
         assert!(parsed.is_ok());
         if let Ok(parsed) = parsed {
             assert_eq!(parsed.entries().len(), 2);
-            assert!(parsed.lookup("init").is_some_and(|entry| entry.data == b"hello"));
-            assert!(parsed.lookup("/init").is_some_and(|entry| entry.data == b"hello"));
+            assert!(parsed
+                .lookup("init")
+                .is_some_and(|entry| entry.data == b"hello"));
+            assert!(parsed
+                .lookup("/init")
+                .is_some_and(|entry| entry.data == b"hello"));
             assert!(parsed.lookup("./dir/file").is_some());
             assert!(parsed.lookup("missing").is_none());
             assert_eq!(parsed.archive_len(), bytes.len());
@@ -405,7 +409,10 @@ mod tests {
 
         let mut missing_trailer = Vec::new();
         build_entry(&mut missing_trailer, "init", b"a", 1);
-        assert_eq!(parse(&missing_trailer), Err(InitramfsError::TruncatedHeader));
+        assert_eq!(
+            parse(&missing_trailer),
+            Err(InitramfsError::TruncatedHeader)
+        );
 
         let mut trailing = archive();
         trailing.push(1);

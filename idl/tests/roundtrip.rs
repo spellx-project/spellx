@@ -34,7 +34,10 @@ fn every_declared_type_round_trips() {
         height: 32,
     };
     let len = damage.encode(&mut buffer).expect("damage");
-    assert_eq!(Damage::decode(&buffer[..len]).expect("damage decode"), damage);
+    assert_eq!(
+        Damage::decode(&buffer[..len]).expect("damage decode"),
+        damage
+    );
 
     let present = PresentResult { elapsed_us: 42 };
     let len = present.encode(&mut buffer).expect("present");

@@ -24,7 +24,10 @@ fn run() -> Result<(), String> {
     let mut inputs = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--output" {
-            output = Some(args.next().ok_or_else(|| String::from("missing output path"))?);
+            output = Some(
+                args.next()
+                    .ok_or_else(|| String::from("missing output path"))?,
+            );
         } else if arg.starts_with('-') {
             return Err(format!("unknown option '{arg}'"));
         } else {
@@ -37,8 +40,7 @@ fn run() -> Result<(), String> {
     }
     let mut schemas = Vec::new();
     for path in &inputs {
-        let source =
-            fs::read_to_string(path).map_err(|error| format!("read {path}: {error}"))?;
+        let source = fs::read_to_string(path).map_err(|error| format!("read {path}: {error}"))?;
         let schema = idl::parse_schema(&source).map_err(|error| format!("{path}: {error}"))?;
         schemas.push(schema);
     }

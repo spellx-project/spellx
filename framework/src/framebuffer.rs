@@ -205,8 +205,8 @@ impl Framebuffer {
         damage: DamageRect,
     ) -> Result<(), FramebufferError> {
         self.info.validate()?;
-        let stride = usize::try_from(self.info.stride)
-            .map_err(|_| FramebufferError::InvalidGeometry)?;
+        let stride =
+            usize::try_from(self.info.stride).map_err(|_| FramebufferError::InvalidGeometry)?;
         let screen_end_x = damage
             .x
             .checked_add(damage.width)
@@ -219,7 +219,9 @@ impl Framebuffer {
             return Err(FramebufferError::InvalidGeometry);
         }
         let required = stride
-            .checked_mul(usize::try_from(self.info.height).map_err(|_| FramebufferError::InvalidGeometry)?)
+            .checked_mul(
+                usize::try_from(self.info.height).map_err(|_| FramebufferError::InvalidGeometry)?,
+            )
             .ok_or(FramebufferError::InvalidGeometry)?;
         if source.len() < required {
             return Err(FramebufferError::RegionTooSmall);
@@ -521,4 +523,3 @@ impl fmt::Write for TextConsole {
         self.write_bytes(text.as_bytes()).map_err(|_| fmt::Error)
     }
 }
-

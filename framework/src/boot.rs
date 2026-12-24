@@ -257,10 +257,7 @@ fn scan_initramfs_hint(memory: &MemoryMap, hint: usize) -> Option<MemoryRegion> 
     if len == 0 {
         return None;
     }
-    Some(MemoryRegion {
-        base: hint,
-        len,
-    })
+    Some(MemoryRegion { base: hint, len })
 }
 
 #[cfg(not(target_os = "none"))]

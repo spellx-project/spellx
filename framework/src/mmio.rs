@@ -198,7 +198,9 @@ impl MmioRegion {
         if bytes.is_empty() {
             return Ok(());
         }
-        let end = offset.checked_add(bytes.len()).ok_or(MmioError::OutOfBounds)?;
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(MmioError::OutOfBounds)?;
         if end > self.len {
             return Err(MmioError::OutOfBounds);
         }
@@ -209,9 +211,7 @@ impl MmioRegion {
         #[cfg(any(test, feature = "test-support"))]
         {
             let mut memory = self.memory.borrow_mut();
-            let target = memory
-                .get_mut(offset..end)
-                .ok_or(MmioError::OutOfBounds)?;
+            let target = memory.get_mut(offset..end).ok_or(MmioError::OutOfBounds)?;
             target.copy_from_slice(bytes);
             Ok(())
         }
@@ -233,9 +233,7 @@ impl MmioRegion {
                 }
                 RegionKind::Device => {
                     for (index, &byte) in bytes.iter().enumerate() {
-                        let target = address
-                            .checked_add(index)
-                            .ok_or(MmioError::OutOfBounds)?;
+                        let target = address.checked_add(index).ok_or(MmioError::OutOfBounds)?;
                         // SAFETY: check_access validated each byte of the
                         // device range before the loop.
                         unsafe { core::ptr::write_volatile(target as *mut u8, byte) };

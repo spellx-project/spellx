@@ -265,7 +265,10 @@ fn build_userspace(
     let linker_script = user_dir.join("linker.ld");
     let abi_source = repo_root.join("framework").join("src").join("user_abi.rs");
     let font_source = repo_root.join("framework").join("src").join("font.rs");
-    let generated_idl = repo_root.join("idl").join("generated").join("spellx_ipc.rs");
+    let generated_idl = repo_root
+        .join("idl")
+        .join("generated")
+        .join("spellx_ipc.rs");
     for path in [
         &runtime_source,
         &init_source,
@@ -358,7 +361,12 @@ fn build_initramfs(
 ) -> Result<PathBuf, io::Error> {
     let archive_path = match env::var_os("SPELLX_INITRAMFS_OUT") {
         Some(path) => PathBuf::from(path),
-        None => out_dir.join("..").join("..").join("..").join("..").join("initramfs.cpio"),
+        None => out_dir
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("initramfs.cpio"),
     };
     println!("cargo:rerun-if-env-changed=SPELLX_INITRAMFS_OUT");
     if let Some(parent) = archive_path.parent() {
@@ -392,19 +400,7 @@ fn append_newc_entry(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "initramfs name too large"))?;
     archive.extend_from_slice(b"070701");
     for value in [
-        inode,
-        0o100755,
-        0,
-        0,
-        1,
-        0,
-        file_size,
-        0,
-        0,
-        0,
-        0,
-        name_size,
-        0,
+        inode, 0o100755, 0, 0, 1, 0, file_size, 0, 0, 0, 0, name_size, 0,
     ] {
         let text = format!("{value:08x}");
         archive.extend_from_slice(text.as_bytes());

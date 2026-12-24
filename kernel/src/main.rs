@@ -346,13 +346,13 @@ fn run_console_shell(context: &framework::BootContext) -> bool {
             deadline,
             || {
                 let now = now_micros();
-                keys.as_mut().and_then(|keys| keys.poll(now)).map(|(code, pressed)| {
-                    userland::InputKey {
+                keys.as_mut()
+                    .and_then(|keys| keys.poll(now))
+                    .map(|(code, pressed)| userland::InputKey {
                         code,
                         pressed,
                         timestamp: now,
-                    }
-                })
+                    })
             },
             || {
                 let now = framework::arch::timer_counter();
@@ -696,9 +696,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         unmap.online, unmap.shootdowns, unmap.acks, unmap.pass
     ));
     let restart = userland::run_init_restart_scenario();
-    print_args(format_args!(
-        "selftest: shell restart pass={restart}\n"
-    ));
+    print_args(format_args!("selftest: shell restart pass={restart}\n"));
     let user_fault_ok = userland::run_fault_child(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: user fault isolation pass={user_fault_ok}\n"
@@ -874,8 +872,14 @@ fn kmain(context: framework::BootContext) -> ! {
     let board_fb = FramebufferInfo::from_dtb(board::DEVICETREE);
     log.error(format_args!(
         "debug: fb firmware={:?} board={:?} dtb_len={}",
-        firmware_fb.as_ref().err().map(|error| alloc::format!("{error}")),
-        board_fb.as_ref().err().map(|error| alloc::format!("{error}")),
+        firmware_fb
+            .as_ref()
+            .err()
+            .map(|error| alloc::format!("{error}")),
+        board_fb
+            .as_ref()
+            .err()
+            .map(|error| alloc::format!("{error}")),
         context.devicetree().len()
     ));
     let framebuffer_info = firmware_fb.or(board_fb).ok();

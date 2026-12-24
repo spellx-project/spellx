@@ -1645,7 +1645,16 @@ fn mark_process_dead(key: SlabKey, code: i64, faulted: bool) {
     notify_all_cpus();
 }
 
+/// Counts events that a sleeping CPU has to look at besides its run queue.
+/// `idle_cpu` compares it with the value its caller saw before looking.
+static WAKE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn wake_epoch() -> u64 {
+    WAKE_EPOCH.load(Ordering::SeqCst)
+}
+
 fn notify_all_cpus() {
+    WAKE_EPOCH.fetch_add(1, Ordering::SeqCst);
     let current = cpu::current_id();
     for id in 0..cpu::count().min(MAX_CPUS) {
         if id != current && cpu::is_online(id) {
@@ -3153,26 +3162,30 @@ fn run_process(cpu: usize, key: SlabKey) {
     let _ = process;
 }
 
-fn idle_cpu(cpu: usize) {
+/// Sleeps until the next interrupt unless work arrived since the caller read
+/// `epoch`. Interrupts stay masked from the check to the wait, so one that
+/// arrives in between ends the wait instead of being lost.
+fn idle_cpu(cpu: usize, epoch: u64, deadline: Option<u64>) {
     let Some(scheduler) = cpu_scheduler(cpu) else {
         return;
     };
-    timer::set_tick_deadline(cpu, None);
+    let _ = framework::arch::disable_interrupts();
+    timer::set_tick_deadline(cpu, deadline);
     scheduler.idle.store(true, Ordering::Release);
-    if !scheduler.queue.lock().is_empty() {
-        scheduler.idle.store(false, Ordering::Release);
-        return;
+    sleep_wake_fence();
+    if scheduler.queue.lock().is_empty() && wake_epoch() == epoch {
+        if deadline.is_none() && !Timer::cpu_programmed(cpu) {
+            TICKLESS_IDLE_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+        framework::arch::wait_for_interrupt();
     }
-    if !Timer::cpu_programmed(cpu) {
-        TICKLESS_IDLE_COUNT.fetch_add(1, Ordering::AcqRel);
-    }
-    framework::arch::enable_interrupts();
-    framework::arch::wait_for_interrupt();
     scheduler.idle.store(false, Ordering::Release);
+    framework::arch::enable_interrupts();
 }
 
 fn wait_for_process_key(cpu: usize, key: SlabKey) -> bool {
     loop {
+        let epoch = wake_epoch();
         if let Some(process) = get_process(key) {
             let state = process.state.lock();
             if state.state == ProcessState::Dead {
@@ -3195,12 +3208,13 @@ fn wait_for_process_key(cpu: usize, key: SlabKey) -> bool {
                 return true;
             }
         }
-        idle_cpu(cpu);
+        idle_cpu(cpu, epoch, None);
     }
 }
 
 fn secondary_loop_inner(cpu: usize) {
     loop {
+        let epoch = wake_epoch();
         if let Some(next) = pop_runnable(cpu) {
             run_process(cpu, next);
             continue;
@@ -3230,7 +3244,7 @@ fn secondary_loop_inner(cpu: usize) {
             BACKGROUND_BUSY_CPUS.fetch_sub(1, Ordering::AcqRel);
             continue;
         }
-        idle_cpu(cpu);
+        idle_cpu(cpu, epoch, None);
     }
 }
 
@@ -3245,6 +3259,7 @@ pub fn set_background_busy(busy: bool) -> usize {
     BACKGROUND_BUSY.store(busy, Ordering::Release);
     if busy {
         let mut targeted = 0usize;
+        WAKE_EPOCH.fetch_add(1, Ordering::SeqCst);
         for id in 0..cpu::count().min(MAX_CPUS) {
             let selected = id != cpu::current_id()
                 && cpu::is_online(id)
@@ -3513,6 +3528,7 @@ pub fn serve_init(
     let mut next_poll = framework::arch::timer_counter();
     let mut closing = false;
     loop {
+        let epoch = wake_epoch();
         let dead = get_process(init_key)
             .is_none_or(|process| process.state.lock().state == ProcessState::Dead);
         if dead {
@@ -3550,10 +3566,7 @@ pub fn serve_init(
             deadline.min(now.saturating_add(poll_ticks))
         }
         .min(next_poll);
-        timer::set_tick_deadline(cpu, Some(next_deadline));
-        framework::arch::enable_interrupts();
-        framework::arch::wait_for_interrupt();
-        timer::set_tick_deadline(cpu, None);
+        idle_cpu(cpu, epoch, Some(next_deadline));
     }
     flush_log_pending();
     let ok = get_process(init_key).is_some_and(|process| {

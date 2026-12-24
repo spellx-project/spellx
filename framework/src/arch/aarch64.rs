@@ -75,10 +75,12 @@ pub fn timer_program(deadline: u64) {
     // SAFETY: programming the EL1 physical timer compare value and enabling
     // its interrupt is the timer framework's intended operation.
     unsafe {
-        asm!("msr cntp_cval_el0, {}", in(reg) deadline, options(nomem, nostack, preserves_flags));
-        asm!("mov x0, #1", out("x0") _);
         asm!(
-            "msr cntp_ctl_el0, x0",
+            "msr cntp_cval_el0, {deadline}",
+            "msr cntp_ctl_el0, {enable}",
+            "isb",
+            deadline = in(reg) deadline,
+            enable = in(reg) 1u64,
             options(nomem, nostack, preserves_flags)
         );
     }

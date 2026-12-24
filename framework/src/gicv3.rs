@@ -56,6 +56,7 @@ mod imp {
         unsafe {
             core::arch::asm!(
                 "msr ICC_SRE_EL1, {}",
+                "isb",
                 in(reg) value,
                 options(nostack, preserves_flags)
             );
@@ -68,6 +69,7 @@ mod imp {
         unsafe {
             core::arch::asm!(
                 "msr ICC_PMR_EL1, {}",
+                "isb",
                 in(reg) value,
                 options(nostack, preserves_flags)
             );
@@ -80,6 +82,7 @@ mod imp {
         unsafe {
             core::arch::asm!(
                 "msr ICC_IGRPEN1_EL1, {}",
+                "isb",
                 in(reg) value,
                 options(nostack, preserves_flags)
             );
@@ -94,6 +97,9 @@ mod imp {
         unsafe {
             core::arch::asm!(
                 "mrs {}, ICC_IAR1_EL1",
+                // Complete the acknowledge before the handler unmasks interrupts
+                // or touches the device.
+                "dsb sy",
                 out(reg) value,
                 options(nostack, preserves_flags)
             );
@@ -107,6 +113,7 @@ mod imp {
         unsafe {
             core::arch::asm!(
                 "msr ICC_EOIR1_EL1, {}",
+                "isb",
                 in(reg) value,
                 options(nostack, preserves_flags)
             );

@@ -101,6 +101,8 @@ pub fn allocation_failed(layout: Layout) -> ! {
 #[cfg(target_os = "none")]
 pub struct SpellxAllocator;
 
+// SAFETY: `Heap` hands out whole frames of the direct map, which are aligned to
+// more than any accepted layout, never overlap and stay valid until `dealloc`.
 #[cfg(target_os = "none")]
 unsafe impl GlobalAlloc for SpellxAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {

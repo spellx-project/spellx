@@ -10,6 +10,10 @@ use core::sync::atomic::Ordering;
 
 const PAINT_PATTERN: u64 = 0xa5a5_a5a5_a5a5_a5a5;
 
+/// Bytes left unpainted for calls made while painting.
+#[cfg(target_os = "none")]
+const PAINT_MARGIN: usize = 1024;
+
 static STACK_START: AtomicUsize = AtomicUsize::new(0);
 static STACK_TOP: AtomicUsize = AtomicUsize::new(0);
 static PAINT_SP: AtomicUsize = AtomicUsize::new(0);
@@ -63,7 +67,8 @@ pub fn paint() {
     {
         let start = core::ptr::addr_of!(__stack_start) as usize;
         let top = core::ptr::addr_of!(__stack_top) as usize;
-        let sp = current_sp() & !(core::mem::size_of::<u64>() - 1);
+        // Functions called by the loop below use the stack just under this frame.
+        let sp = (current_sp() & !(core::mem::size_of::<u64>() - 1)).saturating_sub(PAINT_MARGIN);
         if top <= start || sp <= start || sp > top {
             return;
         }

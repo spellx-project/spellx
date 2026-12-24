@@ -9,6 +9,10 @@
 // exception stack, and returns to U-mode. spellx_return_to_kernel restores
 // this context. tp remains the kernel per-CPU pointer.
 spellx_enter_user:
+    // An interrupt taken while the exception stack is being filled would
+    // overwrite the user frame and the saved kernel context. SRET restores the
+    // user interrupt state.
+    csrci sstatus, 2
     addi sp, sp, -112
     sd ra, 0(sp)
     sd s0, 8(sp)

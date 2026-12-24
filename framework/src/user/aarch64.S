@@ -9,6 +9,10 @@
 // exception stack, and returns to EL0. spellx_return_to_kernel restores this
 // context.
 spellx_enter_user:
+    // An interrupt taken while the exception stack is being filled would
+    // overwrite the user frame and the saved kernel context. ERET restores the
+    // user interrupt state.
+    msr daifset, #0xf
     stp x19, x20, [sp, #-96]!
     stp x21, x22, [sp, #16]
     stp x23, x24, [sp, #32]

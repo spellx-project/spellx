@@ -55,9 +55,15 @@ mkdir -p "$repo_root/target"
 
 echo "$("$qemu_bin" --version | sed -n '1p')"
 
+# Stop QEMU as soon as the verdict is printed; the timeout only catches hangs.
 status=0
-set +e
-( sleep 1; printf 'Z'; sleep 15 ) | timeout "${QEMU_TIMEOUT:-20}" "$qemu_bin" \
+: >"$log"
+stdin="$(mktemp -u)"
+mkfifo "$stdin"
+exec 3<>"$stdin"
+rm -f "$stdin"
+( sleep 1; printf 'Z' >&3 ) &
+timeout "${QEMU_TIMEOUT:-60}" "$qemu_bin" \
     "${qemu_args[@]}" \
     -m 128M \
     -smp 4 \
@@ -65,13 +71,20 @@ set +e
     -monitor none \
     -serial stdio \
     -device loader,file="$initrd",addr="$initrd_addr",force-raw=on \
-    -kernel "$kernel" >"$log" 2>&1
-status=$?
-set -e
+    -kernel "$kernel" >"$log" 2>&1 <&3 &
+qemu_pid=$!
+while kill -0 "$qemu_pid" 2>/dev/null; do
+    if grep -qaE '^SELFTEST (PASS|FAIL)' "$log"; then
+        kill "$qemu_pid" 2>/dev/null || true
+        break
+    fi
+    sleep 0.5
+done
+wait "$qemu_pid" || status=$?
 
 cat "$log"
 
-if [[ "$status" -ne 0 && "$status" -ne 124 ]]; then
+if [[ "$status" -ne 0 && "$status" -ne 124 && "$status" -ne 143 ]]; then
     echo "error: qemu exited with unexpected status $status" >&2
     exit 1
 fi

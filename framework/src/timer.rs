@@ -728,7 +728,12 @@ impl Future for Sleep {
         }
         let slot_index = match self.slot {
             Some(index) => index,
-            None => return Poll::Pending,
+            None => {
+                // Every slot is taken, so poll again instead of waiting for an
+                // interrupt that nobody asked for.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
         };
         if let Some(slot) = cpu_timer(cpu).and_then(|timer| timer.waiters.get(slot_index)) {
             *slot.waker.lock() = Some(cx.waker().clone());
@@ -785,6 +790,26 @@ fn reprogram_cpu(cpu: usize) {
     crate::arch::without_interrupts(|| reprogram_masked(cpu, false));
 }
 
+fn earliest_deadline(timer: &CpuTimer, now: u64) -> Option<u64> {
+    // A tick that is already due must still fire; it is cleared on delivery.
+    let tick = timer.tick_deadline.load(Ordering::Acquire);
+    let mut earliest = (tick != u64::MAX).then_some(tick);
+    for waiter in &timer.waiters {
+        if !waiter.active.load(Ordering::Acquire) {
+            continue;
+        }
+        let deadline = waiter.deadline.load(Ordering::Acquire);
+        // A deadline can pass after its task or the interrupt handler last looked
+        // at the clock, and then it still needs an interrupt. Once the waker is
+        // taken the task is awake, and an interrupt would only repeat forever.
+        if deadline <= now && waiter.waker.lock().is_none() {
+            continue;
+        }
+        earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+    }
+    earliest
+}
+
 /// With `force` the hardware is written even if it should already be right.
 fn reprogram_masked(cpu: usize, force: bool) {
     let Some(timer) = cpu_timer(cpu) else {
@@ -793,28 +818,7 @@ fn reprogram_masked(cpu: usize, force: bool) {
     if interval_active(cpu) {
         return;
     }
-    let now = counter();
-    let mut earliest: Option<u64> = None;
-    let tick = timer.tick_deadline.load(Ordering::Acquire);
-    // A tick that is already due must still fire; it is cleared on delivery.
-    if tick != u64::MAX {
-        earliest = Some(tick);
-    }
-    for waiter in &timer.waiters {
-        if waiter.active.load(Ordering::Acquire) {
-            let deadline = waiter.deadline.load(Ordering::Acquire);
-            // Already-expired waiters are woken and released by their task
-            // poll. Programming a deadline in the past would keep the timer
-            // interrupt asserted in a tight loop and starve the executor.
-            if deadline <= now {
-                continue;
-            }
-            earliest = Some(match earliest {
-                Some(current) => current.min(deadline),
-                None => deadline,
-            });
-        }
-    }
+    let earliest = earliest_deadline(timer, counter());
     match earliest {
         Some(deadline) => {
             let previous = timer.programmed.swap(deadline, Ordering::AcqRel);
@@ -917,10 +921,34 @@ pub(crate) fn timer_expired(cpu: usize) {
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::Ordering;
+    use core::task::Waker;
+
     use super::{
-        duration_to_ticks, ticks_to_duration, validate_period, IntervalStats, TimerIntervals,
+        duration_to_ticks, earliest_deadline, ticks_to_duration, validate_period, CpuTimer,
+        IntervalStats, TimerIntervals,
     };
     use core::time::Duration;
+
+    #[test]
+    fn an_expired_waiter_needs_an_interrupt_until_its_waker_is_taken() {
+        let timer = CpuTimer::new();
+        let waiter = &timer.waiters[0];
+        waiter.deadline.store(100, Ordering::Release);
+        waiter.active.store(true, Ordering::Release);
+        *waiter.waker.lock() = Some(Waker::noop().clone());
+
+        assert_eq!(earliest_deadline(&timer, 50), Some(100));
+        assert_eq!(earliest_deadline(&timer, 100), Some(100));
+        assert_eq!(earliest_deadline(&timer, 5000), Some(100));
+
+        *waiter.waker.lock() = None;
+        assert_eq!(earliest_deadline(&timer, 50), Some(100));
+        assert_eq!(earliest_deadline(&timer, 100), None);
+
+        timer.tick_deadline.store(70, Ordering::Release);
+        assert_eq!(earliest_deadline(&timer, 5000), Some(70));
+    }
 
     #[test]
     fn duration_ticks_round_up_and_convert_back() {

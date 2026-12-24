@@ -22,8 +22,51 @@ fn main(arg: u64) -> ! {
         10 => run_vector_check(0x5555_0000_1111_2222),
         11 => run_vector_check(0xaaaa_3333_0000_4444),
         12 => run_abuse(),
+        13 => run_exhaust(),
         _ => runtime::exit(2),
     }
+}
+
+/// Takes all the memory it can get, uses the kernel in that state, gives
+/// everything back and checks that the kernel still works.
+fn run_exhaust() -> ! {
+    let mut handles = [0u64; 60];
+    let mut used = 0usize;
+    let mut size = 16 * 1024 * 1024;
+    while size >= 4096 && used < handles.len() {
+        match runtime::memory_create(size) {
+            Ok(handle) => {
+                if let Some(slot) = handles.get_mut(used) {
+                    *slot = handle;
+                }
+                used += 1;
+            }
+            Err(abi::ERR_NO_MEMORY) => size /= 2,
+            Err(_) => runtime::exit(1),
+        }
+    }
+    let refused = size < 16 * 1024 * 1024;
+    let mut clean = true;
+    for _ in 0..200 {
+        match runtime::channel_create() {
+            Ok((first, second)) => {
+                clean &= matches!(
+                    runtime::channel_write(first, b"full", &[]),
+                    Ok(_) | Err(abi::ERR_NO_MEMORY)
+                );
+                clean &= runtime::handle_close(first).is_ok();
+                clean &= runtime::handle_close(second).is_ok();
+            }
+            Err(abi::ERR_NO_MEMORY) => {}
+            Err(_) => clean = false,
+        }
+    }
+    for handle in handles.iter().take(used) {
+        clean &= runtime::handle_close(*handle).is_ok();
+    }
+    clean &= runtime::memory_create(16 * 1024 * 1024).is_ok();
+    clean &= runtime::channel_create().is_ok();
+    runtime::exit(if refused && clean { 0 } else { 3 })
 }
 
 fn run_busy_worker() -> ! {

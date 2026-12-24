@@ -464,6 +464,9 @@ static TLB_SHOOTDOWN_SEQ: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_COUNT: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_LAST_ACKS: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_ACK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Unmapped memory that a CPU may still reach, with the shootdown that every CPU
+/// has to answer before the reference can go.
+static TLB_PENDING: SpinLock<Vec<(u64, ObjectKey)>> = SpinLock::new(Vec::new());
 static DISPLAY: SpinLock<DisplayState> = SpinLock::new(DisplayState {
     framebuffer: None,
     owner_pid: None,
@@ -1497,9 +1500,10 @@ fn handle_ipi() {
     slot.store(sequence, Ordering::Release);
 }
 
-/// Flushes user translations on every CPU. Returns false when a CPU did not
-/// answer, in which case the caller must keep the unmapped frames.
-fn shootdown_user_tlb() -> bool {
+/// Flushes user translations on every CPU and returns the number of the request.
+/// A CPU that keeps interrupts masked for long may still owe its answer, so
+/// callers check `tlb_answered` before they reuse the unmapped frames.
+fn shootdown_user_tlb() -> u64 {
     // Another CPU may hold the lock while it waits for this one, and
     // interrupts are masked here, so answer its request while waiting.
     let guard = loop {
@@ -1546,7 +1550,31 @@ fn shootdown_user_tlb() -> bool {
     TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::AcqRel);
     TLB_SHOOTDOWN_LAST_ACKS.store(acked as u64, Ordering::Release);
     drop(guard);
-    acked == online.len()
+    sequence
+}
+
+/// Reports whether every CPU has flushed since the given shootdown. An answer to
+/// a later request also covers the earlier ones.
+fn tlb_answered(sequence: u64) -> bool {
+    policy::online_cpus()
+        .iter()
+        .filter_map(|id| TLB_SHOOTDOWN_ACK.get(*id))
+        .all(|slot| slot.load(Ordering::Acquire) >= sequence)
+}
+
+/// Drops the references of unmapped memory that no CPU can reach any more.
+fn release_unmapped() {
+    let mut released = Vec::new();
+    TLB_PENDING.lock().retain(|(sequence, object)| {
+        let answered = tlb_answered(*sequence);
+        if answered {
+            released.push(*object);
+        }
+        !answered
+    });
+    for object in released {
+        release_ref(object);
+    }
 }
 
 pub fn tlb_shootdown_stats() -> (u64, u64) {
@@ -1564,6 +1592,7 @@ fn cleanup_process_resources(key: SlabKey) {
         return;
     }
     release_display_owner(process.pid);
+    release_unmapped();
     let entries = {
         let mut handles = process.handles.lock();
         handles.take_all()
@@ -2185,11 +2214,9 @@ fn syscall_memory_unmap(process: &ProcessObject, args: [usize; 6]) -> DispatchOu
             inner.mapped_memories.remove(position);
         }
     }
-    if shootdown_user_tlb() {
-        release_ref(record.object);
-    } else {
-        framework::console::write(b"memory: a CPU kept stale translations, frames not reused\n");
-    }
+    let sequence = shootdown_user_tlb();
+    TLB_PENDING.lock().push((sequence, record.object));
+    release_unmapped();
     DispatchOutcome::Return(SyscallReturn::ok(0))
 }
 

@@ -2,8 +2,7 @@
 
 # RFC 0006: Storage
 
-This is a proposal. Nothing in it is implemented, and the open questions at the
-end need an answer first.
+The DMA types and the kernel tasks exist. The rest is not implemented yet.
 
 ## Summary
 
@@ -33,7 +32,7 @@ Existing drivers, handles and system calls keep their behaviour.
 
 | Layer | Place | Task |
 |---|---|---|
-| File system | open question 1 | names, directories, free space |
+| File system | `kernel/`, or a process for foreign media | names, directories, free space |
 | Verification | `kernel/` | checks each block of a read-only image against a hash tree |
 | Block range | `kernel/` | a partition or a part of one, with rights |
 | Block class | `class/block/` | the interface every disk driver implements |
@@ -88,9 +87,13 @@ dropped request leaves the buffer with the driver until the device has finished.
 - A **shared DMA area** holds descriptor rings that both sides use at the same
   time. The CPU reaches it only through volatile accessors, like registers.
 
+A dropped buffer that the device still has is never used again, and a shared area is
+never freed. Memory that is lost is better than memory that changes under its next
+owner.
+
 The device address has its own type that a driver can put into a descriptor or a
 register but cannot create from a number. The allocator respects the address
-width of the device.
+width of the device. The devicetree says whether the device sees the data cache.
 
 This does not make a wrong driver harmless. Without an IOMMU, a device can write
 anywhere, and a driver that computes a wrong length corrupts memory although it
@@ -98,12 +101,23 @@ contains no `unsafe`. The types prevent the common mistakes: a freed buffer, a
 missing cache flush and a made-up address. Boards with an IOMMU can enforce the
 rest later without a change to drivers.
 
-### Requests from interrupts
+### Kernel tasks
 
-The completion interrupt wakes the task that waits, as in the serial drivers. The
-executor runs one future per CPU today, so the kernel needs a way to run several
-storage tasks at once. This proposal adds a small fixed set of kernel tasks that
-the scheduler treats like threads, instead of a second scheduler for futures.
+The completion interrupt wakes the task that waits, as in the serial drivers. Every
+CPU has two kernel threads, and each runs many asynchronous tasks:
+
+- The **urgent** thread runs short work that others wait for, such as completing a
+  request. An interrupt that wakes one of its tasks takes the CPU from a program or
+  from the normal thread.
+- The **normal** thread runs everything else. It takes turns with programs and gets the
+  same time slice.
+
+Tasks alone would be lighter, but one that computes for long would hold up all others.
+Threads alone would need a stack for every request. Two threads per CPU are a starting
+point that measurements may change.
+
+A thread never loses the CPU while it holds a spin lock. A task stays on the CPU it was
+started on.
 
 ### Block ranges and handles
 
@@ -126,6 +140,20 @@ first.
 The partition table is input from outside. The parser checks both checksums,
 rejects overlapping entries and entries beyond the end of the disk, and falls back
 to the second copy when the first one is damaged.
+
+### File system
+
+The first file system is read-only and holds the system image and applications. It
+reads EROFS, an existing format with tools for Linux, so images can be checked against
+another implementation. The first version reads images without compression. LZ4 comes
+next, with a decompressor written for the kernel in safe Rust. Zstandard may follow for
+data that is read rarely, if space runs short.
+
+It runs in the kernel, because the disks of the device itself hold data that the system
+wrote. Media from elsewhere, such as a USB stick, may hold anything. A process with a
+`Block` handle parses them, so an error in its parser stays outside the kernel.
+
+The writable file system for user data gets its own RFC.
 
 ### Verification and encryption
 
@@ -173,12 +201,11 @@ The order of work is chosen so that an error cannot damage the phone:
 2. Read blocks, and compare the partition table and the checksum of a known
    partition with the values that the vendor system reports.
 3. Raise the bus speed. This needs clock and pin drivers.
-4. Write, only to one partition that the board file names and that holds nothing
-   else.
+4. Write, only to one partition that the board file names.
 
-The driver starts read-only. Writing needs an entry in `device.toml`, and the
-partitions of the bootloader, modem and calibration data never get a writable
-handle.
+The driver starts read-only. The phone is a test device, so any partition may be
+chosen except those of the bootloader, the modem and the calibration data, which never
+get a writable handle. The choice is made from the partition table of the phone.
 
 ## Alternatives
 
@@ -219,24 +246,3 @@ starts the programs that mount a disk.
   check that everything before the last completed flush is there.
 - On the phone, steps 1 and 2 above before anything else, with the checksum as
   proof.
-
-## Open questions
-
-1. **Where does the file system run?** In the kernel as a safe Rust crate, or in a
-   process that holds a block handle. The kernel is faster, and the planned Linux
-   layer can use it without extra switches. A process keeps a parser of foreign
-   data out of the kernel and can be restarted. Proposed: in the kernel, with the
-   block handle in the ABI anyway, so that a process can serve other formats.
-2. **Which file system comes first?** A small read-only one for the system image, or
-   a writable one for user data. Proposed: the read-only one, because it needs no
-   allocation, no journal and no write path, and because the image format of the
-   application bundles can be the same.
-3. **An existing on-disk format or a new one?** An existing format such as EROFS has
-   tools and can be checked against Linux. A new one fits exactly but needs its own
-   tools. Proposed: read an existing format for the image, and decide about the
-   writable file system in its own RFC.
-4. **Which partition of the A30s may be written?** It has to be one whose contents
-   may be lost. Until it is named, the driver stays read-only.
-5. **Kernel tasks.** Threads in the scheduler as proposed, or an executor with many
-   futures per CPU. The second one is lighter, but it needs its own answer for
-   priorities and preemption.

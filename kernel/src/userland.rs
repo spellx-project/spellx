@@ -3302,6 +3302,14 @@ pub fn warm_up() {
             }))
         })
         .collect::<Vec<_>>();
+    let initramfs_keys = (0..4)
+        .filter_map(|_| {
+            INITRAMFS.lock().insert(Arc::new(InitramfsObject {
+                bytes: &[],
+                refs: AtomicU32::new(1),
+            }))
+        })
+        .collect::<Vec<_>>();
     for key in process_keys {
         let removed = PROCESSES.lock().remove(key);
         drop(removed);
@@ -3322,6 +3330,9 @@ pub fn warm_up() {
     }
     for key in event_keys {
         let _ = EVENTS.lock().remove(key);
+    }
+    for key in initramfs_keys {
+        let _ = INITRAMFS.lock().remove(key);
     }
 }
 

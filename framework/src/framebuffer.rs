@@ -15,6 +15,9 @@ pub const GLYPH_HEIGHT: u32 = 8;
 pub const BACKGROUND: u32 = 0xff00_0000;
 pub const FOREGROUND: u32 = 0xffff_ffff;
 
+/// Bytes moved at a time when whole rows change, a multiple of one pixel.
+const COPY_CHUNK: usize = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FramebufferError {
     Fdt(FdtError),
@@ -332,21 +335,41 @@ impl TextConsole {
     }
 
     pub fn clear(&mut self) -> Result<(), FramebufferError> {
-        let words =
-            usize::try_from(self.info.stride / 4).map_err(|_| FramebufferError::InvalidGeometry)?;
-        for y in 0..self.info.height {
-            let base = self.row_offset(y)?;
-            for word in 0..words {
-                let offset = word
-                    .checked_mul(4)
-                    .and_then(|offset| base.checked_add(offset))
-                    .ok_or(FramebufferError::InvalidGeometry)?;
-                self.region.write32(offset, self.background)?;
-            }
-        }
+        self.fill_rows(0, self.info.height)?;
         self.col = 0;
         self.row = 0;
         Ok(())
+    }
+
+    /// Paints pixel rows from `start` up to `end` with the background color.
+    fn fill_rows(&self, start: u32, end: u32) -> Result<(), FramebufferError> {
+        let stride = self.row_offset(1)?;
+        let mut pattern = [0u8; COPY_CHUNK];
+        for pixel in pattern.as_chunks_mut::<4>().0 {
+            *pixel = self.background.to_le_bytes();
+        }
+        for y in start..end {
+            let base = self.row_offset(y)?;
+            let mut done = 0usize;
+            while done < stride {
+                let chunk = pattern
+                    .get(..COPY_CHUNK.min(stride - done))
+                    .ok_or(FramebufferError::InvalidGeometry)?;
+                self.region.write_bytes(base + done, chunk)?;
+                done += chunk.len();
+            }
+            self.show(base, stride);
+        }
+        Ok(())
+    }
+
+    /// Writes back the cache for a range, because the display controller reads
+    /// memory and not the CPU caches.
+    fn show(&self, offset: usize, len: usize) {
+        #[cfg(target_os = "none")]
+        crate::mm::kernel::flush_memory_range(self.info.base + offset, len);
+        #[cfg(not(target_os = "none"))]
+        let _ = (offset, len);
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), FramebufferError> {
@@ -425,39 +448,24 @@ impl TextConsole {
             .saturating_sub(1)
             .checked_mul(GLYPH_HEIGHT)
             .ok_or(FramebufferError::InvalidGeometry)?;
-        let words =
-            usize::try_from(self.info.stride / 4).map_err(|_| FramebufferError::InvalidGeometry)?;
-        for y in clear_start..self.info.height {
-            let base = self.row_offset(y)?;
-            for word in 0..words {
-                let offset = word
-                    .checked_mul(4)
-                    .and_then(|offset| base.checked_add(offset))
-                    .ok_or(FramebufferError::InvalidGeometry)?;
-                self.region.write32(offset, self.background)?;
-            }
-        }
-        Ok(())
+        self.fill_rows(clear_start, self.info.height)
     }
 
     fn copy_row(&self, source_y: u32, destination_y: u32) -> Result<(), FramebufferError> {
         let source = self.row_offset(source_y)?;
         let destination = self.row_offset(destination_y)?;
-        let words =
-            usize::try_from(self.info.stride / 4).map_err(|_| FramebufferError::InvalidGeometry)?;
-        for word in 0..words {
-            let byte_offset = word
-                .checked_mul(4)
+        let stride = self.row_offset(1)?;
+        let mut buffer = [0u8; COPY_CHUNK];
+        let mut done = 0usize;
+        while done < stride {
+            let chunk = buffer
+                .get_mut(..COPY_CHUNK.min(stride - done))
                 .ok_or(FramebufferError::InvalidGeometry)?;
-            let source_offset = source
-                .checked_add(byte_offset)
-                .ok_or(FramebufferError::InvalidGeometry)?;
-            let destination_offset = destination
-                .checked_add(byte_offset)
-                .ok_or(FramebufferError::InvalidGeometry)?;
-            let value = self.region.read32(source_offset)?;
-            self.region.write32(destination_offset, value)?;
+            self.region.read_bytes(source + done, chunk)?;
+            self.region.write_bytes(destination + done, chunk)?;
+            done += chunk.len();
         }
+        self.show(destination, stride);
         Ok(())
     }
 
@@ -492,7 +500,16 @@ impl TextConsole {
                 };
                 self.write_pixel(x, y, color)?;
             }
+            self.show_glyph_row(base_x, y)?;
         }
+        Ok(())
+    }
+
+    fn show_glyph_row(&self, x: u32, y: u32) -> Result<(), FramebufferError> {
+        let bytes = BYTES_PER_PIXEL as usize;
+        let width = GLYPH_WIDTH.min(self.info.width.saturating_sub(x));
+        let start = self.row_offset(y)? + x as usize * bytes;
+        self.show(start, width as usize * bytes);
         Ok(())
     }
 

@@ -1564,15 +1564,15 @@ fn tlb_answered(sequence: u64) -> bool {
 
 /// Drops the references of unmapped memory that no CPU can reach any more.
 fn release_unmapped() {
-    let mut released = Vec::new();
-    TLB_PENDING.lock().retain(|(sequence, object)| {
-        let answered = tlb_answered(*sequence);
-        if answered {
-            released.push(*object);
-        }
-        !answered
-    });
-    for object in released {
+    let released: Vec<_> = {
+        let mut pending = TLB_PENDING.lock();
+        let (released, waiting) = core::mem::take(&mut *pending)
+            .into_iter()
+            .partition(|(sequence, _)| tlb_answered(*sequence));
+        *pending = waiting;
+        released
+    };
+    for (_, object) in released {
         release_ref(object);
     }
 }

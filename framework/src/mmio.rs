@@ -194,6 +194,49 @@ impl MmioRegion {
         }
     }
 
+    pub fn read_bytes(&self, offset: usize, bytes: &mut [u8]) -> Result<(), MmioError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.check_access(offset, bytes.len(), 1)?;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let end = offset
+                .checked_add(bytes.len())
+                .ok_or(MmioError::OutOfBounds)?;
+            let memory = self.memory.borrow();
+            let source = memory.get(offset..end).ok_or(MmioError::OutOfBounds)?;
+            bytes.copy_from_slice(source);
+            Ok(())
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            let address = self.address(offset);
+            match self.kind {
+                RegionKind::Memory => {
+                    // SAFETY: the region is validated RAM in the direct map,
+                    // check_access verified the range, and `bytes` is a separate
+                    // kernel buffer.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            address as *const u8,
+                            bytes.as_mut_ptr(),
+                            bytes.len(),
+                        );
+                    }
+                }
+                RegionKind::Device => {
+                    for (index, byte) in bytes.iter_mut().enumerate() {
+                        let source = address.checked_add(index).ok_or(MmioError::OutOfBounds)?;
+                        // SAFETY: check_access verified every byte of the range.
+                        *byte = unsafe { core::ptr::read_volatile(source as *const u8) };
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
     pub fn write_bytes(&self, offset: usize, bytes: &[u8]) -> Result<(), MmioError> {
         if bytes.is_empty() {
             return Ok(());

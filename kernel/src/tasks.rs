@@ -109,7 +109,7 @@ pub fn run(cpu: usize, priority: Priority) {
 fn must_stop() -> bool {
     let cpu = cpu::current_id();
     worker(cpu, Priority::Normal).is_some_and(|worker| worker.running.load(Ordering::Relaxed))
-        && (task::ready(cpu, Priority::Urgent) || crate::userland::slice_expired(cpu))
+        && crate::userland::must_reschedule(cpu)
 }
 
 #[cfg(feature = "selftest")]
@@ -229,7 +229,16 @@ mod selftest {
         let shared_cpu = program && busy.ended.load(Ordering::Acquire) == 0;
         let ended = userland::run_until(LIMIT, || busy.ended.load(Ordering::Acquire) != 0);
 
-        report.interrupted = urgent_first && shared_cpu;
+        // The same when the time slice of the task ends before it has started.
+        userland::LONG_START.store(target, Ordering::Relaxed);
+        let Some(busy) = spawn_busy(target, Duration::from_millis(200)) else {
+            return report;
+        };
+        let program = userland::time_program(crate::user_images::CHILD_IMAGE, 14, target).is_some();
+        let shared_late = program && busy.ended.load(Ordering::Acquire) == 0;
+        let ended = ended && userland::run_until(LIMIT, || busy.ended.load(Ordering::Acquire) != 0);
+
+        report.interrupted = urgent_first && shared_cpu && shared_late;
         report.pass = complete && report.interrupted && ended;
         report
     }

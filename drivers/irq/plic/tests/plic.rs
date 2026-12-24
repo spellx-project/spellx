@@ -204,3 +204,23 @@ fn a_disabled_source_is_enabled_while_its_claim_completes() -> Result<(), TestEr
     assert_eq!(fake.read_u32(CONTEXT1_ENABLE), Some(1 << 6));
     Ok(())
 }
+
+/// QEMU looks at waiting interrupts again after a write to the priority, but not after
+/// one to the enable bits.
+#[test]
+fn enabling_a_source_ends_with_a_write_to_its_priority() -> Result<(), TestError> {
+    use std::sync::{Arc, Mutex};
+
+    let (mut plic, fake) = probe()?;
+    plic.set_priority(5, 3)?;
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let seen = writes.clone();
+    fake.on_write(move |offset, value| {
+        let mut writes = seen.lock().unwrap_or_else(|error| error.into_inner());
+        writes.push((offset, value));
+    });
+    plic.enable(5)?;
+    let writes = writes.lock().unwrap_or_else(|error| error.into_inner());
+    assert_eq!(*writes, [(CONTEXT1_ENABLE, 1 << 5), (4 * 5, 3)]);
+    Ok(())
+}

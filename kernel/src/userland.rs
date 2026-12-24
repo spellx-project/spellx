@@ -820,11 +820,12 @@ fn validate_process_range(
     })
 }
 
-fn memory_backing_bytes(memory: &MemoryObject) -> Option<(Vec<u8>, bool)> {
-    let backing = memory.backing.lock();
-    match &*backing {
-        MemoryBacking::Static(bytes) => Some((bytes.to_vec(), false)),
-        MemoryBacking::Frames(span) => Some((span.shared().to_vec(), true)),
+/// Copies the contents, so that a program cannot change them while the kernel reads
+/// them. Returns `None` when there is no memory for the copy.
+fn copy_memory(memory: &MemoryObject) -> Option<Vec<u8>> {
+    match &*memory.backing.lock() {
+        MemoryBacking::Static(bytes) => SharedBytes::from_slice(bytes).to_vec(),
+        MemoryBacking::Frames(span) => span.shared().to_vec(),
     }
 }
 
@@ -3125,11 +3126,11 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
     if image_entry.object.kind != ObjectKind::Memory {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
     }
-    let image = match get_memory(image_entry.object.slot)
-        .and_then(|memory| memory_backing_bytes(&memory))
-    {
-        Some((bytes, _)) => bytes,
-        None => return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE)),
+    let Some(memory) = get_memory(image_entry.object.slot) else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
+    };
+    let Some(image) = copy_memory(&memory) else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let handle_ids = if handle_count == 0 {
         Vec::new()

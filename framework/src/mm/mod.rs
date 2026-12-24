@@ -10,7 +10,7 @@ pub use frame::{
     Frame, FrameAllocator, FrameError, FrameRange, FrameSpan, FrameStats, SharedBytes, FRAME_SIZE,
     GLOBAL,
 };
-pub use heap::{format_oom, Heap};
+pub use heap::Heap;
 pub use paging::{
     AArch64, Mapping, PageTable, PageTableArch, PageTableError, RiscV, Section, SectionKind,
     TableStorage, PAGE_SIZE,

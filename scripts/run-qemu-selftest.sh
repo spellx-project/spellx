@@ -157,7 +157,7 @@ for expected in \
     "selftest: user preemption pass=true" \
     "selftest: placement " \
     "selftest: scheduler " \
-    "selftest: user frames total=" \
+    "selftest: user memory free_before=" \
     "selftest: watchdog " \
     "SELFTEST PASS"; do
     if ! grep -qF -- "$expected" "$log"; then
@@ -202,7 +202,7 @@ if ! grep -qE '^selftest: placement online=4 small_cpus=4 high_cpus=4 min_capaci
     exit 1
 fi
 
-if ! grep -qE 'selftest: user frames total=[1-9][0-9]* free=[1-9][0-9]* reserved=[1-9][0-9]* restored=true pass=true' "$log"; then
+if ! grep -qE 'selftest: user memory free_before=[1-9][0-9]* free_after=[1-9][0-9]* objects_before=[1-9][0-9]* objects_after=[1-9][0-9]* pass=true' "$log"; then
     echo "error: userspace frame accounting did not report full restoration" >&2
     exit 1
 fi

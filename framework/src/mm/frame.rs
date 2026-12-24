@@ -65,6 +65,10 @@ struct FrameState {
     region_count: usize,
     total_frames: usize,
     reserved_frames: usize,
+    /// Bits set in `used`.
+    used_frames: usize,
+    /// Every frame with a lower index is in use.
+    first_free: usize,
     used: [u64; BITMAP_WORDS],
     reserved: [u64; BITMAP_WORDS],
     initialized: bool,
@@ -80,10 +84,28 @@ impl FrameState {
             region_count: 0,
             total_frames: 0,
             reserved_frames: 0,
+            used_frames: 0,
+            first_free: 0,
             used: [0; BITMAP_WORDS],
             reserved: [0; BITMAP_WORDS],
             initialized: false,
         }
+    }
+
+    fn take(&mut self, index: usize) {
+        if set_bit(&mut self.used, index) {
+            self.used_frames += 1;
+        }
+        if index == self.first_free {
+            self.first_free += 1;
+        }
+    }
+
+    fn give_back(&mut self, index: usize) {
+        if clear_bit(&mut self.used, index) {
+            self.used_frames -= 1;
+        }
+        self.first_free = self.first_free.min(index);
     }
 
     fn frame_address(&self, index: usize) -> Option<usize> {
@@ -133,6 +155,8 @@ impl FrameAllocator {
         state.region_count = region_count;
         state.total_frames = total_frames;
         state.reserved_frames = 0;
+        state.used_frames = 0;
+        state.first_free = 0;
         state.initialized = true;
 
         for range in reserved {
@@ -167,7 +191,7 @@ impl FrameAllocator {
                     if set_bit(&mut state.reserved, index) {
                         state.reserved_frames += 1;
                     }
-                    set_bit(&mut state.used, index);
+                    state.take(index);
                 }
             }
         }
@@ -279,7 +303,7 @@ impl FrameAllocator {
             }
         }
         for index in first..last {
-            clear_bit(&mut state.used, index);
+            state.give_back(index);
         }
         true
     }
@@ -293,7 +317,7 @@ impl FrameAllocator {
             let first = find_free_run(&state, count, limit)?;
             let phys = state.frame_address(first)?;
             for offset in 0..count {
-                set_bit(&mut state.used, first.saturating_add(offset));
+                state.take(first.saturating_add(offset));
             }
             (first, phys)
         };
@@ -304,7 +328,7 @@ impl FrameAllocator {
     fn release_index(&self, index: usize, count: usize) {
         let mut state = self.state.lock();
         for offset in 0..count {
-            clear_bit(&mut state.used, index.saturating_add(offset));
+            state.give_back(index.saturating_add(offset));
         }
     }
 
@@ -497,10 +521,12 @@ impl<'a> SharedBytes<'a> {
         true
     }
 
-    pub fn to_vec(&self) -> Vec<u8> {
-        let mut output = alloc::vec![0u8; self.len];
-        self.read(0, &mut output);
-        output
+    /// Copies the memory. Returns `None` when the heap has no room for the copy.
+    pub fn to_vec(&self) -> Option<Vec<u8>> {
+        let mut output = Vec::new();
+        output.try_reserve_exact(self.len).ok()?;
+        output.resize(self.len, 0);
+        self.read(0, &mut output).then_some(output)
     }
 }
 
@@ -700,19 +726,23 @@ fn find_free_run(state: &FrameState, count: usize, limit: usize) -> Option<usize
         if frames < count {
             continue;
         }
-        let mut run_start = 0usize;
+        let end = region.start_index.saturating_add(frames);
+        let mut index = region.start_index.max(state.first_free);
         let mut run_len = 0usize;
-        for offset in 0..frames {
-            let index = region.start_index.saturating_add(offset);
-            if test_bit(&state.used, index) {
+        while index < end {
+            // A word of 64 used frames is common and need not be looked at bit by bit.
+            if index.is_multiple_of(64) && state.used.get(index / 64) == Some(&u64::MAX) {
+                run_len = 0;
+                index += 64;
+                continue;
+            }
+            index += 1;
+            if test_bit(&state.used, index - 1) {
                 run_len = 0;
             } else {
-                if run_len == 0 {
-                    run_start = index;
-                }
                 run_len += 1;
                 if run_len == count {
-                    return Some(run_start);
+                    return Some(index - count);
                 }
             }
         }
@@ -721,11 +751,7 @@ fn find_free_run(state: &FrameState, count: usize, limit: usize) -> Option<usize
 }
 
 fn stats_from_state(state: &FrameState) -> FrameStats {
-    let mut used_bits = 0usize;
-    for word in state.used.iter() {
-        used_bits += word.count_ones() as usize;
-    }
-    let free = state.total_frames.saturating_sub(used_bits);
+    let free = state.total_frames.saturating_sub(state.used_frames);
     let used = state
         .total_frames
         .saturating_sub(free)
@@ -755,10 +781,15 @@ fn set_bit(words: &mut [u64], index: usize) -> bool {
     !was_set
 }
 
-fn clear_bit(words: &mut [u64], index: usize) {
-    if let Some(word) = words.get_mut(index / 64) {
-        *word &= !(1u64 << (index % 64));
-    }
+/// Clears a bit and returns whether it was set.
+fn clear_bit(words: &mut [u64], index: usize) -> bool {
+    let Some(word) = words.get_mut(index / 64) else {
+        return false;
+    };
+    let mask = 1u64 << (index % 64);
+    let was_set = *word & mask != 0;
+    *word &= !mask;
+    was_set
 }
 
 fn align_up(value: usize) -> Option<usize> {

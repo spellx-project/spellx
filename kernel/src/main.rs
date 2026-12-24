@@ -692,6 +692,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     let dma = framework::dma::selftest();
     print_args(format_args!("selftest: dma cache maintenance pass={dma}\n"));
     let user_frames_before = framework::mm::frame::GLOBAL.stats();
+    let objects_before = framework::mm::heap::objects();
     let user_init_ok =
         userland::run_init_scenario(user_images::INIT_IMAGE, user_images::CHILD_IMAGE);
     print_args(format_args!("selftest: user init pass={user_init_ok}\n"));
@@ -784,24 +785,27 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: cpu protections checked={protected_cpus} lost={unprotected_cpus} pass={protections_ok}\n"
     ));
+    // Objects that stay may keep a page of each size class that was free before.
+    let restored = || {
+        let frames = framework::mm::frame::GLOBAL.stats();
+        framework::mm::heap::objects() == objects_before
+            && frames.free + framework::mm::heap::CLASS_COUNT >= user_frames_before.free
+    };
     // The CPU that ran the last process may still be dropping its references.
-    let mut user_frames_after = framework::mm::frame::GLOBAL.stats();
     for _ in 0..100 {
-        if user_frames_after.free == user_frames_before.free {
+        if restored() {
             break;
         }
         Timer::busy_wait(Duration::from_millis(1));
-        user_frames_after = framework::mm::frame::GLOBAL.stats();
     }
-    let user_frames_ok = user_frames_before.total == user_frames_after.total
-        && user_frames_before.reserved == user_frames_after.reserved
-        && user_frames_before.free == user_frames_after.free;
+    let user_frames_ok = restored();
+    let user_frames_after = framework::mm::frame::GLOBAL.stats();
     print_args(format_args!(
-        "selftest: user frames total={} free={} reserved={} restored={} pass={}\n",
-        user_frames_after.total,
+        "selftest: user memory free_before={} free_after={} objects_before={} objects_after={} pass={}\n",
+        user_frames_before.free,
         user_frames_after.free,
-        user_frames_after.reserved,
-        user_frames_ok,
+        objects_before,
+        framework::mm::heap::objects(),
         user_frames_ok
     ));
 

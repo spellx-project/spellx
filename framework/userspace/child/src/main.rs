@@ -19,6 +19,9 @@ fn main(arg: u64) -> ! {
         7 => run_unmap_second(),
         8 => run_ping(true),
         9 => run_ping(false),
+        10 => run_vector_check(0x5555_0000_1111_2222),
+        11 => run_vector_check(0xaaaa_3333_0000_4444),
+        12 => run_abuse(),
         _ => runtime::exit(2),
     }
 }
@@ -677,6 +680,245 @@ fn test_memory_unmap() -> bool {
         && matches!(runtime::memory_unmap(address), Err(abi::ERR_INVALID_ARGUMENT))
         && runtime::handle_close(handle).is_ok();
     ok
+}
+
+// Fills every floating-point register with `seed + index`, enters the kernel,
+// spins long enough to be preempted, and counts the registers that changed.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".global vector_round",
+    "vector_round:",
+    "stp d8, d9, [sp, #-64]!",
+    "stp d10, d11, [sp, #16]",
+    "stp d12, d13, [sp, #32]",
+    "stp d14, d15, [sp, #48]",
+    "mov x9, x0",
+    "mov x10, x1",
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+    "add x11, x9, #\\n",
+    "dup v\\n\\().2d, x11",
+    ".endr",
+    "mov x8, {yield_number}",
+    "svc #0",
+    "2: subs x10, x10, #1",
+    "b.ne 2b",
+    "mov x0, #0",
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+    "add x11, x9, #\\n",
+    "umov x12, v\\n\\().d[0]",
+    "umov x13, v\\n\\().d[1]",
+    "cmp x12, x11",
+    "cinc x0, x0, ne",
+    "cmp x13, x11",
+    "cinc x0, x0, ne",
+    ".endr",
+    "ldp d10, d11, [sp, #16]",
+    "ldp d12, d13, [sp, #32]",
+    "ldp d14, d15, [sp, #48]",
+    "ldp d8, d9, [sp], #64",
+    "ret",
+    yield_number = const abi::SYSCALL_YIELD,
+);
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".global vector_round",
+    "vector_round:",
+    "addi sp, sp, -96",
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11",
+    "fsd fs\\n, (\\n * 8)(sp)",
+    ".endr",
+    "mv t0, a0",
+    "mv t1, a1",
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+    "addi t2, t0, \\n",
+    "fmv.d.x f\\n, t2",
+    ".endr",
+    "li a7, {yield_number}",
+    "ecall",
+    "2: addi t1, t1, -1",
+    "bnez t1, 2b",
+    "li a0, 0",
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+    "addi t2, t0, \\n",
+    "fmv.x.d t3, f\\n",
+    "xor t3, t3, t2",
+    "snez t3, t3",
+    "add a0, a0, t3",
+    ".endr",
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11",
+    "fld fs\\n, (\\n * 8)(sp)",
+    ".endr",
+    "addi sp, sp, 96",
+    "ret",
+    yield_number = const abi::SYSCALL_YIELD,
+);
+
+extern "C" {
+    fn vector_round(seed: u64, spins: u64) -> u64;
+}
+
+fn run_vector_check(seed: u64) -> ! {
+    let mut round = 0u32;
+    while round < 3 {
+        // SAFETY: the routine follows the C calling convention and touches only
+        // registers and its own stack frame.
+        if unsafe { vector_round(seed, 30_000_000) } != 0 {
+            runtime::exit(1);
+        }
+        round += 1;
+    }
+    runtime::exit(0)
+}
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 16
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit
+    }
+}
+
+// Rings whose counters or entries make no sense must fail or complete with an
+// error, and must not keep the kernel busy.
+fn abuse_rings(random: &mut Random, channel: u64) -> bool {
+    let Ok(handle) = runtime::memory_create(abi::RING_SIZE) else {
+        return false;
+    };
+    let Ok(address) = runtime::memory_map(handle) else {
+        return false;
+    };
+    let mut ok = true;
+    for (offset, value) in [
+        (8usize, 1u32),
+        (12, 9),
+        (12, 0x8000_0000),
+        (16, 1),
+        (20, 9),
+        (0, 0),
+        (4, 0),
+    ] {
+        let mut word = 0usize;
+        while word < abi::RING_SIZE {
+            runtime::write_u32(address, word, 0);
+            word += 4;
+        }
+        runtime::write_u32(address, 0, abi::RING_MAGIC);
+        runtime::write_u32(address, 4, abi::RING_VERSION);
+        runtime::write_u32(address, offset, value);
+        ok = ok && runtime::ring_enter(handle, 0) == Err(abi::ERR_INVALID_ARGUMENT);
+    }
+    let mut round = 0u32;
+    while round < 200 {
+        let mut word = abi::RING_SUBMIT_OFFSET;
+        while word < abi::RING_SIZE {
+            runtime::write_u32(address, word, random.next() as u32);
+            word += 4;
+        }
+        let mut entry = 0usize;
+        while entry < abi::RING_SUBMIT_CAPACITY {
+            let base = abi::RING_SUBMIT_OFFSET + entry * abi::RING_SUBMIT_ENTRY_SIZE;
+            runtime::write_u32(address, base + 8, random.below(4) as u32);
+            runtime::write_u32(address, base + 12, random.below(6) as u32);
+            if random.below(2) == 0 {
+                runtime::write_u64(address, base + 16, channel);
+                runtime::write_u64(address, base + 24, address);
+                runtime::write_u64(address, base + 32, random.below(300));
+            }
+            entry += 1;
+        }
+        let start = random.next() as u32;
+        runtime::write_u32(address, 0, abi::RING_MAGIC);
+        runtime::write_u32(address, 4, abi::RING_VERSION);
+        runtime::write_u32(address, 8, start);
+        runtime::write_u32(address, 12, start.wrapping_add(random.below(9) as u32));
+        runtime::write_u32(address, 16, start);
+        runtime::write_u32(address, 20, start.wrapping_add(random.below(9) as u32));
+        ok = ok && matches!(runtime::ring_enter(handle, 0), Ok(count) if count <= 8);
+        round += 1;
+    }
+    let _ = runtime::memory_unmap(address);
+    let _ = runtime::handle_close(handle);
+    ok
+}
+
+fn random_argument(random: &mut Random, handles: &[u64; 8], address: u64) -> u64 {
+    match random.below(9) {
+        0 => 0,
+        1 => random.below(600),
+        2 | 3 => handles
+            .get(random.below(8) as usize)
+            .copied()
+            .unwrap_or(0),
+        4 => (random.below(4) << 32) | random.below(70),
+        5 => address + random.below(5000),
+        // Near the top of the user half, in the kernel half and at the wrap.
+        6 => 0x0000_ffff_ffff_f000 + random.below(8192),
+        7 => 0xffff_8000_0000_0000 | random.next(),
+        _ => u64::MAX - random.below(4096),
+    }
+}
+
+fn run_abuse() -> ! {
+    let mut random = Random(0x5350_454c_4c58);
+    let (a, b) = match runtime::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => runtime::exit(1),
+    };
+    if !abuse_rings(&mut random, b) {
+        runtime::exit(2);
+    }
+    let Ok(memory) = runtime::memory_create(4096) else {
+        runtime::exit(3);
+    };
+    let Ok(address) = runtime::memory_map(memory) else {
+        runtime::exit(4);
+    };
+    let mut handles = [memory; 8];
+    let mut round = 0u32;
+    while round < 6_000 {
+        // Exit is left out, and so are the calls that wait: read and the two waits.
+        let number = match random.below(24) {
+            0 | 3 | 11 | 14 => 1,
+            value if value < 20 => value,
+            _ => random.next(),
+        };
+        let mut args = [0u64; 6];
+        for slot in &mut args {
+            *slot = random_argument(&mut random, &handles, address);
+        }
+        if number == 9 {
+            args[1] = 0;
+        }
+        let (first, second) =
+            runtime::syscall_raw(number, args[0], args[1], args[2], args[3], args[4], args[5]);
+        if number == 1 && first > 0 {
+            let _ = runtime::handle_close(second);
+        }
+        if first > 0 && matches!(number, 1 | 4 | 7 | 10) {
+            if let Some(slot) = handles.get_mut(random.below(8) as usize) {
+                let _ = runtime::handle_close(*slot);
+                *slot = first as u64;
+            }
+        }
+        // Only a read that has a message waiting is certain to return.
+        let length = random.below(257) as usize;
+        if runtime::syscall_raw(2, a, address, length as u64, 0, 0, 0).0 >= 0 {
+            let read = runtime::syscall_raw(3, b, args[1], args[2], args[3], args[4], 0);
+            if read.0 < 0 {
+                let _ = runtime::syscall_raw(3, b, address, 256, 0, 0, 0);
+            }
+        }
+        round += 1;
+    }
+    runtime::exit(0)
 }
 
 fn run_ping(first: bool) -> ! {

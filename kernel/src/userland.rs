@@ -4015,6 +4015,21 @@ pub fn run_ping_scenario(child_image: &'static [u8]) -> bool {
     pass
 }
 
+/// Runs a program that calls the kernel with bad and random arguments.
+pub fn run_abuse_scenario(child_image: &'static [u8]) -> bool {
+    let Ok(slot) = spawn_kernel_process(child_image, 12, true) else {
+        return false;
+    };
+    let _ = wait_for_process_key(cpu::current_id(), slot);
+    let pass = get_process(slot).is_some_and(|process| {
+        let state = process.state.lock();
+        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
+    });
+    flush_log_pending();
+    reap_pinned();
+    pass
+}
+
 pub fn run_selftest_child(child_image: &'static [u8]) -> bool {
     let child_slot = match spawn_kernel_process(child_image, 2, true) {
         Ok(slot) => slot,
@@ -4056,12 +4071,22 @@ fn spawn_pinned_on_cpu(image: &'static [u8], arg: u64, target_cpu: usize) -> Res
 }
 
 pub fn run_preempt_scenario(child_image: &'static [u8]) -> bool {
+    run_sharing_pair(child_image, 3, 3)
+}
+
+/// Two processes on one CPU that keep different values in every floating-point
+/// register while they enter the kernel and preempt each other.
+pub fn run_vector_scenario(child_image: &'static [u8]) -> bool {
+    run_sharing_pair(child_image, 10, 11)
+}
+
+fn run_sharing_pair(child_image: &'static [u8], first_arg: u64, second_arg: u64) -> bool {
     let target_cpu = cpu::current_id();
     let preemptions_before = PREEMPTION_COUNT.load(Ordering::Acquire);
-    let Ok(first) = spawn_pinned_on_cpu(child_image, 3, target_cpu) else {
+    let Ok(first) = spawn_pinned_on_cpu(child_image, first_arg, target_cpu) else {
         return false;
     };
-    let Ok(second) = spawn_pinned_on_cpu(child_image, 3, target_cpu) else {
+    let Ok(second) = spawn_pinned_on_cpu(child_image, second_arg, target_cpu) else {
         reap_pinned();
         return false;
     };

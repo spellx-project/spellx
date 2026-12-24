@@ -726,6 +726,14 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: user fault isolation pass={user_fault_ok}\n"
     ));
+    let abuse = userland::run_abuse_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: malformed system calls pass={abuse}\n"
+    ));
+    let vectors = userland::run_vector_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: user vector registers pass={vectors}\n"
+    ));
     let user_preempt_ok = userland::run_preempt_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: user preemption pass={user_preempt_ok}\n"
@@ -810,6 +818,8 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && restart
         && user_fault_ok
         && user_preempt_ok
+        && vectors
+        && abuse
         && placement.pass
         && scheduler_ok
         && user_frames_ok

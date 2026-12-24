@@ -141,6 +141,8 @@ for expected in \
     "selftest: shell restart pass=true" \
     "user fault:" \
     "selftest: user fault isolation pass=true" \
+    "selftest: user vector registers pass=true" \
+    "selftest: malformed system calls pass=true" \
     "selftest: user preemption pass=true" \
     "selftest: placement " \
     "selftest: scheduler " \

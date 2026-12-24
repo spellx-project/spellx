@@ -371,6 +371,12 @@ pub fn write_u64(address: u64, offset: usize, value: u64) {
     unsafe { core::ptr::write_unaligned(target, value) };
 }
 
+pub fn write_u32(address: u64, offset: usize, value: u32) {
+    let target = (address as usize).wrapping_add(offset) as *mut u32;
+    // SAFETY: callers only pass offsets inside a mapped memory object.
+    unsafe { core::ptr::write_unaligned(target, value) };
+}
+
 pub struct Surface {
     address: usize,
     width: u32,

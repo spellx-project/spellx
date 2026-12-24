@@ -84,7 +84,7 @@ jobs:
       # Bare-metal targets ship no libtest and Cargo still builds the library
       # test target under --all-targets (rust-lang/cargo#14571).
       # tools/bootimg is a host-only standard-library tool.
-      - run: cargo clippy --workspace --lib --bins --exclude bootimg --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
+      - run: cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
 
   host-clippy:
     runs-on: ubuntu-latest
@@ -123,7 +123,7 @@ jobs:
           key: apt-linux-dtc-${{ hashFiles('ci/apt-packages.txt') }}
       - run: bash ci/install-apt-packages.sh dtc target/ci-apt/dtc
       # tools/bootimg is a host-only standard-library tool.
-      - run: cargo build --workspace --exclude bootimg --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
+      - run: cargo build --workspace --exclude bootimg --exclude idl --target ${{ matrix.target }} --features spellx-kernel/${{ matrix.features }}
 
   a30s-image:
     needs:

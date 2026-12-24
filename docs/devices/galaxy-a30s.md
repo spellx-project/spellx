@@ -151,7 +151,7 @@ dtc -I dts -O dtb -o /tmp/galaxy-a30s.dtb devices/galaxy-a30s/devicetree.dts
 Build the kernel for AArch64 with the board feature for this board:
 
 ```sh
-cargo build --workspace --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s
+cargo build --workspace --exclude bootimg --exclude idl --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s
 ```
 
 The `galaxy-a30s` feature selects `devices/galaxy-a30s/device.toml` and
@@ -168,7 +168,7 @@ the reserved-memory regions are excluded from the frame allocator.
 Build the selftest variant with both features:
 
 ```sh
-cargo build --workspace --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s,spellx-kernel/selftest
+cargo build --workspace --exclude bootimg --exclude idl --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s,spellx-kernel/selftest
 ```
 
 The selftest records the runtime boot fields, memory-map summary, CPU topology
@@ -190,7 +190,7 @@ TWRP where `scripts/a30s-read-log.sh` can capture the record.
 Build the probe variant with both features:
 
 ```sh
-cargo build --workspace --exclude bootimg --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s,spellx-kernel/a30s-probe
+cargo build --workspace --exclude bootimg --exclude idl --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s,spellx-kernel/a30s-probe
 ```
 
 The probe image runs the normal boot, memory, framebuffer, board-probe and PSCI

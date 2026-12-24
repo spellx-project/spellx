@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+package input;
+version 1;
+
+// Key codes 1..3 are volume up, volume down and power. Codes from 0x100 are
+// reserved for a future touch or pointer event type; no touch events are
+// emitted by this interface version.
+enum KeyCode {
+    VolumeUp = 1,
+    VolumeDown = 2,
+    Power = 3,
+}
+
+enum KeyState {
+    Released = 0,
+    Pressed = 1,
+}
+
+struct KeyEvent {
+    code: u32,
+    state: KeyState,
+    timestamp: u64,
+}
+
+struct Lost {
+    dropped: u32,
+}
+
+interface Input {
+    event key(KeyEvent);
+    event lost(Lost);
+}

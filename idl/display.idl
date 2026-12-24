@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+package display;
+version 1;
+
+struct Mode {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    flags: u32,
+}
+
+struct Damage {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+struct PresentResult {
+    elapsed_us: u32,
+}
+
+enum Error {
+    InvalidArgument = 1,
+    AccessDenied = 2,
+    NoSpace = 3,
+    BadHandle = 4,
+    Unsupported = 5,
+}
+
+interface Display {
+    method get_mode() -> Result<Mode, Error>;
+    method present(buffer: handle Memory { read }, damage: Damage) -> Result<PresentResult, Error>;
+}

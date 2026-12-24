@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+package shell;
+version 1;
+
+enum Command {
+    Help = 0,
+    Keys = 1,
+    Status = 2,
+    About = 3,
+}
+
+struct PresentStats {
+    full: u32,
+    elapsed_us: u32,
+    width: u32,
+    height: u32,
+}
+
+interface ConsoleShell {
+    event ready();
+    event select(Command);
+    event run(Command);
+    event input_closed();
+    event present(PresentStats);
+}

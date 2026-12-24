@@ -16,6 +16,7 @@ members = [
     "drivers/watchdog/s3c2410",
     "tools/metadata",
     "tools/bootimg",
+    "idl",
 ]
 # Host-testable crates; the kernel binary only builds for bare-metal targets.
 default-members = [
@@ -31,6 +32,7 @@ default-members = [
     "drivers/watchdog/s3c2410",
     "tools/metadata",
     "tools/bootimg",
+    "idl",
 ]
 
 [workspace.package]

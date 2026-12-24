@@ -246,6 +246,17 @@ pub fn timer_use_sbi() -> bool {
     }
 }
 
+/// Makes earlier writes visible to other CPUs before an interrupt is sent.
+pub fn publish_writes() {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::publish_writes();
+    }
+}
+
 /// Cleans data cache lines for a mapped virtual range. No-op off bare metal
 /// and on architectures where firmware handles cache coherency.
 pub fn flush_data_cache(address: usize, len: usize) {

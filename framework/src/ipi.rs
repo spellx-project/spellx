@@ -47,6 +47,9 @@ pub fn send(target_cpu: usize) -> Result<(), IpiError> {
     if target_cpu >= cpu::count() {
         return Err(IpiError::InvalidTarget);
     }
+    // The target reads what this CPU wrote before the interrupt, and writing to
+    // the interrupt controller is not ordered with those writes.
+    crate::arch::publish_writes();
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     {
         crate::irq::send_ipi(target_cpu, IPI_NUMBER).map_err(|_| IpiError::Controller)

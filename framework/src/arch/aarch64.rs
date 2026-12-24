@@ -7,7 +7,7 @@ use core::arch::asm;
 pub fn wait_for_interrupt() {
     // SAFETY: `wfi` has no memory or register operands and is permitted at EL1.
     unsafe {
-        asm!("wfi", options(nomem, nostack, preserves_flags));
+        asm!("wfi", options(nostack, preserves_flags));
     }
 }
 
@@ -26,7 +26,7 @@ pub fn disable_interrupts() -> usize {
     // the paired restore.
     unsafe {
         asm!("mrs {}, daif", out(reg) state, options(nomem, nostack, preserves_flags));
-        asm!("msr daifset, #2", options(nomem, nostack, preserves_flags));
+        asm!("msr daifset, #2", options(nostack, preserves_flags));
     }
     state as usize
 }
@@ -37,7 +37,7 @@ pub fn restore_interrupts(state: usize) {
     } else {
         // SAFETY: the saved state had IRQ masked; restore that state.
         unsafe {
-            asm!("msr daifset, #2", options(nomem, nostack, preserves_flags));
+            asm!("msr daifset, #2", options(nostack, preserves_flags));
         }
     }
 }
@@ -46,7 +46,7 @@ pub fn enable_interrupts() {
     // SAFETY: unmasking IRQ is the intended effect; vector setup is the
     // caller's responsibility.
     unsafe {
-        asm!("msr daifclr, #2", options(nomem, nostack, preserves_flags));
+        asm!("msr daifclr, #2", options(nostack, preserves_flags));
     }
 }
 
@@ -200,8 +200,8 @@ pub fn read_sctlr_el1() -> u64 {
 pub fn write_sctlr_el1(value: u64) {
     // SAFETY: caller configures EL1 control state; followed by an ISB.
     unsafe {
-        asm!("msr sctlr_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
-        asm!("isb", options(nomem, nostack, preserves_flags));
+        asm!("msr sctlr_el1, {}", in(reg) value, options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
     }
 }
 
@@ -236,11 +236,11 @@ pub fn enable_pan_after_boot() -> bool {
     unsafe {
         let mut sctlr = read_sctlr_el1();
         sctlr |= 1 << 23; // SPAN
-        asm!("msr sctlr_el1, {}", in(reg) sctlr, options(nomem, nostack, preserves_flags));
-        asm!("isb", options(nomem, nostack, preserves_flags));
+        asm!("msr sctlr_el1, {}", in(reg) sctlr, options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
         // Encoded `msr PAN, #1` (0xd500419f) so the instruction is emitted
         // even though the generic target does not enable the PAN feature.
-        asm!(".inst 0xd500419f", options(nomem, nostack, preserves_flags));
+        asm!(".inst 0xd500419f", options(nostack, preserves_flags));
     }
     true
 }
@@ -248,21 +248,21 @@ pub fn enable_pan_after_boot() -> bool {
 pub fn write_mair_el1(value: u64) {
     // SAFETY: memory attribute configuration; caller flushes TLBs afterwards.
     unsafe {
-        asm!("msr mair_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("msr mair_el1, {}", in(reg) value, options(nostack, preserves_flags));
     }
 }
 
 pub fn write_tcr_el1(value: u64) {
     // SAFETY: translation control configuration; caller issues barriers/TLBI.
     unsafe {
-        asm!("msr tcr_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("msr tcr_el1, {}", in(reg) value, options(nostack, preserves_flags));
     }
 }
 
 pub fn write_ttbr0_el1(value: u64) {
     // SAFETY: root table register write; caller issues barriers/TLBI.
     unsafe {
-        asm!("msr ttbr0_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("msr ttbr0_el1, {}", in(reg) value, options(nostack, preserves_flags));
     }
 }
 
@@ -272,21 +272,26 @@ pub fn clear_user_page_tables() {
     // exception stacks live in TTBR1. The following barriers and TLBI make
     // the cleared root effective before returning to the kernel.
     unsafe {
-        asm!(
-            "msr ttbr0_el1, xzr",
-            options(nomem, nostack, preserves_flags)
-        );
-        asm!("dsb ish", options(nomem, nostack, preserves_flags));
-        asm!("tlbi vmalle1", options(nomem, nostack, preserves_flags));
-        asm!("dsb ish", options(nomem, nostack, preserves_flags));
-        asm!("isb", options(nomem, nostack, preserves_flags));
+        asm!("msr ttbr0_el1, xzr", options(nostack, preserves_flags));
+        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("tlbi vmalle1", options(nostack, preserves_flags));
+        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
     }
 }
 
 pub fn write_ttbr1_el1(value: u64) {
     // SAFETY: root table register write; caller issues barriers/TLBI.
     unsafe {
-        asm!("msr ttbr1_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("msr ttbr1_el1, {}", in(reg) value, options(nostack, preserves_flags));
+    }
+}
+
+/// Completes earlier writes before any later instruction, as seen by all CPUs.
+pub fn publish_writes() {
+    // SAFETY: a barrier has no other effect.
+    unsafe {
+        asm!("dsb ishst", options(nostack, preserves_flags));
     }
 }
 
@@ -295,10 +300,10 @@ pub fn flush_user_tlb() {
     // address space is required after clearing user leaves; TTBR0 stays
     // intact because this may run from a trap returning to user mode.
     unsafe {
-        asm!("dsb ishst", options(nomem, nostack, preserves_flags));
-        asm!("tlbi vmalle1", options(nomem, nostack, preserves_flags));
-        asm!("dsb ish", options(nomem, nostack, preserves_flags));
-        asm!("isb", options(nomem, nostack, preserves_flags));
+        asm!("dsb ishst", options(nostack, preserves_flags));
+        asm!("tlbi vmalle1", options(nostack, preserves_flags));
+        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
     }
 }
 
@@ -306,12 +311,12 @@ pub fn tlb_flush_all() {
     // SAFETY: invalidating all EL1 stage-1 translations is safe and required
     // after replacing the page tables.
     unsafe {
-        asm!("dsb ishst", options(nomem, nostack, preserves_flags));
-        asm!("msr ttbr0_el1, {}", in(reg) 0u64, options(nomem, nostack, preserves_flags));
-        asm!("isb", options(nomem, nostack, preserves_flags));
-        asm!("tlbi vmalle1", options(nomem, nostack, preserves_flags));
-        asm!("dsb ish", options(nomem, nostack, preserves_flags));
-        asm!("isb", options(nomem, nostack, preserves_flags));
+        asm!("dsb ishst", options(nostack, preserves_flags));
+        asm!("msr ttbr0_el1, {}", in(reg) 0u64, options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
+        asm!("tlbi vmalle1", options(nostack, preserves_flags));
+        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
     }
 }
 
@@ -321,23 +326,23 @@ pub fn activate_final_page_tables(root: u64) {
     // SAFETY: MMU setup and TLB invalidation are sequenced per the ARM
     // architecture; both old and new roots map the currently executing code.
     unsafe {
-        asm!("msr mair_el1, {}", in(reg) 0x04ffu64, options(nomem, nostack, preserves_flags));
-        asm!("msr tcr_el1, {}", in(reg) 0x2b5103510u64, options(nomem, nostack, preserves_flags));
-        asm!("msr ttbr1_el1, {}", in(reg) root, options(nomem, nostack, preserves_flags));
-        asm!("msr ttbr0_el1, {}", in(reg) 0u64, options(nomem, nostack, preserves_flags));
-        asm!("dsb ish", options(nomem, nostack, preserves_flags));
-        asm!("isb", options(nomem, nostack, preserves_flags));
-        asm!("tlbi vmalle1", options(nomem, nostack, preserves_flags));
-        asm!("dsb ish", options(nomem, nostack, preserves_flags));
-        asm!("isb", options(nomem, nostack, preserves_flags));
+        asm!("msr mair_el1, {}", in(reg) 0x04ffu64, options(nostack, preserves_flags));
+        asm!("msr tcr_el1, {}", in(reg) 0x2b5103510u64, options(nostack, preserves_flags));
+        asm!("msr ttbr1_el1, {}", in(reg) root, options(nostack, preserves_flags));
+        asm!("msr ttbr0_el1, {}", in(reg) 0u64, options(nostack, preserves_flags));
+        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
+        asm!("tlbi vmalle1", options(nostack, preserves_flags));
+        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
     }
 }
 
 pub fn write_vbar_el1(value: u64) {
     // SAFETY: installing the EL1 vector table address is intended here.
     unsafe {
-        asm!("msr vbar_el1, {}", in(reg) value, options(nomem, nostack, preserves_flags));
-        asm!("isb", options(nomem, nostack, preserves_flags));
+        asm!("msr vbar_el1, {}", in(reg) value, options(nostack, preserves_flags));
+        asm!("isb", options(nostack, preserves_flags));
     }
 }
 

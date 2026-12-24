@@ -164,6 +164,7 @@ mod imp {
         unsafe {
             core::arch::asm!(
                 "msr ICC_SGI1R_EL1, {}",
+                "isb",
                 in(reg) value,
                 options(nostack, preserves_flags)
             );

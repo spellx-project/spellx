@@ -12,7 +12,7 @@ static SVPBMT_PRESENT: AtomicBool = AtomicBool::new(false);
 pub fn wait_for_interrupt() {
     // SAFETY: `wfi` is permitted in S-mode and has no operands.
     unsafe {
-        asm!("wfi", options(nomem, nostack, preserves_flags));
+        asm!("wfi", options(nostack, preserves_flags));
     }
 }
 
@@ -37,7 +37,7 @@ pub fn disable_interrupts() -> usize {
             "csrrc {}, sstatus, {}",
             out(reg) state,
             in(reg) 1usize << 1,
-            options(nomem, nostack, preserves_flags)
+            options(nostack, preserves_flags)
         );
     }
     state
@@ -47,12 +47,12 @@ pub fn restore_interrupts(state: usize) {
     if state & (1 << 1) != 0 {
         // SAFETY: restore SIE to the saved enabled state.
         unsafe {
-            asm!("csrs sstatus, {}", in(reg) 1usize << 1, options(nomem, nostack, preserves_flags));
+            asm!("csrs sstatus, {}", in(reg) 1usize << 1, options(nostack, preserves_flags));
         }
     } else {
         // SAFETY: restore SIE to the saved disabled state.
         unsafe {
-            asm!("csrc sstatus, {}", in(reg) 1usize << 1, options(nomem, nostack, preserves_flags));
+            asm!("csrc sstatus, {}", in(reg) 1usize << 1, options(nostack, preserves_flags));
         }
     }
 }
@@ -60,7 +60,7 @@ pub fn restore_interrupts(state: usize) {
 pub fn enable_interrupts() {
     // SAFETY: enabling SIE is the intended effect.
     unsafe {
-        asm!("csrs sstatus, {}", in(reg) 1usize << 1, options(nomem, nostack, preserves_flags));
+        asm!("csrs sstatus, {}", in(reg) 1usize << 1, options(nostack, preserves_flags));
     }
 }
 
@@ -155,15 +155,15 @@ pub fn read_stval() -> u64 {
 pub fn write_sstatus(value: u64) {
     // SAFETY: restoring an exception frame's saved sstatus.
     unsafe {
-        asm!("csrw sstatus, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("csrw sstatus, {}", in(reg) value, options(nostack, preserves_flags));
     }
 }
 
 pub fn write_stvec(value: u64) {
     // SAFETY: installing the trap vector table address.
     unsafe {
-        asm!("csrw stvec, {}", in(reg) value, options(nomem, nostack, preserves_flags));
-        asm!("fence.i", options(nomem, nostack, preserves_flags));
+        asm!("csrw stvec, {}", in(reg) value, options(nostack, preserves_flags));
+        asm!("fence.i", options(nostack, preserves_flags));
     }
 }
 
@@ -184,7 +184,15 @@ pub fn write_sepc(value: u64) {
 pub fn write_satp(value: u64) {
     // SAFETY: switching the address space root; caller flushes with SFENCE.VMA.
     unsafe {
-        asm!("csrw satp, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+        asm!("csrw satp, {}", in(reg) value, options(nostack, preserves_flags));
+    }
+}
+
+/// Orders earlier writes before any later memory access or device write.
+pub fn publish_writes() {
+    // SAFETY: a barrier has no other effect.
+    unsafe {
+        asm!("fence w, orw", options(nostack, preserves_flags));
     }
 }
 
@@ -195,10 +203,7 @@ pub fn flush_user_tlb() {
 pub fn flush_tlb() {
     // SAFETY: invalidating all supervisor translations after switching roots.
     unsafe {
-        asm!(
-            "sfence.vma zero, zero",
-            options(nomem, nostack, preserves_flags)
-        );
+        asm!("sfence.vma zero, zero", options(nostack, preserves_flags));
     }
 }
 
@@ -207,7 +212,7 @@ pub fn clear_sum_mxr() {
     // of sstatus.
     let clear = (1usize << 18) | (1usize << 19);
     unsafe {
-        asm!("csrc sstatus, {}", in(reg) clear, options(nomem, nostack, preserves_flags));
+        asm!("csrc sstatus, {}", in(reg) clear, options(nostack, preserves_flags));
     }
 }
 

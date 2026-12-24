@@ -38,6 +38,7 @@ cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root
     --features spellx-kernel/qemu-virt-aarch64,spellx-kernel/selftest,spellx-kernel/selftest-light-load
 
 kernel="$repo_root/target/aarch64-unknown-none/debug/spellx"
+initrd="$repo_root/target/aarch64-unknown-none/debug/initramfs.cpio"
 raw="$repo_root/target/qemu-a30s-topology.bin"
 dtb="$repo_root/target/qemu-a30s-topology.dtb"
 dts="$repo_root/target/qemu-a30s-topology.dts"
@@ -76,6 +77,7 @@ set +e
     -display none \
     -monitor none \
     -serial stdio \
+    -device loader,file="$initrd",addr=0x42000000,force-raw=on \
     -kernel "$raw" >"$log" 2>&1
 status=$?
 set -e

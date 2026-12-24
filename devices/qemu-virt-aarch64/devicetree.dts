@@ -54,15 +54,31 @@
     };
 
     chosen {
+        #address-cells = <2>;
+        #size-cells = <1>;
         stdout-path = "/pl011@9000000";
         bootargs = "console=ttyAMA0";
         spellx,boot-source = "qemu";
+
+        framebuffer@43000000 {
+            compatible = "simple-framebuffer";
+            reg = <0x0 0x43000000 0x50000>;
+            width = <320>;
+            height = <240>;
+            stride = <1280>;
+            format = "a8r8g8b8";
+        };
     };
 
     reserved-memory {
         #address-cells = <2>;
         #size-cells = <2>;
         ranges;
+
+        framebuffer@43000000 {
+            reg = <0x0 0x43000000 0x50000>;
+            no-map;
+        };
 
         ramoops@44000000 {
             compatible = "ramoops";

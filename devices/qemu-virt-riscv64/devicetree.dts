@@ -13,15 +13,31 @@
     };
 
     chosen {
+        #address-cells = <2>;
+        #size-cells = <1>;
         stdout-path = "/soc/serial@10000000";
         bootargs = "console=ttyS0";
         spellx,boot-source = "qemu";
+
+        framebuffer@83000000 {
+            compatible = "simple-framebuffer";
+            reg = <0x0 0x83000000 0x50000>;
+            width = <320>;
+            height = <240>;
+            stride = <1280>;
+            format = "a8r8g8b8";
+        };
     };
 
     reserved-memory {
         #address-cells = <2>;
         #size-cells = <2>;
         ranges;
+
+        framebuffer@83000000 {
+            reg = <0x0 0x83000000 0x50000>;
+            no-map;
+        };
 
         ramoops@84000000 {
             compatible = "ramoops";

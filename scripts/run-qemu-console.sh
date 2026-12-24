@@ -17,12 +17,14 @@ case "$arch" in
         features="qemu-virt-aarch64,console-shell"
         qemu_bin="qemu-system-aarch64"
         qemu_args=(-machine virt,gic-version=3 -cpu cortex-a53)
+        initrd_addr=0x42000000
         ;;
     riscv64)
         target="riscv64gc-unknown-none-elf"
         features="qemu-virt-riscv64,console-shell"
         qemu_bin="qemu-system-riscv64"
         qemu_args=(-machine virt -cpu rv64)
+        initrd_addr=0x82000000
         ;;
     *)
         echo "error: unsupported architecture '$arch'" >&2
@@ -39,6 +41,7 @@ cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root
     --package spellx-kernel --target "$target" --bin spellx --features "spellx-kernel/$features"
 
 kernel="$repo_root/target/$target/debug/spellx"
+initrd="$repo_root/target/$target/debug/initramfs.cpio"
 log="$repo_root/target/qemu-console-$arch.log"
 mkdir -p "$repo_root/target"
 
@@ -52,6 +55,7 @@ timeout "${QEMU_TIMEOUT:-8}" "$qemu_bin" \
     -display none \
     -monitor none \
     -serial stdio \
+    -device loader,file="$initrd",addr="$initrd_addr",force-raw=on \
     -kernel "$kernel" >"$log" 2>&1 || status=$?
 
 cat "$log"

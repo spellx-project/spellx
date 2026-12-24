@@ -113,6 +113,14 @@ for expected in \
     "selftest: ring full pass=true" \
     "selftest: ring handle transfer pass=true" \
     "selftest: user selftests pass=true" \
+    "selftest: boot initramfs pass=true" \
+    "selftest: init loader missing=true malformed=true write_execute=true pass=true" \
+    "selftest: display full_us=" \
+    "rejected=true reclaimed=true pass=true" \
+    "selftest: input queue delivered=8 lost=1 dropped=2 scope=true pass=true" \
+    "selftest: unmap shared online=4 shootdowns=" \
+    "acks=4 pass=true" \
+    "selftest: shell restart pass=true" \
     "user fault:" \
     "selftest: user fault isolation pass=true" \
     "selftest: user preemption pass=true" \

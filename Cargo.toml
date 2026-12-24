@@ -6,6 +6,7 @@ members = [
     "framework",
     "kernel",
     "bus/virtio",
+    "class/block",
     "class/serial",
     "class/irq",
     "class/watchdog",
@@ -23,6 +24,7 @@ members = [
 default-members = [
     "framework",
     "bus/virtio",
+    "class/block",
     "class/serial",
     "class/irq",
     "class/watchdog",

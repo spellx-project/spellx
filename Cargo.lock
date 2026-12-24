@@ -4,6 +4,13 @@
 version = 4
 
 [[package]]
+name = "block"
+version = "0.1.0"
+dependencies = [
+ "framework",
+]
+
+[[package]]
 name = "bootimg"
 version = "0.1.0"
 

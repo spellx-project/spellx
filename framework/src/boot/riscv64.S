@@ -8,6 +8,9 @@
 _start:
     mv s0, a1
     mv s2, a0
+    // Firmware may leave any value here, and zero means that the per-CPU record
+    // is not installed yet.
+    mv tp, zero
     lla s1, _start
 
     lla sp, __boot_stack_top

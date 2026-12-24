@@ -49,6 +49,10 @@ el1_entry:
     // address instead of the link-time physical base.
     adr x20, boot_image_start
 
+    // Firmware may leave any value here, and zero means that the per-CPU record
+    // is not installed yet.
+    msr tpidr_el1, xzr
+
     mov x0, #0x300000
     msr cpacr_el1, x0
     isb

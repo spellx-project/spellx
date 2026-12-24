@@ -785,7 +785,8 @@ fn reprogram_cpu(cpu: usize) {
     let now = counter();
     let mut earliest: Option<u64> = None;
     let tick = timer.tick_deadline.load(Ordering::Acquire);
-    if tick != u64::MAX && tick > now {
+    // A tick that is already due must still fire; it is cleared on delivery.
+    if tick != u64::MAX {
         earliest = Some(tick);
     }
     for waiter in &timer.waiters {
@@ -888,6 +889,9 @@ pub(crate) fn timer_expired(cpu: usize) {
                 waker.wake();
             }
         }
+    }
+    if now >= timer.tick_deadline.load(Ordering::Acquire) {
+        timer.tick_deadline.store(u64::MAX, Ordering::Release);
     }
     let hook = *TICK_HOOK.lock();
     if let Some(hook) = hook {

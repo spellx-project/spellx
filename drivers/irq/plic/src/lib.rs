@@ -113,15 +113,17 @@ impl IrqController for Plic {
         let number = Self::valid_source(number)?;
         let priority_offset = Self::priority_offset(number)?;
         let priority = self.mmio.read32(priority_offset).map_err(mmio_error)?;
-        if priority == 0 {
-            // A zero priority masks the source, so give it the lowest
-            // non-zero level when the caller has not configured one yet.
-            self.mmio.write32(priority_offset, 1).map_err(mmio_error)?;
-        }
         let (offset, mask) = self.enable_word(number)?;
         let current = self.mmio.read32(offset).map_err(mmio_error)?;
         self.mmio
             .write32(offset, current | mask)
+            .map_err(mmio_error)?;
+        // A zero priority masks the source, so it gets the lowest other one when the
+        // caller has not chosen any. The write comes last and also without a change:
+        // QEMU delivers an interrupt that arrived while the source was disabled only
+        // after a write to a register other than the enable bits.
+        self.mmio
+            .write32(priority_offset, priority.max(1))
             .map_err(mmio_error)?;
         Ok(())
     }

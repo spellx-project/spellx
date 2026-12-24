@@ -109,6 +109,7 @@ for expected in \
     "selftest: alloc " \
     "restored=true" \
     "selftest: stack size=" \
+    "selftest: cpu stacks kernel_peak=" \
     "user: init started" \
     "user: init spawned child" \
     "user: init sent message with handle" \

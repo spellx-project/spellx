@@ -756,12 +756,22 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         "selftest: stack size={} peak={} pass={}\n",
         stack_size, stack_peak, stack_ok
     ));
+    // Keep a quarter free: these stacks have no guard page below them.
+    let (kernel_peak, exception_peak) = framework::cpu::secondary_stack_peaks();
+    let cpu_stacks_ok = kernel_peak > 0
+        && kernel_peak <= framework::cpu::SECONDARY_KERNEL_STACK_SIZE / 4 * 3
+        && exception_peak > 0
+        && exception_peak <= framework::cpu::SECONDARY_EXCEPTION_STACK_SIZE / 4 * 3;
+    print_args(format_args!(
+        "selftest: cpu stacks kernel_peak={kernel_peak} exception_peak={exception_peak} pass={cpu_stacks_ok}\n"
+    ));
 
     sleep_ok
         && echo_ok
         && intervals_ok
         && alloc_ok
         && stack_ok
+        && cpu_stacks_ok
         && user_init_ok
         && user_selftest_ok
         && loader.pass

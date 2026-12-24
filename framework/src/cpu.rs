@@ -9,10 +9,9 @@ use crate::fdt::{Fdt, Node};
 
 pub const MAX_CPUS: usize = 8;
 
-#[cfg(target_os = "none")]
-const SECONDARY_KERNEL_STACK_SIZE: usize = 32 * 1024;
-#[cfg(target_os = "none")]
-const SECONDARY_EXCEPTION_STACK_SIZE: usize = 16 * 1024;
+pub const SECONDARY_KERNEL_STACK_SIZE: usize = 32 * 1024;
+/// System calls run on this stack, including spawning a process.
+pub const SECONDARY_EXCEPTION_STACK_SIZE: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapacitySource {
@@ -185,6 +184,35 @@ static mut SECONDARY_EXCEPTION_STACKS: [ExceptionStack; MAX_CPUS] =
 ))]
 unsafe extern "C" {
     static __exception_stack_top: u8;
+}
+
+/// Largest use in bytes of any secondary kernel stack and any secondary
+/// exception stack. Both start zeroed, so the lowest non-zero word is the peak.
+#[cfg(target_os = "none")]
+pub fn secondary_stack_peaks() -> (usize, usize) {
+    fn peak(top: usize, size: usize) -> usize {
+        let mut address = top - size;
+        while address < top {
+            // SAFETY: the range is one stack inside a static array, and a
+            // volatile read tolerates another CPU writing to it.
+            if unsafe { core::ptr::read_volatile(address as *const u64) } != 0 {
+                break;
+            }
+            address += core::mem::size_of::<u64>();
+        }
+        top - address
+    }
+    let mut kernel = 0;
+    let mut exception = 0;
+    for id in 0..MAX_CPUS {
+        if let Some(top) = secondary_kernel_stack_top(id) {
+            kernel = kernel.max(peak(top, SECONDARY_KERNEL_STACK_SIZE));
+        }
+        if let Some(top) = secondary_exception_stack_top(id) {
+            exception = exception.max(peak(top, SECONDARY_EXCEPTION_STACK_SIZE));
+        }
+    }
+    (kernel, exception)
 }
 
 fn secondary_kernel_stack_top(id: usize) -> Option<usize> {

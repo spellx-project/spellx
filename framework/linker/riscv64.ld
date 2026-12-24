@@ -87,7 +87,7 @@ SECTIONS
     . = ALIGN(4096);
     .exception_stack (NOLOAD) : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
         __exception_stack_start = .;
-        . += 0x8000;
+        . += 0x10000;
         __exception_stack_top = .;
     }
 

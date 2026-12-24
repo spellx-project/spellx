@@ -148,6 +148,7 @@ for expected in \
     "selftest: user fault isolation pass=true" \
     "selftest: user registers pass=true" \
     "selftest: kernel tasks finished=" \
+    "selftest: dma cache maintenance pass=true" \
     "selftest: malformed system calls pass=true" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \
     "selftest: memory exhaustion pass=true" \

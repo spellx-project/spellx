@@ -45,7 +45,7 @@ pub(crate) fn validate_driver(root: &Table) -> Result<DriverMetadata, SchemaErro
                 return Err(SchemaError::at("driver: `resources` must not be empty"));
             }
             for item in items {
-                if item != "mmio" && item != "mmio2" && item != "irq" {
+                if item != "mmio" && item != "mmio2" && item != "irq" && item != "dma" {
                     return Err(SchemaError::at(format!(
                         "driver: unsupported resource `{item}`"
                     )));

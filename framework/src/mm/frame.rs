@@ -206,7 +206,7 @@ impl FrameAllocator {
     }
 
     pub fn allocate(&self) -> Option<Frame<'_>> {
-        let (index, addr) = self.allocate_run(1)?;
+        let (index, addr) = self.allocate_run(1, usize::MAX)?;
         Some(Frame {
             allocator: self,
             index,
@@ -218,7 +218,12 @@ impl FrameAllocator {
         if count == 0 {
             return None;
         }
-        let (index, addr) = self.allocate_run(count)?;
+        self.allocate_contiguous_below(count, usize::MAX)
+    }
+
+    /// Allocates zeroed frames whose addresses are all below `limit`.
+    pub fn allocate_contiguous_below(&self, count: usize, limit: usize) -> Option<FrameRange<'_>> {
+        let (index, addr) = self.allocate_run(count, limit)?;
         Some(FrameRange {
             allocator: self,
             index,
@@ -279,13 +284,13 @@ impl FrameAllocator {
         true
     }
 
-    fn allocate_run(&self, count: usize) -> Option<(usize, usize)> {
+    fn allocate_run(&self, count: usize, limit: usize) -> Option<(usize, usize)> {
         let (index, phys) = {
             let mut state = self.state.lock();
             if !state.initialized || count == 0 || count > state.total_frames {
                 return None;
             }
-            let first = find_free_run(&state, count)?;
+            let first = find_free_run(&state, count, limit)?;
             let phys = state.frame_address(first)?;
             for offset in 0..count {
                 set_bit(&mut state.used, first.saturating_add(offset));
@@ -686,14 +691,18 @@ fn normalize_memory(
     Ok((regions, region_count, total_frames))
 }
 
-fn find_free_run(state: &FrameState, count: usize) -> Option<usize> {
+fn find_free_run(state: &FrameState, count: usize, limit: usize) -> Option<usize> {
     for region in state.regions.iter().take(state.region_count) {
-        if region.frames < count {
+        // Frames of the region that end below the limit.
+        let frames = region
+            .frames
+            .min(limit.saturating_sub(region.base) / FRAME_SIZE);
+        if frames < count {
             continue;
         }
         let mut run_start = 0usize;
         let mut run_len = 0usize;
-        for offset in 0..region.frames {
+        for offset in 0..frames {
             let index = region.start_index.saturating_add(offset);
             if test_bit(&state.used, index) {
                 run_len = 0;
@@ -891,6 +900,24 @@ mod tests {
         frames.clear();
         assert_eq!(allocator.stats().free, 2);
         assert_eq!(allocator.stats().used, 0);
+    }
+
+    #[test]
+    fn a_limit_keeps_frames_within_reach_of_a_device() {
+        let buffer = Buffer::new(8);
+        let region = buffer.region();
+        let allocator = FrameAllocator::new();
+        allocator.init(&[region], &[]).expect("valid memory");
+        let base = align_up(region.base).expect("aligned base");
+        let limit = base + 3 * FRAME_SIZE;
+        assert!(allocator.allocate_contiguous_below(4, limit).is_none());
+        let low = allocator.allocate_contiguous_below(2, limit).expect("run");
+        assert!(low.base_addr() + low.len() <= limit);
+        assert!(allocator.allocate_contiguous_below(2, limit).is_none());
+        assert!(allocator.allocate_contiguous_below(1, limit - 1).is_none());
+        assert!(allocator.allocate_contiguous_below(1, limit).is_some());
+        assert!(allocator.allocate_contiguous_below(1, 0).is_none());
+        assert!(allocator.allocate_contiguous(2).is_some());
     }
 
     #[test]

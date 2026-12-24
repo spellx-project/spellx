@@ -689,6 +689,8 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
 
     userland::init_trap_handler();
     userland::warm_up();
+    let dma = framework::dma::selftest();
+    print_args(format_args!("selftest: dma cache maintenance pass={dma}\n"));
     let user_frames_before = framework::mm::frame::GLOBAL.stats();
     let user_init_ok =
         userland::run_init_scenario(user_images::INIT_IMAGE, user_images::CHILD_IMAGE);
@@ -841,6 +843,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && user_preempt_ok
         && registers
         && kernel_tasks.pass
+        && dma
         && abuse
         && exhausted
         && damaged

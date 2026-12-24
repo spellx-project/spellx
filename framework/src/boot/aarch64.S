@@ -165,7 +165,7 @@ el1_entry:
 8:
 
     dsb ishst
-    ldr x0, =0x04ff
+    ldr x0, =0x4404ff
     msr mair_el1, x0
     ldr x0, =0x2b5103510
     msr tcr_el1, x0

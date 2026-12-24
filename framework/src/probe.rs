@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-use crate::fdt::Fdt;
+use crate::dma::Dma;
+use crate::fdt::{Fdt, Node};
 use crate::log::Buffer;
 use crate::resources::{DriverError, Resources};
 
@@ -72,7 +73,7 @@ pub fn run<D>(
             continue;
         };
 
-        match (driver.probe)(node.resources()) {
+        match (driver.probe)(resources(&fdt, node)) {
             Ok(driver) => sink(driver),
             Err(error) => {
                 log.error(format_args!("probe {path}: {error}"));
@@ -82,6 +83,37 @@ pub fn run<D>(
     }
 
     first_required_failure
+}
+
+/// Everything the devicetree says about the device, including what its buses add.
+fn resources(fdt: &Fdt<'_>, node: Node<'_>) -> Resources {
+    let mut coherent = cfg!(target_arch = "riscv64");
+    let mut translated = false;
+    let mut current = Some(node);
+    let mut innermost = true;
+    while let Some(node) = current {
+        // The nearest statement counts. RISC-V devices are coherent unless the tree
+        // says otherwise, all others only when it says so.
+        if innermost {
+            if node.property("dma-coherent").is_some() {
+                (coherent, innermost) = (true, false);
+            } else if node.property("dma-noncoherent").is_some() {
+                (coherent, innermost) = (false, false);
+            }
+        }
+        // An empty property means that addresses pass unchanged.
+        translated |= node
+            .property("dma-ranges")
+            .is_some_and(|ranges| !ranges.is_empty());
+        current = node.parent_index().and_then(|index| fdt.node(index));
+    }
+    // Cache maintenance for RISC-V devices needs an extension that no supported
+    // board has.
+    let usable = !translated && (coherent || !cfg!(target_arch = "riscv64"));
+    Resources {
+        dma: usable.then(|| Dma::new(coherent)),
+        ..node.resources()
+    }
 }
 
 fn find_node<'a, D>(

@@ -97,56 +97,89 @@ pub fn timer_disable() {
     }
 }
 
-/// Cleans and invalidates data cache lines covering `bytes`, then waits for
-/// completion. Firmware reset paths do not write back dirty lines, so ramoops
-/// records must reach memory before a PSCI or watchdog reset.
-pub fn flush_data_cache(address: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
+fn data_cache_line() -> usize {
     let ctr: u64;
     // SAFETY: CTR_EL0 is a readable cache-type register.
     unsafe {
         asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
     }
-    let line_size = 4usize << ((ctr >> 16) & 0xf);
-    if line_size == 0 {
-        return;
-    }
+    4usize << ((ctr >> 16) & 0xf)
+}
+
+/// Cleans and invalidates the data cache lines of a mapped range down to memory and
+/// waits until this is done. Devices without cache coherency and firmware that
+/// resets the board see only what is in memory.
+pub fn flush_data_cache(address: usize, len: usize) {
+    let line = data_cache_line();
     let end = address.saturating_add(len);
-    let mut current = address & !(line_size - 1);
+    let mut current = address & !(line - 1);
     while current < end {
-        // SAFETY: DC CIVAC cleans and invalidates the cache line containing
-        // the supplied mapped kernel address without changing memory contents.
+        // SAFETY: DC CIVAC does not change the contents of memory as the CPU sees it.
         unsafe {
-            asm!(
-                "dc civac, {}",
-                in(reg) current,
-                options(nostack, preserves_flags)
-            );
+            asm!("dc civac, {}", in(reg) current, options(nostack, preserves_flags));
         }
-        let next = current.saturating_add(line_size);
-        if next == current {
-            break;
-        }
-        current = next;
+        current = current.saturating_add(line);
     }
-    // SAFETY: DSB SY completes the preceding cache maintenance before reset.
+    // SAFETY: a barrier has no other effect.
     unsafe {
         asm!("dsb sy", options(nostack, preserves_flags));
     }
+}
+
+/// Drops the data cache lines of a mapped range, so that the next read comes from
+/// memory. The range must cover whole lines, or a neighbour would lose its writes.
+pub fn invalidate_data_cache(address: usize, len: usize) {
+    let line = data_cache_line();
+    if !address.is_multiple_of(line) || !len.is_multiple_of(line) {
+        // Writing the lines back first keeps the neighbours.
+        return flush_data_cache(address, len);
+    }
+    let mut current = address;
+    while current < address.saturating_add(len) {
+        // SAFETY: the lines hold nothing that has to be written back: the CPU has
+        // not written to the range since it was handed to a device.
+        unsafe {
+            asm!("dc ivac, {}", in(reg) current, options(nostack, preserves_flags));
+        }
+        current = current.saturating_add(line);
+    }
+    // SAFETY: a barrier has no other effect.
+    unsafe {
+        asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
+/// Orders earlier writes before later ones, as devices see them.
+pub fn dma_write_barrier() {
+    // SAFETY: a barrier has no other effect.
+    unsafe {
+        asm!("dmb oshst", options(nostack, preserves_flags));
+    }
+}
+
+/// Orders earlier reads before later reads and writes, as devices see them.
+pub fn dma_read_barrier() {
+    // SAFETY: a barrier has no other effect.
+    unsafe {
+        asm!("dmb oshld", options(nostack, preserves_flags));
+    }
+}
+
+/// Orders earlier writes to memory before the register write that follows.
+pub fn before_register_write() {
+    dma_write_barrier();
+}
+
+/// Orders the register read before this against later reads of memory.
+pub fn after_register_read() {
+    dma_read_barrier();
 }
 
 /// Makes code that was just written to `address` visible to instruction fetches
 /// on every CPU. The instruction caches do not see dirty data cache lines, and
 /// they may still hold the previous contents of a reused frame.
 pub fn sync_instruction_cache(address: usize, len: usize) {
-    let ctr: u64;
-    // SAFETY: CTR_EL0 is a readable cache-type register.
-    unsafe {
-        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
-    }
-    let line_size = 4usize << ((ctr >> 16) & 0xf);
+    let line_size = data_cache_line();
     let end = address.saturating_add(len);
     let mut current = address & !(line_size - 1);
     while current < end {
@@ -441,7 +474,7 @@ pub fn activate_final_page_tables(root: u64) {
     // SAFETY: MMU setup and TLB invalidation are sequenced per the ARM
     // architecture; both old and new roots map the currently executing code.
     unsafe {
-        asm!("msr mair_el1, {}", in(reg) 0x04ffu64, options(nostack, preserves_flags));
+        asm!("msr mair_el1, {}", in(reg) crate::mm::AArch64::MAIR_EL1, options(nostack, preserves_flags));
         asm!("msr tcr_el1, {}", in(reg) 0x2b5103510u64, options(nostack, preserves_flags));
         asm!("msr ttbr1_el1, {}", in(reg) root, options(nostack, preserves_flags));
         asm!("msr ttbr0_el1, {}", in(reg) 0u64, options(nostack, preserves_flags));

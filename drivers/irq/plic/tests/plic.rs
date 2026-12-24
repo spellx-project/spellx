@@ -43,6 +43,7 @@ fn probe() -> Result<(Plic, framework::testing::FakeMmio), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: None,
+        dma: None,
     })?;
     Ok((plic, fake))
 }
@@ -53,6 +54,7 @@ fn probe_without_mmio_reports_missing_mmio() {
         mmio: None,
         mmio2: None,
         irq: None,
+        dma: None,
     };
     assert!(matches!(
         Plic::probe(resources),
@@ -68,6 +70,7 @@ fn probe_rejects_too_small_region() {
             mmio: Some(mmio),
             mmio2: None,
             irq: None,
+            dma: None,
         };
         assert!(matches!(
             Plic::probe(resources),
@@ -84,6 +87,7 @@ fn probe_clears_context_threshold() -> Result<(), TestError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: None,
+        dma: None,
     })?;
     assert_eq!(fake.read_u32(THRESHOLD), Some(0));
     Ok(())

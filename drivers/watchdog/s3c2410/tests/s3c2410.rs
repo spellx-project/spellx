@@ -12,6 +12,7 @@ fn probe_without_mmio_reports_missing_mmio() {
         mmio: None,
         mmio2: None,
         irq: None,
+        dma: None,
     };
     assert!(matches!(
         S3c2410::probe(resources),
@@ -27,6 +28,7 @@ fn probe_rejects_too_small_region() {
             mmio: Some(mmio),
             mmio2: None,
             irq: None,
+            dma: None,
         };
         assert!(matches!(
             S3c2410::probe(resources),
@@ -42,6 +44,7 @@ fn probe_accepts_minimum_region() -> Result<(), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: None,
+        dma: None,
     };
     let _driver = S3c2410::probe(resources)?;
     Ok(())
@@ -94,6 +97,7 @@ fn start_requires_configuration() -> Result<(), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: None,
+        dma: None,
     })?;
     assert_eq!(block_on(driver.start()), Err(WatchdogError::Unconfigured));
     assert_eq!(block_on(driver.pet()), Err(WatchdogError::Unconfigured));
@@ -108,6 +112,7 @@ fn configure_start_pet_and_stop_program_registers() -> Result<(), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: None,
+        dma: None,
     })?;
     let timeout = driver.configure(24_000_000, 30).map_err(to_driver_error)?;
     assert_eq!(timeout, driver.timeout().unwrap_or(timeout));

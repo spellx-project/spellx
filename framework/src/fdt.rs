@@ -204,6 +204,7 @@ impl<'a> Node<'a> {
             mmio: first.map(|region| MmioRegion::device(region.base, region.len)),
             mmio2: second.map(|region| MmioRegion::device(region.base, region.len)),
             irq: self.irq(),
+            dma: None,
         }
     }
 }

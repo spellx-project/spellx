@@ -54,6 +54,7 @@ fn resources(
         mmio: Some(distributor),
         mmio2: Some(redistributor),
         irq: None,
+        dma: None,
     })?;
     Ok((gic, fake_distributor, fake_redistributor))
 }
@@ -65,6 +66,7 @@ fn probe_without_mmio_reports_missing_mmio() {
         mmio: None,
         mmio2: Some(redistributor),
         irq: None,
+        dma: None,
     };
     assert!(matches!(
         GicV3::probe(resources),
@@ -79,6 +81,7 @@ fn probe_without_mmio2_reports_missing_mmio2() {
         mmio: Some(distributor),
         mmio2: None,
         irq: None,
+        dma: None,
     };
     assert!(matches!(
         GicV3::probe(resources),
@@ -95,6 +98,7 @@ fn probe_rejects_small_regions() {
             mmio: Some(distributor),
             mmio2: Some(redistributor),
             irq: None,
+            dma: None,
         }),
         Err(DriverError::Mmio(MmioError::OutOfBounds))
     ));
@@ -106,6 +110,7 @@ fn probe_rejects_small_regions() {
             mmio: Some(distributor),
             mmio2: Some(redistributor),
             irq: None,
+            dma: None,
         }),
         Err(DriverError::Mmio(MmioError::OutOfBounds))
     ));
@@ -121,6 +126,7 @@ fn probe_initializes_distributor_and_redistributor() -> Result<(), TestError> {
         mmio: Some(distributor),
         mmio2: Some(redistributor),
         irq: None,
+        dma: None,
     })?;
     assert_eq!(fake_distributor.read_u32(0x0000), Some(0x13));
     assert_eq!(fake_redistributor.read_u32(0x0014), Some(0x100));
@@ -137,6 +143,7 @@ fn probe_times_out_when_rwp_never_clears() {
             mmio: Some(distributor),
             mmio2: Some(redistributor),
             irq: None,
+            dma: None,
         }),
         Err(DriverError::Device)
     ));

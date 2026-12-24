@@ -302,7 +302,7 @@ fn unknown_top_level_key_and_invalid_values_are_rejected() {
     assert_error(parse_driver(&bad_status), "status must be");
 
     let bad_resource = driver_with_match(r#"compatible = "arm,pl011""#)
-        .replace("resources = [\"mmio\", \"irq\"]", "resources = [\"dma\"]");
+        .replace("resources = [\"mmio\", \"irq\"]", "resources = [\"gpio\"]");
     assert_error(parse_driver(&bad_resource), "unsupported resource");
 
     let empty_resources = driver_with_match(r#"compatible = "arm,pl011""#)

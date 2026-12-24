@@ -182,6 +182,38 @@ pub fn write_satp(value: u64) {
 }
 
 /// Orders earlier writes before any later memory access or device write.
+/// Orders earlier writes before later ones, as devices see them.
+pub fn dma_write_barrier() {
+    // SAFETY: a barrier has no other effect.
+    unsafe {
+        asm!("fence w, w", options(nostack, preserves_flags));
+    }
+}
+
+/// Orders earlier reads before later reads and writes, as devices see them.
+pub fn dma_read_barrier() {
+    // SAFETY: a barrier has no other effect.
+    unsafe {
+        asm!("fence r, rw", options(nostack, preserves_flags));
+    }
+}
+
+/// Orders earlier writes to memory before the register write that follows.
+pub fn before_register_write() {
+    // SAFETY: a barrier has no other effect.
+    unsafe {
+        asm!("fence w, o", options(nostack, preserves_flags));
+    }
+}
+
+/// Orders the register read before this against later reads of memory.
+pub fn after_register_read() {
+    // SAFETY: a barrier has no other effect.
+    unsafe {
+        asm!("fence i, r", options(nostack, preserves_flags));
+    }
+}
+
 /// Makes new page-table entries usable on this hart. A hart may have cached that
 /// they were invalid.
 pub fn publish_mappings() {

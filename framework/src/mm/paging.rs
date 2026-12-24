@@ -15,6 +15,8 @@ pub enum Mapping {
     ReadWrite,
     ReadExecute,
     Device,
+    /// Memory shared with a device that does not see the data cache.
+    Uncached,
     UserReadOnly,
     UserReadWrite,
     UserReadExecute,
@@ -26,7 +28,10 @@ impl Mapping {
     }
 
     pub fn writable(self) -> bool {
-        matches!(self, Self::ReadWrite | Self::Device | Self::UserReadWrite)
+        matches!(
+            self,
+            Self::ReadWrite | Self::Device | Self::Uncached | Self::UserReadWrite
+        )
     }
 
     pub fn executable(self) -> bool {
@@ -140,8 +145,9 @@ pub trait PageTableArch {
 pub struct AArch64;
 
 impl AArch64 {
-    /// Attr0 is normal write-back memory, Attr1 is Device-nGnRE.
-    pub const MAIR_EL1: u64 = 0x0000_0000_0000_04ff;
+    /// Attr0 is normal write-back memory, Attr1 is Device-nGnRE and Attr2 is normal
+    /// memory that is not cached. The boot code sets the same value.
+    pub const MAIR_EL1: u64 = 0x0000_0000_0044_04ff;
     /// 48-bit VA, 4 KiB granule, inner/outer write-back write-allocate.
     pub const TCR_EL1_4KB_48BIT: u64 = 0x0000_0000_0000_3510;
 
@@ -183,6 +189,7 @@ impl PageTableArch for AArch64 {
             Mapping::ReadWrite => (0u64, 3u64, 0u64, 1u64, true),
             Mapping::ReadExecute => (0u64, 3u64, 2u64, 0u64, true),
             Mapping::Device => (1u64, 0u64, 0u64, 1u64, true),
+            Mapping::Uncached => (2u64, 3u64, 0u64, 1u64, true),
             Mapping::UserReadOnly => (0u64, 3u64, 3u64, 1u64, true),
             Mapping::UserReadWrite => (0u64, 3u64, 1u64, 1u64, true),
             Mapping::UserReadExecute => (0u64, 3u64, 3u64, 1u64, false),
@@ -239,6 +246,7 @@ impl PageTableArch for AArch64 {
                 _ => None,
             },
             1 if sh == 0 && ap == 0 && !executable && uxn => Some(Mapping::Device),
+            2 if sh == 3 && ap == 0 && !executable && uxn => Some(Mapping::Uncached),
             _ => None,
         }
     }
@@ -272,6 +280,7 @@ impl<const SVPBMT: bool> RiscV<SVPBMT> {
     const ACCESSED: u64 = 1 << 6;
     const DIRTY: u64 = 1 << 7;
     const PPN_MASK: u64 = (1u64 << 44) - 1;
+    const PBMT_NC: u64 = 1u64 << 61;
     const PBMT_IO: u64 = 2u64 << 61;
 }
 
@@ -302,6 +311,10 @@ impl<const SVPBMT: bool> PageTableArch for RiscV<SVPBMT> {
             Mapping::Device => (
                 Self::READ | Self::WRITE | Self::ACCESSED | Self::DIRTY,
                 if SVPBMT { Self::PBMT_IO } else { 0 },
+            ),
+            Mapping::Uncached => (
+                Self::READ | Self::WRITE | Self::ACCESSED | Self::DIRTY,
+                if SVPBMT { Self::PBMT_NC } else { 0 },
             ),
             Mapping::UserReadOnly => (Self::READ | Self::USER | Self::ACCESSED, 0),
             Mapping::UserReadWrite => (
@@ -374,6 +387,13 @@ impl<const SVPBMT: bool> PageTableArch for RiscV<SVPBMT> {
                     Some(Mapping::ReadExecute)
                 } else if read && !write && !execute && accessed && !dirty {
                     Some(Mapping::ReadOnly)
+                } else {
+                    None
+                }
+            }
+            1 if SVPBMT => {
+                if read && write && !execute && accessed && dirty {
+                    Some(Mapping::Uncached)
                 } else {
                     None
                 }
@@ -863,7 +883,7 @@ mod tests {
         let data = table.leaf_entry(DATA_START).expect("data entry");
         assert_eq!((data >> 53) & 1, 1);
         assert_eq!((data >> 7) & 1, 0);
-        assert_eq!(AArch64::MAIR_EL1, 0x0000_0000_0000_04ff);
+        assert_eq!(AArch64::MAIR_EL1, 0x0000_0000_0044_04ff);
 
         assert_eq!(
             table.map_page(TEXT_START, TEXT_START, Mapping::ReadExecute),
@@ -892,6 +912,20 @@ mod tests {
 
         let storage = table.into_storage();
         assert_eq!(storage.tables.len(), 5);
+    }
+
+    #[test]
+    fn uncached_memory_is_never_executable_and_keeps_its_type() {
+        let entry = AArch64::leaf_descriptor(0x4000_0000, Mapping::Uncached);
+        assert_eq!((entry >> 2) & 0b111, 2);
+        assert_eq!(AArch64::decode_mapping(entry), Some(Mapping::Uncached));
+        let entry = RiscV::<true>::leaf_descriptor(0x8000_0000, Mapping::Uncached);
+        assert_eq!(entry >> 61, 1);
+        assert_eq!(
+            RiscV::<true>::decode_mapping(entry),
+            Some(Mapping::Uncached)
+        );
+        assert!(Mapping::Uncached.writable() && !Mapping::Uncached.executable());
     }
 
     #[test]

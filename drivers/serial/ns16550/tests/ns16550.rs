@@ -12,6 +12,7 @@ fn probe_without_mmio_reports_missing_mmio() {
         mmio: None,
         mmio2: None,
         irq: Some(fake_irq(10)),
+        dma: None,
     };
     assert!(matches!(
         Ns16550::probe(resources),
@@ -26,6 +27,7 @@ fn probe_without_irq_reports_missing_irq() {
         mmio: Some(mmio),
         mmio2: None,
         irq: None,
+        dma: None,
     };
     assert!(matches!(
         Ns16550::probe(resources),
@@ -40,6 +42,7 @@ fn probe_keeps_irq_number() -> Result<(), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: Some(fake_irq(10)),
+        dma: None,
     };
     let uart = Ns16550::probe(resources)?;
     assert_eq!(uart.irq().number(), 10);
@@ -53,6 +56,7 @@ fn probe_initializes_uart() -> Result<(), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: Some(fake_irq(10)),
+        dma: None,
     };
     Ns16550::probe(resources)?;
     assert_eq!(fake.read_u8(0x1), Some(0));
@@ -69,6 +73,7 @@ fn probe_rejects_too_small_mmio_region() {
         mmio: Some(mmio),
         mmio2: None,
         irq: Some(fake_irq(10)),
+        dma: None,
     };
     assert!(matches!(
         Ns16550::probe(resources),
@@ -83,6 +88,7 @@ fn probe_accepts_minimum_mmio_region() -> Result<(), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: Some(fake_irq(10)),
+        dma: None,
     };
     Ns16550::probe(resources)?;
     Ok(())
@@ -96,6 +102,7 @@ fn write_sends_bytes_to_holding_register() -> Result<(), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: Some(fake_irq(10)),
+        dma: None,
     };
     let mut uart = Ns16550::probe(resources)?;
     assert!(block_on(uart.write(b"Hi")).is_ok());
@@ -113,6 +120,7 @@ fn read_returns_available_bytes() -> Result<(), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: Some(fake_irq(10)),
+        dma: None,
     };
     let mut uart = Ns16550::probe(resources)?;
     let mut buffer = [0u8; 1];
@@ -129,6 +137,7 @@ fn read_empty_buffer_returns_zero() -> Result<(), DriverError> {
         mmio: Some(mmio),
         mmio2: None,
         irq: Some(fake_irq(10)),
+        dma: None,
     };
     let mut uart = Ns16550::probe(resources)?;
     let mut buffer = [0u8; 0];

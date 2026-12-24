@@ -49,6 +49,7 @@ fn resources(
         mmio: Some(distributor),
         mmio2: Some(cpu),
         irq: None,
+        dma: None,
     })?;
     Ok((gic, fake_distributor, fake_cpu))
 }
@@ -60,6 +61,7 @@ fn probe_without_mmio_reports_missing_mmio() {
         mmio: None,
         mmio2: Some(cpu),
         irq: None,
+        dma: None,
     };
     assert!(matches!(
         GicV2::probe(resources),
@@ -74,6 +76,7 @@ fn probe_without_mmio2_reports_missing_mmio2() {
         mmio: Some(distributor),
         mmio2: None,
         irq: None,
+        dma: None,
     };
     assert!(matches!(
         GicV2::probe(resources),
@@ -89,6 +92,7 @@ fn probe_rejects_too_small_distributor() {
         mmio: Some(distributor),
         mmio2: Some(cpu),
         irq: None,
+        dma: None,
     };
     assert!(matches!(
         GicV2::probe(resources),
@@ -104,6 +108,7 @@ fn probe_rejects_too_small_cpu_interface() {
         mmio: Some(distributor),
         mmio2: Some(cpu),
         irq: None,
+        dma: None,
     };
     assert!(matches!(
         GicV2::probe(resources),
@@ -121,6 +126,7 @@ fn probe_secure_view_enables_only_group0_forwarding() -> Result<(), TestError> {
         mmio: Some(distributor),
         mmio2: Some(cpu),
         irq: None,
+        dma: None,
     })?;
     assert_eq!(fake_distributor.read_u32(0x000), Some(1));
     assert_eq!(fake_distributor.read_u32(0x080), Some(0xdead_beef));
@@ -138,6 +144,7 @@ fn probe_non_secure_view_enables_only_group1_forwarding_alias() -> Result<(), Te
         mmio: Some(distributor),
         mmio2: Some(cpu),
         irq: None,
+        dma: None,
     })?;
     assert_eq!(fake_distributor.read_u32(0x000), Some(1));
     assert_eq!(fake_distributor.read_u32(0x080), Some(0x55aa_55aa));

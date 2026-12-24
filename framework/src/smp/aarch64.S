@@ -52,7 +52,7 @@ spellx_secondary_entry:
     ldr x23, [x19, #24]
     ldr x25, [x19, #40]
     ldr x26, [x19, #48]
-    ldr x0, =0x04ff
+    ldr x0, =0x4404ff
     msr mair_el1, x0
     ldr x0, =0x2b5103510
     msr tcr_el1, x0

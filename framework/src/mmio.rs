@@ -130,7 +130,9 @@ impl MmioRegion {
             let address = self.address(offset) as *const u8;
             // SAFETY: the region was constructed from a validated device tree
             // register range and check_access verified the offset is in bounds.
-            Ok(unsafe { core::ptr::read_volatile(address) })
+            let value = unsafe { core::ptr::read_volatile(address) };
+            crate::arch::after_register_read();
+            Ok(value)
         }
     }
 
@@ -146,6 +148,7 @@ impl MmioRegion {
         #[cfg(not(any(test, feature = "test-support")))]
         {
             let address = self.address(offset) as *mut u8;
+            crate::arch::before_register_write();
             // SAFETY: the region was constructed from a validated device tree
             // register range and check_access verified the offset is in bounds.
             unsafe { core::ptr::write_volatile(address, value) };
@@ -169,7 +172,9 @@ impl MmioRegion {
             // SAFETY: the region was constructed from a validated device tree
             // register range and check_access verified the offset is aligned
             // and in bounds.
-            Ok(unsafe { core::ptr::read_volatile(address) })
+            let value = unsafe { core::ptr::read_volatile(address) };
+            crate::arch::after_register_read();
+            Ok(value)
         }
     }
 
@@ -186,6 +191,7 @@ impl MmioRegion {
         #[cfg(not(any(test, feature = "test-support")))]
         {
             let address = self.address(offset) as *mut u32;
+            crate::arch::before_register_write();
             // SAFETY: the region was constructed from a validated device tree
             // register range and check_access verified the offset is aligned
             // and in bounds.

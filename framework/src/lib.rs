@@ -17,6 +17,7 @@ pub mod arch;
 pub mod boot;
 pub mod console;
 pub mod cpu;
+pub mod dma;
 pub mod executor;
 pub mod fdt;
 pub mod font;
@@ -63,6 +64,7 @@ mod tests;
 #[doc(hidden)]
 pub use boot::start as __entry_start;
 pub use boot::{BoardDescription, BootContext, BootSource, DtbSource, MemoryMap, MemoryRegion};
+pub use dma::{Dma, DmaBuffer, DmaError, SharedArea};
 pub use irq::Irq;
 pub use log::Buffer;
 pub use mmio::{MmioError, MmioRegion, Register32, Register8};

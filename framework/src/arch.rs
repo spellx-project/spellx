@@ -282,3 +282,60 @@ pub fn flush_data_cache(address: usize, len: usize) {
         let _ = (address, len);
     }
 }
+
+/// Drops the data cache lines of a mapped range that a device has written. No-op
+/// where devices see the cache.
+pub fn invalidate_data_cache(address: usize, len: usize) {
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        platform::invalidate_data_cache(address, len);
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+    {
+        let _ = (address, len);
+    }
+}
+
+/// Orders earlier writes to DMA memory before later ones.
+pub fn dma_write_barrier() {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::dma_write_barrier();
+    }
+}
+
+/// Orders earlier reads of DMA memory before later accesses.
+pub fn dma_read_barrier() {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::dma_read_barrier();
+    }
+}
+
+/// Orders earlier writes to memory before the register write that follows.
+pub fn before_register_write() {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::before_register_write();
+    }
+}
+
+/// Orders the register read before this against later reads of memory.
+pub fn after_register_read() {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::after_register_read();
+    }
+}

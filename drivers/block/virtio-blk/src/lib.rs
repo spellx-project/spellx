@@ -54,12 +54,13 @@ pub struct VirtioBlk {
     geometry: Geometry,
     /// Sectors in a block.
     sectors_per_block: u64,
-    records: SharedArea,
     state: SpinLock<State>,
 }
 
 struct State {
     queue: Queue,
+    /// Behind the lock, because a record has a new owner as soon as its head is free.
+    records: SharedArea,
     /// The request that each head belongs to.
     requests: Vec<Option<Request>>,
     /// The device stopped working.
@@ -109,9 +110,9 @@ impl VirtioBlk {
             device,
             geometry,
             sectors_per_block,
-            records,
             state: SpinLock::new(State {
                 queue,
+                records,
                 requests: (0..heads).map(|_| None).collect(),
                 gone: false,
             }),
@@ -139,10 +140,7 @@ impl VirtioBlk {
                 }
             };
             match taken {
-                Some((request, head)) => {
-                    let result = self.result(head);
-                    request.finish(result);
-                }
+                Some((request, result)) => request.finish(result),
                 None => return self.give_up(),
             }
         }
@@ -180,7 +178,7 @@ impl VirtioBlk {
         };
         let record = usize::from(state.queue.next_head()?) * RECORD_SIZE;
         let sector = request.start().checked_mul(self.sectors_per_block)?;
-        let records = &self.records;
+        let records = &state.records;
         records.write_u32(record, kind).ok()?;
         records.write_u32(record + 4, 0).ok()?;
         records.write_u64(record + 8, sector).ok()?;
@@ -209,15 +207,6 @@ impl VirtioBlk {
         })
     }
 
-    fn result(&self, head: u16) -> Result<(), BlockError> {
-        let record = usize::from(head) * RECORD_SIZE;
-        match self.records.read_u8(record + RECORD_STATUS) {
-            Ok(STATUS_OK) => Ok(()),
-            Ok(STATUS_UNSUPPORTED) => Err(BlockError::Unsupported),
-            _ => Err(BlockError::Device),
-        }
-    }
-
     /// Stops using a device that has failed or that cannot be trusted any more. The
     /// requests end with an error, and their buffers are never used again.
     fn give_up(&self) {
@@ -233,9 +222,15 @@ impl VirtioBlk {
 }
 
 impl State {
-    fn take(&mut self, used: Used) -> Option<(Request, u16)> {
-        let request = self.requests.get_mut(usize::from(used.head))?.take()?;
-        Some((request, used.head))
+    fn take(&mut self, used: Used) -> Option<(Request, Result<(), BlockError>)> {
+        let head = usize::from(used.head);
+        let request = self.requests.get_mut(head)?.take()?;
+        let result = match self.records.read_u8(head * RECORD_SIZE + RECORD_STATUS) {
+            Ok(STATUS_OK) => Ok(()),
+            Ok(STATUS_UNSUPPORTED) => Err(BlockError::Unsupported),
+            _ => Err(BlockError::Device),
+        };
+        Some((request, result))
     }
 }
 

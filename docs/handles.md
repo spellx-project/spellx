@@ -88,6 +88,7 @@ Rights are never added after creation.
 | `RING_SUBMIT_OFFSET` | 64 bytes |
 | `RING_COMPLETE_OFFSET` | 448 bytes |
 | `RING_SIZE` | 960 bytes |
+| `MAX_RING_PENDING` | 64 waiting ring reads per process |
 | `USER_STACK_TOP` | `0x0010_0000` |
 | `USER_STACK_PAGES` | 16 pages (64 KiB) |
 | `USER_MMAP_BASE` | `0x1000_0000` |
@@ -229,6 +230,11 @@ Ring header fields:
 | 24 | 4 | `flags` |
 | 28 | 4 | `reserved` |
 
+The kernel writes `submit_head`, `complete_tail` and the completion entries, and the
+program writes everything else. The kernel works on a copy of the ring, so a
+program that changes it during `ring_enter` affects only itself. A header with
+more pending entries than the ring has slots is malformed.
+
 The remaining 32 bytes of the 64-byte header are reserved. Head and tail values
 are wrapping 32-bit counters. A counter indexes a slot modulo the ring
 capacity. Producers fill the slot at their tail and increment the tail.
@@ -270,7 +276,8 @@ handle array of that many 64-bit handles. Each handle must carry
 into the channel message. A write completion has `status = 0` and `length`
 bytes accepted, and carries no handles.
 
-Submissions are consumed in ring order. Completion posting can fail with
+Submissions are consumed in ring order, at most 8 in one call. A read that would
+be the 65th to wait in one process completes with `ERR_NO_SPACE`. Completion posting can fail with
 `ERR_NO_SPACE` when the completion ring has no free slot; in that case
 `ring_enter` returns `ERR_NO_SPACE` (or leaves the submission queued when the
 ring was already full before the submission was taken, see below).

@@ -36,6 +36,8 @@ const EVENT_ALLOWED_RIGHTS: u32 = EVENT_DEFAULT_RIGHTS;
 const INITRAMFS_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INITRAMFS_PATH: usize = 64;
+/// Reads that one process may leave waiting on its rings.
+const MAX_RING_PENDING: usize = 64;
 const DISPLAY_FORMAT_A8R8G8B8: u32 = 1;
 const MAX_LOG_PENDING: usize = 8192;
 const LOG_WRITE_ATTEMPTS: usize = 64;
@@ -799,20 +801,40 @@ fn memory_backing_bytes(memory: &MemoryObject) -> Option<(Vec<u8>, bool)> {
     }
 }
 
+/// Runs `body` on a copy of the ring and writes back what belongs to the kernel.
+/// The program can change the ring at any time, so nothing in it is read twice.
 fn with_ring<T>(ring: ObjectKey, body: impl FnOnce(&mut [u8]) -> Option<T>) -> Option<T> {
     let memory = get_memory(ring.slot)?;
-    let mut backing = memory.backing.lock();
-    match &mut *backing {
-        MemoryBacking::Frames(span) => {
-            let bytes = span.as_mut_slice();
-            if bytes.len() < RING_SIZE {
-                None
-            } else {
-                body(bytes)
+    let backing = memory.backing.lock();
+    let MemoryBacking::Frames(span) = &*backing else {
+        return None;
+    };
+    let mut before = [0u8; RING_SIZE];
+    let (header, entries) = before.split_at_mut_checked(RING_SUBMIT_OFFSET)?;
+    // The counters come first: an entry is complete before the counter that
+    // covers it moves.
+    if !span.shared().read(0, header) {
+        return None;
+    }
+    fence(Ordering::Acquire);
+    if !span.shared().read(RING_SUBMIT_OFFSET, entries) {
+        return None;
+    }
+    let mut after = before;
+    let result = body(&mut after);
+    let write_changes = |start: usize, end: usize| {
+        let (old, _) = before.get(start..end).unwrap_or(&[]).as_chunks::<4>();
+        let (new, _) = after.get(start..end).unwrap_or(&[]).as_chunks::<4>();
+        for (index, (old, new)) in old.iter().zip(new).enumerate() {
+            if old != new {
+                span.write_shared(start + index * 4, new);
             }
         }
-        MemoryBacking::Static(_) => None,
-    }
+    };
+    write_changes(RING_COMPLETE_OFFSET, RING_SIZE);
+    fence(Ordering::Release);
+    write_changes(0, RING_SUBMIT_OFFSET);
+    result
 }
 
 fn ring_available(ring: ObjectKey) -> Option<u32> {
@@ -1259,7 +1281,10 @@ fn wake_ring_waiters_process(process: &ProcessObject) {
     let available = ring_available(ring).unwrap_or(0);
     if u64::from(available) >= min_complete {
         let mut state = process.state.lock();
-        if state.state != ProcessState::Blocked {
+        // The process may have been woken and blocked on something else since.
+        let still_waiting = state.state == ProcessState::Blocked
+            && matches!(state.pending, Some(PendingOp::RingWait { ring: waiting, .. }) if waiting == ring);
+        if !still_waiting {
             return;
         }
         if let Some(frame) = state.saved_frame.as_mut() {
@@ -2319,7 +2344,9 @@ fn syscall_ring_enter(
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
     }
     retry_ring_pending_for_ring(ring);
-    loop {
+    // One pass over the ring, so that a program on another CPU that keeps
+    // submitting cannot hold this one in the kernel.
+    for _ in 0..RING_SUBMIT_CAPACITY {
         let Some(free) = ring_free(ring) else {
             return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
         };
@@ -2328,7 +2355,7 @@ fn syscall_ring_enter(
         }
         let submission = with_ring(ring, |bytes| {
             let header = RingHeader::read(bytes)?;
-            if header.magic != RING_MAGIC || header.version != RING_VERSION {
+            if !header.is_valid() {
                 return None;
             }
             if header.submit_head == header.submit_tail {
@@ -2453,6 +2480,18 @@ fn syscall_ring_enter(
             }
             None => {
                 let mut state = process.state.lock();
+                if state.ring_pending.len() >= MAX_RING_PENDING {
+                    drop(state);
+                    let completion = Completion {
+                        id: submission.id,
+                        status: ERR_NO_SPACE,
+                        ..Completion::EMPTY
+                    };
+                    if !push_ring_completion(ring, completion) {
+                        return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
+                    }
+                    continue;
+                }
                 state.ring_pending.push(RingPending {
                     ring,
                     channel,

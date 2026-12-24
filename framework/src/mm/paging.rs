@@ -525,7 +525,11 @@ impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
             let page_pa = pa
                 .checked_add(offset)
                 .ok_or(PageTableError::AddressOverflow)?;
-            self.map_page(page_va, page_pa, mapping)?;
+            if let Err(error) = self.map_page(page_va, page_pa, mapping) {
+                // Leave nothing behind: the caller drops the frames on error.
+                self.unmap_range(va, offset)?;
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -892,6 +896,23 @@ mod tests {
             table.map_page(0x2000_1000, 0x2000_1000, Mapping::ReadWrite),
             Err(PageTableError::OutOfMemory)
         );
+    }
+
+    #[test]
+    fn failed_range_leaves_no_page_mapped() {
+        // Root, two inner tables and one leaf table: the second leaf table that
+        // this range needs cannot be allocated.
+        let mut table = PageTable::<AArch64, _>::new(MemoryStorage::new(4)).expect("root table");
+        let start = 0x4020_0000 - 2 * PAGE_SIZE;
+        assert_eq!(
+            table.map_range(start, 0x8000_0000, 4 * PAGE_SIZE, Mapping::ReadWrite),
+            Err(PageTableError::OutOfMemory)
+        );
+        assert_eq!(table.translate(start), None);
+        assert_eq!(table.translate(start + PAGE_SIZE), None);
+        table
+            .map_range(start, 0x8000_0000, 2 * PAGE_SIZE, Mapping::ReadWrite)
+            .expect("the freed range maps again");
     }
 
     fn assert_riscv_case<const SVPBMT: bool>() {

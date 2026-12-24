@@ -34,6 +34,7 @@ use framework::framebuffer::{Framebuffer, FramebufferInfo, TextConsole};
 use framework::timer::Timer;
 use serial::Serial;
 
+mod alarms;
 #[cfg_attr(any(feature = "selftest-wx", feature = "a30s-probe"), allow(dead_code))]
 mod disks;
 mod elf;
@@ -740,6 +741,8 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     ));
     let exits = userland::run_exit_during_reads_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!("selftest: exit during reads pass={exits}\n"));
+    let timers = userland::run_timer_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!("selftest: program timers pass={timers}\n"));
     let restart = userland::run_init_restart_scenario();
     print_args(format_args!("selftest: shell restart pass={restart}\n"));
     let user_fault_ok = userland::run_fault_child(user_images::CHILD_IMAGE);

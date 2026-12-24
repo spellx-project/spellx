@@ -27,6 +27,9 @@ fn main(arg: u64) -> ! {
         15 => run_calls(),
         16 => run_exiting_reader(),
         17 => run_writer_until_closed(),
+        18 => run_timers(),
+        19 => run_exit_watcher(),
+        20 => run_short_sleep(),
         _ => runtime::exit(2),
     }
 }
@@ -553,6 +556,73 @@ fn test_ring_results_wait() -> bool {
     ok
 }
 
+/// A read with a time limit, and cancelling what still waits.
+fn test_ring_timeout() -> bool {
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        return false;
+    };
+    let Ok((a, b)) = runtime::channel_create() else {
+        let _ = runtime::handle_close(ring_handle);
+        return false;
+    };
+    let mut buffer = [0u8; 1];
+    let mut next = |ring: &mut runtime::Ring| {
+        let entered = ring.enter(1).is_ok();
+        let done = ring.pop_completion().filter(|_| entered);
+        done.map(|done| (done.id, done.status))
+    };
+    let deadline = runtime::clock_read() + 2_000_000;
+    let mut ok = ring.push_read(1, b, buffer.as_mut_ptr() as u64, 1)
+        && ring.push_wait_until(2, deadline, 0);
+    ok = ok && next(&mut ring) == Some((2, 0)) && runtime::clock_read() >= deadline;
+    // The read lost, and it must not take a message that comes later.
+    ok = ok && ring.push_cancel(3, 1);
+    ok = ok && next(&mut ring) == Some((1, abi::ERR_CANCELED)) && next(&mut ring) == Some((3, 0));
+    ok = ok && runtime::channel_write(a, b"x", &[]).is_ok();
+    ok = ok && matches!(ring.enter(0), Ok(0));
+    ok = ok && matches!(runtime::channel_read(b, &mut buffer, &mut []), Ok((1, 0)));
+    // Now the timer loses.
+    ok = ok && ring.push_wait_until(4, u64::MAX, 0) && matches!(ring.enter(0), Ok(0));
+    ok = ok && ring.push_cancel(5, 4) && ring.push_cancel(6, 4);
+    ok = ok && next(&mut ring) == Some((4, abi::ERR_CANCELED));
+    ok = ok && next(&mut ring) == Some((5, 0));
+    ok = ok && next(&mut ring) == Some((6, abi::ERR_NOT_FOUND));
+    // A deadline in the past ends at once.
+    ok = ok && ring.push_wait_until(7, 0, 0) && next(&mut ring) == Some((7, 0));
+    let _ = runtime::handle_close(a);
+    let _ = runtime::handle_close(b);
+    let _ = runtime::handle_close(ring_handle);
+    ok
+}
+
+fn test_ring_event() -> bool {
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        return false;
+    };
+    let Ok(event) = runtime::event_create() else {
+        let _ = runtime::handle_close(ring_handle);
+        return false;
+    };
+    let mut ok = ring.push_event_wait(1, event) && ring.push_event_wait(2, event);
+    ok = ok && matches!(ring.enter(0), Ok(0));
+    // One signal ends one wait, the older one.
+    ok = ok && runtime::event_signal(event).is_ok() && matches!(ring.enter(1), Ok(1));
+    ok = ok && ring.pop_completion().is_some_and(|done| (done.id, done.status) == (1, 0));
+    ok = ok && matches!(ring.enter(0), Ok(0));
+    ok = ok && runtime::event_signal(event).is_ok() && matches!(ring.enter(1), Ok(1));
+    ok = ok && ring.pop_completion().is_some_and(|done| (done.id, done.status) == (2, 0));
+    // A handle of another kind, and one without the right to wait.
+    let weak = runtime::handle_duplicate(event, abi::RIGHT_SIGNAL).unwrap_or(0);
+    ok = ok && ring.push_event_wait(3, ring_handle) && ring.push_event_wait(4, weak);
+    ok = ok && matches!(ring.enter(2), Ok(2));
+    ok = ok && ring.pop_completion().is_some_and(|done| done.status < 0);
+    ok = ok && ring.pop_completion().is_some_and(|done| done.status == abi::ERR_ACCESS_DENIED);
+    let _ = runtime::handle_close(weak);
+    let _ = runtime::handle_close(event);
+    let _ = runtime::handle_close(ring_handle);
+    ok
+}
+
 fn test_ring_handle_transfer() -> bool {
     let Some((ring_handle, mut ring)) = create_test_ring() else {
         return false;
@@ -965,7 +1035,7 @@ fn abuse_rings(random: &mut Random, channel: u64) -> bool {
         let mut entry = 0usize;
         while entry < abi::RING_SUBMIT_CAPACITY {
             let base = abi::RING_SUBMIT_OFFSET + entry * abi::RING_SUBMIT_ENTRY_SIZE;
-            runtime::write_u32(address, base + 8, random.below(4) as u32);
+            runtime::write_u32(address, base + 8, random.below(8) as u32);
             runtime::write_u32(address, base + 12, random.below(6) as u32);
             if random.below(2) == 0 {
                 runtime::write_u64(address, base + 16, channel);
@@ -1043,6 +1113,10 @@ fn run_abuse() -> ! {
         }
         if number == 9 {
             args[1] = 0;
+        }
+        if number == abi::SYSCALL_SLEEP_UNTIL {
+            args[0] = (args[0] % 100_000).wrapping_add(runtime::clock_read());
+            args[1] %= 100_000;
         }
         // The area below has to stay mapped, or the read could wait for ever.
         if number == abi::SYSCALL_MEMORY_UNMAP && args[0] == address {
@@ -1128,6 +1202,61 @@ fn run_writer_until_closed() -> ! {
             Err(_) => runtime::exit(2),
         }
     }
+}
+
+/// Sleeps many times for different times and never wakes too early. Every other time it
+/// waits in a ring, next to an event that nobody signals.
+fn run_timers() -> ! {
+    let Some((_, mut ring)) = create_test_ring() else {
+        runtime::exit(1);
+    };
+    let Ok(event) = runtime::event_create() else {
+        runtime::exit(2);
+    };
+    if !ring.push_event_wait(u64::MAX, event) {
+        runtime::exit(3);
+    }
+    let mut now = runtime::clock_read();
+    for round in 0..200u64 {
+        let deadline = now + (round * 7919) % 300_000;
+        let slack = (round % 3) * 50_000;
+        if round % 2 == 0 {
+            if runtime::sleep_until(deadline, slack).is_err() {
+                runtime::exit(4);
+            }
+        } else {
+            let waited = ring.push_wait_until(round, deadline, slack) && ring.enter(1).is_ok();
+            let completion = ring.pop_completion();
+            if !waited || !completion.is_some_and(|done| done.id == round && done.status == 0) {
+                runtime::exit(5);
+            }
+        }
+        now = runtime::clock_read();
+        if now < deadline {
+            runtime::exit(6);
+        }
+    }
+    runtime::exit(0)
+}
+
+/// Waits in a ring for the end of the process whose handle it got.
+fn run_exit_watcher() -> ! {
+    let process = abi::initial_handle(0);
+    let Some((_, mut ring)) = create_test_ring() else {
+        runtime::exit(1);
+    };
+    let limit = runtime::clock_read() + 5_000_000_000;
+    let ok = ring.push_process_wait(1, process)
+        && ring.push_wait_until(2, limit, 0)
+        && ring.enter(1).is_ok();
+    let completion = ring.pop_completion();
+    let seen = completion.is_some_and(|done| (done.id, done.status, done.length) == (1, 0, 7));
+    runtime::exit(i64::from(!(ok && seen)))
+}
+
+fn run_short_sleep() -> ! {
+    let _ = runtime::sleep_until(runtime::clock_read() + 5_000_000, 0);
+    runtime::exit(7)
 }
 
 fn run_unmap_first() -> ! {
@@ -1286,6 +1415,24 @@ fn run_selftests() -> ! {
         pass,
         b"selftest: ring results wait for room pass=true\n",
         b"selftest: ring results wait for room pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_ring_timeout();
+    report(
+        log,
+        pass,
+        b"selftest: ring timeout and cancel pass=true\n",
+        b"selftest: ring timeout and cancel pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_ring_event();
+    report(
+        log,
+        pass,
+        b"selftest: ring event wait pass=true\n",
+        b"selftest: ring event wait pass=false\n",
     );
     all = all && pass;
 

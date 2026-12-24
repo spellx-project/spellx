@@ -181,6 +181,8 @@ for expected in \
     "selftest: ring out of order pass=true" \
     "selftest: ring full pass=true" \
     "selftest: ring results wait for room pass=true" \
+    "selftest: ring timeout and cancel pass=true" \
+    "selftest: ring event wait pass=true" \
     "selftest: ring handle transfer pass=true" \
     "selftest: user selftests pass=true" \
     "selftest: boot initramfs pass=true" \
@@ -193,6 +195,7 @@ for expected in \
     "acks=4 pass=true" \
     "selftest: channel ping across cpus pass=true" \
     "selftest: exit during reads pass=true" \
+    "selftest: program timers pass=true" \
     "selftest: shell restart pass=true" \
     "user fault:" \
     "selftest: user fault isolation pass=true" \

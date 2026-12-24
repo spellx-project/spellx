@@ -22,6 +22,7 @@ use framework::trap::{self, TrapFrame, UserAction, UserEvent};
 use framework::user::{self, UserSpace};
 use framework::user_abi::*;
 
+use crate::alarms::{self, Alarm, AlarmId};
 use crate::elf::{self, ElfError};
 use crate::tasks;
 
@@ -400,6 +401,9 @@ enum PendingOp {
     EventWait {
         event: ObjectKey,
     },
+    Sleep {
+        alarm: AlarmId,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -407,13 +411,27 @@ struct RingPending {
     /// Older operations of a process have smaller numbers.
     sequence: u64,
     ring: ObjectKey,
-    channel: ObjectKey,
-    data: usize,
-    len: usize,
     id: u64,
-    /// The result, while the ring has no room for it. The message is already taken from
-    /// the channel then, so the result must not be lost.
-    result: Option<Completion>,
+    operation: RingOperation,
+    /// A CPU is trying to complete it.
+    busy: bool,
+    /// The program has cancelled it in the meantime.
+    canceled: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RingOperation {
+    Read {
+        channel: ObjectKey,
+        pointer: usize,
+        length: usize,
+    },
+    Timer(Alarm),
+    Event(ObjectKey),
+    Exit(ObjectKey),
+    /// Finished, but the ring has no room for the result. A message or a signal is taken
+    /// already then, so the result must not be lost.
+    Finished(Completion),
 }
 
 struct ProcessStateData {
@@ -1187,52 +1205,167 @@ fn ring_read_once(
     })
 }
 
+/// Tries to finish a ring operation. Returns `None` while it has to wait.
+fn try_ring_operation(process: &ProcessObject, pending: &RingPending) -> Option<Completion> {
+    let done = |result: Result<u64, i64>| Completion {
+        id: pending.id,
+        status: result.err().unwrap_or(0),
+        length: result.unwrap_or(0),
+        ..Completion::EMPTY
+    };
+    match pending.operation {
+        RingOperation::Read {
+            channel,
+            pointer,
+            length,
+        } => ring_read_once(process, channel, pointer, length, pending.id),
+        RingOperation::Timer(alarm) => alarm.reached().then(|| {
+            alarms::cancel(alarm.id);
+            done(Ok(0))
+        }),
+        RingOperation::Event(event) => match get_event(event.slot) {
+            Some(event) => take_signal(&event).then(|| done(Ok(0))),
+            None => Some(done(Err(ERR_BAD_HANDLE))),
+        },
+        RingOperation::Exit(target) => match get_process(target.slot) {
+            Some(target) => exit_code(&target).map(|code| done(Ok(code as u64))),
+            None => Some(done(Err(ERR_BAD_HANDLE))),
+        },
+        RingOperation::Finished(completion) => Some(completion),
+    }
+}
+
+/// Whether another try would get further, because what the operation waits for has
+/// happened since the last one.
+fn ring_operation_ready(operation: &RingOperation) -> bool {
+    sleep_wake_fence();
+    match operation {
+        RingOperation::Read { channel, .. } => channel_ready(*channel),
+        RingOperation::Timer(alarm) => alarm.reached(),
+        RingOperation::Event(event) => {
+            get_event(event.slot).is_none_or(|event| event.signaled.load(Ordering::Acquire) > 0)
+        }
+        RingOperation::Exit(target) => {
+            get_process(target.slot).is_none_or(|target| exit_code(&target).is_some())
+        }
+        RingOperation::Finished(_) => false,
+    }
+}
+
 /// Completes the waiting ring operations of `process` that `wanted` selects, as far as
 /// that is possible now.
 fn complete_ring_operations(process: &ProcessObject, wanted: impl Fn(&RingPending) -> bool) {
     let mut last = 0;
     loop {
-        // The operation leaves the list while it is worked on, so that no other CPU
-        // completes it too.
-        let mut pending = {
+        // Only one CPU works on an operation at a time.
+        let pending = {
             let mut state = process.state.lock();
-            let candidates = state.ring_pending.iter().enumerate();
-            let next = candidates
-                .filter(|(_, pending)| pending.sequence > last && wanted(pending))
-                .min_by_key(|(_, pending)| pending.sequence);
-            let Some((index, _)) = next else {
+            let next = state
+                .ring_pending
+                .iter_mut()
+                .filter(|pending| pending.sequence > last && !pending.busy && wanted(pending))
+                .min_by_key(|pending| pending.sequence);
+            let Some(next) = next else {
                 break;
             };
-            state.ring_pending.swap_remove(index)
+            next.busy = true;
+            *next
         };
-        if pending.result.is_none() {
-            pending.result = ring_read_once(
-                process,
-                pending.channel,
-                pending.data,
-                pending.len,
-                pending.id,
-            );
-        }
-        let waits = pending.result.is_none();
-        if let Some(result) = pending.result {
-            if ring_push(pending.ring, result) {
-                continue;
-            }
-        }
-        {
+        let mut completion = try_ring_operation(process, &pending);
+        let operation = loop {
+            let posted = completion.is_some_and(|completion| ring_push(pending.ring, completion));
             let mut state = process.state.lock();
-            if state.state == ProcessState::Dead {
+            let entries = &mut state.ring_pending;
+            let own = |entry: &RingPending| entry.sequence == pending.sequence;
+            let Some(index) = entries.iter().position(own) else {
+                // The process has exited.
                 return;
+            };
+            if posted {
+                entries.swap_remove(index);
+                break None;
             }
-            state.ring_pending.push(pending);
-        }
-        // A message that arrived in between found nobody who waits for it.
-        if !waits || !channel_ready(pending.channel) {
+            let Some(entry) = entries.get_mut(index) else {
+                return;
+            };
+            match completion {
+                Some(completion) => entry.operation = RingOperation::Finished(completion),
+                None if entry.canceled => {
+                    if let RingOperation::Timer(alarm) = pending.operation {
+                        alarms::cancel(alarm.id);
+                    }
+                    completion = Some(canceled(pending.id));
+                    continue;
+                }
+                None => {}
+            }
+            entry.busy = false;
+            break Some(entry.operation);
+        };
+        // What happened in between was left to this CPU.
+        if !operation.is_some_and(|operation| ring_operation_ready(&operation)) {
             last = pending.sequence;
         }
     }
     wake_ring_waiters_process(process);
+}
+
+fn canceled(id: u64) -> Completion {
+    Completion {
+        id,
+        status: ERR_CANCELED,
+        ..Completion::EMPTY
+    }
+}
+
+/// Adds an operation that has to wait, or a result that has to.
+fn add_ring_operation(
+    process: &ProcessObject,
+    ring: ObjectKey,
+    id: u64,
+    operation: RingOperation,
+) -> RingPending {
+    let mut state = process.state.lock();
+    state.ring_sequence += 1;
+    let pending = RingPending {
+        sequence: state.ring_sequence,
+        ring,
+        id,
+        operation,
+        busy: false,
+        canceled: false,
+    };
+    state.ring_pending.push(pending);
+    pending
+}
+
+/// Puts a result into the ring, or keeps it until the ring has room.
+fn post_completion(process: &ProcessObject, ring: ObjectKey, completion: Completion) {
+    if !ring_push(ring, completion) {
+        let finished = RingOperation::Finished(completion);
+        add_ring_operation(process, ring, completion.id, finished);
+    }
+}
+
+/// Called when a deadline of this process has been reached.
+pub fn alarm_reached(key: SlabKey, id: AlarmId) {
+    let Some(process) = get_process(key) else {
+        return;
+    };
+    let mut state = process.state.lock();
+    let sleeps = state.state == ProcessState::Blocked
+        && matches!(state.pending, Some(PendingOp::Sleep { alarm }) if alarm == id);
+    if sleeps {
+        let cpu = make_runnable(&mut state, 0);
+        drop(state);
+        enqueue_on_cpu(cpu, key, &process);
+        return;
+    }
+    drop(state);
+    complete_ring_operations(
+        &process,
+        |pending| matches!(pending.operation, RingOperation::Timer(alarm) if alarm.id == id),
+    );
 }
 
 fn wake_ring_waiters_process(process: &ProcessObject) {
@@ -1355,8 +1488,21 @@ fn wake_channel_readers(channel: ObjectKey) {
             continue;
         };
         finish_channel_read(key, &process, channel);
-        complete_ring_operations(&process, |pending| pending.channel == channel);
+        complete_ring_operations(
+            &process,
+            |pending| matches!(pending.operation, RingOperation::Read { channel: own, .. } if own == channel),
+        );
     }
+}
+
+/// Takes one signal of the event, if there is any.
+fn take_signal(event: &EventObject) -> bool {
+    event
+        .signaled
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            value.checked_sub(1)
+        })
+        .is_ok()
 }
 
 fn wake_event_waiters(event: ObjectKey) {
@@ -1369,6 +1515,10 @@ fn wake_event_waiters(event: ObjectKey) {
         let Some(process) = get_process(key) else {
             continue;
         };
+        complete_ring_operations(
+            &process,
+            |pending| matches!(pending.operation, RingOperation::Event(own) if own == event),
+        );
         // The lock is held from the check to the wakeup. Without it, a process that
         // another CPU wakes in between can already wait for something else.
         let mut state = process.state.lock();
@@ -1377,13 +1527,7 @@ fn wake_event_waiters(event: ObjectKey) {
         if !waiting {
             continue;
         }
-        let claimed = event_object
-            .signaled
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_sub(1)
-            })
-            .is_ok();
-        if !claimed {
+        if !take_signal(&event_object) {
             return;
         }
         let cpu = make_runnable(&mut state, 0);
@@ -1402,6 +1546,12 @@ fn make_runnable(state: &mut ProcessStateData, result: usize) -> usize {
     state.last_cpu
 }
 
+/// The exit code of a process that has ended.
+fn exit_code(process: &ProcessObject) -> Option<i64> {
+    let state = process.state.lock();
+    (state.state == ProcessState::Dead).then_some(state.exit_code)
+}
+
 fn wake_process_waiters(dead_key: SlabKey, exit_code: i64) {
     let dead = ObjectKey::new(ObjectKind::Process, dead_key);
     let keys = PROCESSES.lock().keys();
@@ -1409,6 +1559,10 @@ fn wake_process_waiters(dead_key: SlabKey, exit_code: i64) {
         let Some(process) = get_process(key) else {
             continue;
         };
+        complete_ring_operations(
+            &process,
+            |pending| matches!(pending.operation, RingOperation::Exit(target) if target == dead),
+        );
         let mut state = process.state.lock();
         let waiting = state.state == ProcessState::Blocked
             && matches!(state.pending, Some(PendingOp::ProcessWait { target }) if target == dead);
@@ -1597,7 +1751,7 @@ fn mark_process_dead(key: SlabKey, code: i64, faulted: bool) {
     let Some(process) = get_process(key) else {
         return;
     };
-    {
+    let ring_pending = {
         let mut state = process.state.lock();
         if state.state == ProcessState::Dead {
             return;
@@ -1606,8 +1760,13 @@ fn mark_process_dead(key: SlabKey, code: i64, faulted: bool) {
         state.faulted = faulted;
         state.saved_frame = None;
         state.pending = None;
-        state.ring_pending.clear();
         state.queued_on = None;
+        core::mem::take(&mut state.ring_pending)
+    };
+    for pending in ring_pending {
+        if let RingOperation::Timer(alarm) = pending.operation {
+            alarms::cancel(alarm.id);
+        }
     }
     if faulted {
         FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -1851,12 +2010,16 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         SYSCALL_MEMORY_MAP => syscall_memory_map(&process, args),
         SYSCALL_MEMORY_UNMAP => syscall_memory_unmap(&process, args),
         SYSCALL_INITRAMFS_OPEN => syscall_initramfs_open(&process, args),
-        SYSCALL_RING_ENTER => syscall_ring_enter(&process, frame, args),
+        SYSCALL_RING_ENTER => syscall_ring_enter(process_key, &process, frame, args),
         SYSCALL_EVENT_CREATE => syscall_event_create(&process),
         SYSCALL_EVENT_WAIT => syscall_event_wait(&process, frame, args),
         SYSCALL_EVENT_SIGNAL => syscall_event_signal(&process, args),
         SYSCALL_SPAWN => syscall_spawn(&process, args),
         SYSCALL_PROCESS_WAIT => syscall_process_wait(&process, frame, args),
+        SYSCALL_CLOCK_READ => {
+            DispatchOutcome::Return(SyscallReturn::ok(alarms::now_ns().cast_signed()))
+        }
+        SYSCALL_SLEEP_UNTIL => syscall_sleep_until(process_key, &process, frame, args),
         _ => DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
     }
 }
@@ -2254,13 +2417,7 @@ fn syscall_event_wait(
     let Some(event_object) = get_event(event.slot) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
     };
-    if event_object
-        .signaled
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-            value.checked_sub(1)
-        })
-        .is_ok()
-    {
+    if take_signal(&event_object) {
         return DispatchOutcome::Return(SyscallReturn::ok(0));
     }
     let mut state = process.state.lock();
@@ -2286,7 +2443,27 @@ fn retry_ring_operations(ring: ObjectKey) {
     }
 }
 
+fn syscall_sleep_until(
+    key: SlabKey,
+    process: &ProcessObject,
+    frame: &TrapFrame,
+    args: [usize; 6],
+) -> DispatchOutcome {
+    let alarm = Alarm::new(args[0] as u64, args[1] as u64);
+    if alarm.reached() {
+        return DispatchOutcome::Return(SyscallReturn::ok(0));
+    }
+    let mut state = process.state.lock();
+    state.pending = Some(PendingOp::Sleep { alarm: alarm.id });
+    state.saved_frame = Some(*frame);
+    state.state = ProcessState::Blocked;
+    drop(state);
+    alarms::set(alarm, key);
+    DispatchOutcome::Block
+}
+
 fn syscall_ring_enter(
+    key: SlabKey,
     process: &ProcessObject,
     frame: &TrapFrame,
     args: [usize; 6],
@@ -2321,151 +2498,10 @@ fn syscall_ring_enter(
             }
             ring_take_submission(bytes).map(Some)
         });
-        let submission = match submission {
-            Some(Some(submission)) => submission,
+        match submission {
+            Some(Some(submission)) => submit_ring_operation(key, process, ring, &submission),
             Some(None) => break,
             None => return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
-        };
-        if submission.opcode == RING_OP_CHANNEL_WRITE {
-            let length = submission.length as usize;
-            let handle_count = submission.flags as usize;
-            let completion = if length > MAX_MESSAGE_BYTES || handle_count > MAX_MESSAGE_HANDLES {
-                Completion {
-                    id: submission.id,
-                    status: ERR_MESSAGE_TOO_LARGE,
-                    ..Completion::EMPTY
-                }
-            } else {
-                let bytes = match copy_from_process(process, submission.buffer as usize, length) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        if !ring_push(
-                            ring,
-                            Completion {
-                                id: submission.id,
-                                status: error,
-                                ..Completion::EMPTY
-                            },
-                        ) {
-                            return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
-                        }
-                        continue;
-                    }
-                };
-                let handle_ids = if handle_count == 0 {
-                    Ok(Vec::new())
-                } else {
-                    copy_from_process(
-                        process,
-                        submission.reserved as usize,
-                        handle_count.saturating_mul(8),
-                    )
-                    .and_then(|raw| decode_handles(&raw).ok_or(ERR_INVALID_ARGUMENT))
-                };
-                match handle_ids {
-                    Err(error) => Completion {
-                        id: submission.id,
-                        status: error,
-                        ..Completion::EMPTY
-                    },
-                    Ok(handle_ids) => {
-                        match channel_write_internal(process, submission.channel, bytes, handle_ids)
-                        {
-                            Ok(written) => Completion {
-                                id: submission.id,
-                                status: 0,
-                                length: written as u64,
-                                ..Completion::EMPTY
-                            },
-                            Err(error) => Completion {
-                                id: submission.id,
-                                status: error,
-                                ..Completion::EMPTY
-                            },
-                        }
-                    }
-                }
-            };
-            if !ring_push(ring, completion) {
-                return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
-            }
-            continue;
-        }
-        if submission.opcode != RING_OP_CHANNEL_READ {
-            let completion = Completion {
-                id: submission.id,
-                status: ERR_UNSUPPORTED,
-                ..Completion::EMPTY
-            };
-            if !ring_push(ring, completion) {
-                return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
-            }
-            continue;
-        }
-        let channel_handle = submission.channel;
-        let channel = match lookup_handle(process, channel_handle, RIGHT_READ) {
-            Ok(entry) if entry.object.kind == ObjectKind::Channel => entry.object,
-            Ok(_) => {
-                let _ = ring_push(
-                    ring,
-                    Completion {
-                        id: submission.id,
-                        status: ERR_BAD_HANDLE,
-                        ..Completion::EMPTY
-                    },
-                );
-                continue;
-            }
-            Err(error) => {
-                let _ = ring_push(
-                    ring,
-                    Completion {
-                        id: submission.id,
-                        status: error,
-                        ..Completion::EMPTY
-                    },
-                );
-                continue;
-            }
-        };
-        let buffer = usize::try_from(submission.buffer).unwrap_or(usize::MAX);
-        let buffer_len = usize::try_from(submission.length).unwrap_or(usize::MAX);
-        match ring_read_once(process, channel, buffer, buffer_len, submission.id) {
-            Some(completion) => {
-                if !ring_push(ring, completion) {
-                    return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
-                }
-            }
-            None => {
-                let mut state = process.state.lock();
-                if state.ring_pending.len() >= MAX_RING_PENDING {
-                    drop(state);
-                    let completion = Completion {
-                        id: submission.id,
-                        status: ERR_NO_SPACE,
-                        ..Completion::EMPTY
-                    };
-                    if !ring_push(ring, completion) {
-                        return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
-                    }
-                    continue;
-                }
-                state.ring_sequence += 1;
-                let sequence = state.ring_sequence;
-                state.ring_pending.push(RingPending {
-                    sequence,
-                    ring,
-                    channel,
-                    data: buffer,
-                    len: buffer_len,
-                    id: submission.id,
-                    result: None,
-                });
-                drop(state);
-                if channel_ready(channel) {
-                    complete_ring_operations(process, |pending| pending.channel == channel);
-                }
-            }
         }
     }
     let available = ring_available(ring).unwrap_or(0);
@@ -2485,6 +2521,127 @@ fn syscall_ring_enter(
         return DispatchOutcome::Block;
     }
     DispatchOutcome::Return(SyscallReturn::ok(i64::from(available)))
+}
+
+/// Starts one operation of a ring. Its result, an error included, goes into the ring.
+fn submit_ring_operation(
+    key: SlabKey,
+    process: &ProcessObject,
+    ring: ObjectKey,
+    submission: &Submission,
+) {
+    let operation = match submission.opcode {
+        RING_OP_CHANNEL_WRITE => {
+            let written = ring_write(process, submission);
+            let completion = Completion {
+                id: submission.id,
+                status: written.err().unwrap_or(0),
+                length: written.unwrap_or(0) as u64,
+                ..Completion::EMPTY
+            };
+            return post_completion(process, ring, completion);
+        }
+        RING_OP_CANCEL => {
+            let status = cancel_ring_operation(process, ring, submission.buffer);
+            let completion = Completion {
+                id: submission.id,
+                status: status.err().unwrap_or(0),
+                ..Completion::EMPTY
+            };
+            return post_completion(process, ring, completion);
+        }
+        _ => ring_operation(process, submission),
+    };
+    let operation = operation.and_then(|operation| {
+        let waiting = process.state.lock().ring_pending.len();
+        (waiting < MAX_RING_PENDING)
+            .then_some(operation)
+            .ok_or(ERR_NO_SPACE)
+    });
+    let operation = match operation {
+        Ok(operation) => operation,
+        Err(status) => {
+            let completion = Completion {
+                id: submission.id,
+                status,
+                ..Completion::EMPTY
+            };
+            return post_completion(process, ring, completion);
+        }
+    };
+    let pending = add_ring_operation(process, ring, submission.id, operation);
+    if let RingOperation::Timer(alarm) = operation {
+        alarms::set(alarm, key);
+    }
+    complete_ring_operations(process, |own| own.sequence == pending.sequence);
+}
+
+/// Checks the arguments of an operation that may have to wait.
+fn ring_operation(process: &ProcessObject, submission: &Submission) -> Result<RingOperation, i64> {
+    let object = |right, kind| {
+        let entry = lookup_handle(process, submission.channel, right)?;
+        (entry.object.kind == kind)
+            .then_some(entry.object)
+            .ok_or(ERR_BAD_HANDLE)
+    };
+    Ok(match submission.opcode {
+        RING_OP_CHANNEL_READ => RingOperation::Read {
+            channel: object(RIGHT_READ, ObjectKind::Channel)?,
+            pointer: usize::try_from(submission.buffer).unwrap_or(usize::MAX),
+            length: usize::try_from(submission.length).unwrap_or(usize::MAX),
+        },
+        RING_OP_WAIT_UNTIL => {
+            RingOperation::Timer(Alarm::new(submission.buffer, submission.length))
+        }
+        RING_OP_EVENT_WAIT => RingOperation::Event(object(RIGHT_WAIT, ObjectKind::Event)?),
+        RING_OP_PROCESS_WAIT => {
+            let target = object(RIGHT_WAIT, ObjectKind::Process)?;
+            if get_process(target.slot).is_some_and(|target| target.pid == process.pid) {
+                return Err(ERR_INVALID_ARGUMENT);
+            }
+            RingOperation::Exit(target)
+        }
+        _ => return Err(ERR_UNSUPPORTED),
+    })
+}
+
+fn ring_write(process: &ProcessObject, submission: &Submission) -> Result<usize, i64> {
+    let length = submission.length as usize;
+    let handle_count = submission.flags as usize;
+    if length > MAX_MESSAGE_BYTES || handle_count > MAX_MESSAGE_HANDLES {
+        return Err(ERR_MESSAGE_TOO_LARGE);
+    }
+    let bytes = copy_from_process(process, submission.buffer as usize, length)?;
+    let handles = copy_from_process(process, submission.reserved as usize, handle_count * 8)?;
+    let handles = decode_handles(&handles).ok_or(ERR_INVALID_ARGUMENT)?;
+    channel_write_internal(process, submission.channel, bytes, handles)
+}
+
+/// Ends an operation of the ring that still waits. It completes with `ERR_CANCELED`, or
+/// with its result when that arrives at the same moment.
+fn cancel_ring_operation(process: &ProcessObject, ring: ObjectKey, id: u64) -> Result<(), i64> {
+    let sequence = {
+        let mut state = process.state.lock();
+        let pending = state.ring_pending.iter_mut().find(|pending| {
+            pending.ring == ring
+                && pending.id == id
+                && !pending.canceled
+                && !matches!(pending.operation, RingOperation::Finished(_))
+        });
+        let pending = pending.ok_or(ERR_NOT_FOUND)?;
+        pending.canceled = true;
+        if pending.busy {
+            // The CPU that works on it sees the mark.
+            return Ok(());
+        }
+        if let RingOperation::Timer(alarm) = pending.operation {
+            alarms::cancel(alarm.id);
+        }
+        pending.operation = RingOperation::Finished(canceled(id));
+        pending.sequence
+    };
+    complete_ring_operations(process, |pending| pending.sequence == sequence);
+    Ok(())
 }
 
 fn syscall_process_wait(
@@ -3326,6 +3483,10 @@ pub fn start_tasks() {
     if !tasks::init_cpu() {
         framework::console::write(b"tasks: no memory for the kernel threads\n");
     }
+    let cpu = cpu::current_id();
+    if framework::task::spawn(cpu, Priority::Urgent, alarms::serve()).is_err() {
+        framework::console::write(b"tasks: programs have no timers on this cpu\n");
+    }
 }
 
 pub fn set_background_busy(busy: bool) -> usize {
@@ -4044,6 +4205,52 @@ pub fn run_exit_during_reads_scenario(child_image: &'static [u8]) -> bool {
         time_pair(child_image, [(16, cpus[0]), (17, cpus[1])]).is_some()
     });
     passed && EVENTS.lock().len() == events
+}
+
+/// Two programs on every CPU that sleep all the time, and one that waits in a ring for the
+/// end of another.
+pub fn run_timer_scenario(child_image: &'static [u8]) -> bool {
+    let boot = cpu::current_id();
+    let sleepers: Vec<_> = (0..2 * cpu::count())
+        .map(|index| spawn_pinned_on_cpu(child_image, 18, index % cpu::count()))
+        .collect();
+    let mut keys = Vec::new();
+    let mut pass = true;
+    for sleeper in sleepers {
+        match sleeper {
+            Ok(key) => keys.push(key),
+            Err(_) => pass = false,
+        }
+    }
+    if let Ok(target) = spawn_pinned_on_cpu(child_image, 20, boot) {
+        let object = ObjectKey::new(ObjectKind::Process, target);
+        add_ref(object);
+        let entry = HandleEntry {
+            object,
+            rights: RIGHT_WAIT,
+        };
+        match create_process_from_image(child_image, alloc::vec![entry], 19, true) {
+            Ok((watcher, _)) => {
+                if let Some(process) = get_process(watcher.slot) {
+                    start_created_process(watcher.slot, &process, Some(cpu::count() - 1));
+                }
+                keys.push(watcher.slot);
+            }
+            Err(_) => {
+                release_ref(object);
+                pass = false;
+            }
+        }
+        let _ = wait_for_process_key(boot, target);
+    } else {
+        pass = false;
+    }
+    for key in keys {
+        let _ = wait_for_process_key(boot, key);
+        pass &= get_process(key).is_some_and(|process| exit_code(&process) == Some(EXIT_NORMAL));
+    }
+    reap_pinned();
+    pass
 }
 
 /// Runs the child program twice, with these arguments and on these CPUs. Each of the two

@@ -222,6 +222,11 @@ and SBI otherwise.
 `Timer::sleep` returns a future. Up to 32 sleeps can wait on one CPU, and further ones
 poll.
 
+Programs read the clock and wait for deadlines with system calls or in a ring (RFC 0007).
+Every CPU sorts the deadlines that were set on it, and an urgent task serves them. It uses
+one sleep, no matter how many programs wait. A program can allow the kernel to be late by
+some time, so that deadlines close together share an interrupt.
+
 ## Asynchronous work
 
 Driver methods return futures. There are two ways to run one:
@@ -417,7 +422,7 @@ that breaks users needs an RFC in `docs/rfc/`, and its commit names the number.
 
 Writable file systems, disks for programs, networking, USB, PCI, GPU drivers, clocks, regulators and other power
 management, demand paging, several threads per process, priorities and an energy model
-for the scheduler, timers for programs, and running Linux programs.
+for the scheduler, and running Linux programs.
 
 On the Galaxy A30s, an earlier kernel passed its selftests on all eight cores and ran
 the console shell. The initramfs, the display service and the input service have not

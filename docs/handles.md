@@ -164,6 +164,8 @@ the second return register sets it to 0.
 | 15 | `yield` | none | 0 | none |
 | 16 | `memory_unmap` | `address` | 0 on success | `ERR_BAD_HANDLE`, `ERR_INVALID_ARGUMENT` |
 | 17 | `initramfs_open` | `initramfs`, `path`, `length` | MemoryObject handle | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_BAD_POINTER`, `ERR_INVALID_ARGUMENT`, `ERR_NOT_FOUND`, `ERR_UNSUPPORTED`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
+| 18 | `clock_read` | none | the time in nanoseconds | none |
+| 19 | `sleep_until` | `deadline`, `slack` | 0 when the time has come | none |
 
 Details:
 
@@ -221,6 +223,11 @@ Details:
 - `process_wait` returns the child exit status in the range 0..255. A process
   killed by a user fault reports `EXIT_FAULT`, 254. Errors are negative.
 - `yield` gives up the CPU to another runnable process.
+- `clock_read` returns nanoseconds from about the start of the machine, the same for all
+  programs. The clock never goes back and knows nothing about the date.
+- `sleep_until` waits for a point in time of this clock, never less, and at most about
+  `slack` nanoseconds longer. The kernel serves deadlines that lie close together with one
+  interrupt if their slack allows it. A deadline in the past ends the wait at once.
 
 ## Ring ABI
 
@@ -273,6 +280,10 @@ Defined opcodes:
 |---|---|---|
 | 1 | `RING_OP_CHANNEL_READ` | Read one message from the channel into the user buffer and post a completion |
 | 2 | `RING_OP_CHANNEL_WRITE` | Copy the user buffer and optional handles and write them to the channel, then post a completion |
+| 3 | `RING_OP_WAIT_UNTIL` | Complete when the clock has reached the deadline in `buffer`, with the slack in `length` as for `sleep_until` |
+| 4 | `RING_OP_EVENT_WAIT` | Complete when it has taken a signal of the event in `channel`, which needs `RIGHT_WAIT` |
+| 5 | `RING_OP_PROCESS_WAIT` | Complete after the process in `channel` has ended, with the exit code in `length`. Needs `RIGHT_WAIT` |
+| 6 | `RING_OP_CANCEL` | End the waiting operation of this ring whose `id` is in `buffer` |
 
 For `RING_OP_CHANNEL_READ`, `channel` is the receiving endpoint handle,
 `buffer` points to the writable user buffer and `length` is its length;
@@ -290,11 +301,13 @@ handle array of that many 64-bit handles. Each handle must carry
 into the channel message. A write completion has `status = 0` and `length`
 bytes accepted, and carries no handles.
 
-Submissions are consumed in ring order, at most 8 in one call. A read that would
-be the 65th to wait in one process completes with `ERR_NO_SPACE`. Completion posting can fail with
-`ERR_NO_SPACE` when the completion ring has no free slot; in that case
-`ring_enter` returns `ERR_NO_SPACE` (or leaves the submission queued when the
-ring was already full before the submission was taken, see below).
+A cancelled operation completes with `ERR_CANCELED`, or with its result when that arrives at
+the same moment, and the cancelling one completes with 0. When no such operation waits, the
+cancelling one completes with `ERR_NOT_FOUND`. A read with a time limit is a read and a
+`RING_OP_WAIT_UNTIL` in one ring: whichever ends second is cancelled.
+
+Submissions are consumed in ring order, at most 8 in one call. An operation that would
+be the 65th to wait in one process completes with `ERR_NO_SPACE`.
 
 Invalid or unsupported entries still produce one error completion with the
 submission's `id` and do not stop later entries from being processed. Unknown
@@ -337,8 +350,9 @@ not block the consumption of later submissions. When a message later arrives
 on that channel, the pending read is retried and its completion is posted with
 the original submission `id`. Therefore a later write submission can complete
 before an earlier pending read, and completions may be returned out of
-submission order. Pending reads are retried on channel activity and on later
-`ring_enter` calls, and are discarded when the process dies.
+submission order. The other operations that wait behave the same, so one ring can wait for
+messages, events, exits and a deadline together. What still waits when the process dies is
+discarded.
 
 The completion ring holds at most 8 unread completions. If the user has not
 popped completions and the completion ring is full (`ring_free_completions`
@@ -347,11 +361,9 @@ leaving it at `submit_head`, and returns the currently available completion
 count. The submission becomes processable again after the user pops
 completions with `ring_pop_completion` and calls `ring_enter` again. This is
 backpressure: a full completion ring never overwrites or drops an unconsumed
-completion. If a completion still cannot be posted after a submission has been
-taken, `ring_enter` returns `ERR_NO_SPACE`; pending reads that did not complete
-remain queued for a later retry.
+completion.
 
-A pending read can also finish while the completion ring is full. The kernel then keeps
+An operation can also finish while the completion ring is full. The kernel then keeps
 the result and posts it on a later `ring_enter`, once the program has made room.
 
 If `min_complete` is greater than the number of available completions and the
@@ -368,7 +380,8 @@ The public ring ABI in `framework/src/user_abi.rs` provides `ring_init`,
 `Completion` and `Completion::EMPTY`. `ring_free_completions` returns the
 number of free completion slots or `None` for an invalid header. The userspace
 runtime wraps these in `Ring::new`, `Ring::init`, `Ring::push_read`,
-`Ring::push_write` (setting `flags` to the handle count and `reserved` to the
+`Ring::push_wait_until`, `Ring::push_event_wait`, `Ring::push_process_wait`,
+`Ring::push_cancel`, `Ring::push_write` (setting `flags` to the handle count and `reserved` to the
 handle array address), `Ring::push_raw`, `Ring::enter` and
 `Ring::pop_completion`.
 
@@ -402,6 +415,7 @@ a process without these handles can reach neither.
 | -8 | `ERR_NO_SPACE` |
 | -9 | `ERR_UNSUPPORTED` |
 | -10 | `ERR_NOT_FOUND` |
+| -11 | `ERR_CANCELED` |
 | 0 | `EXIT_NORMAL` |
 | 254 | `EXIT_FAULT` |
 

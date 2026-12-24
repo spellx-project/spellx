@@ -235,6 +235,18 @@ pub fn yield_now() -> Result<(), i64> {
     result(first).map(|_| ())
 }
 
+/// Nanoseconds since about the start of the machine. Never goes back.
+pub fn clock_read() -> u64 {
+    syscall_raw(abi::SYSCALL_CLOCK_READ, 0, 0, 0, 0, 0, 0).0 as u64
+}
+
+/// Waits until the clock has reached `deadline`, and up to `slack` nanoseconds longer if
+/// that saves the CPU a wakeup.
+pub fn sleep_until(deadline: u64, slack: u64) -> Result<(), i64> {
+    let (first, _) = syscall_raw(abi::SYSCALL_SLEEP_UNTIL, deadline, slack, 0, 0, 0, 0);
+    result(first).map(|_| ())
+}
+
 pub fn log_line(log_channel: u64, message: &[u8]) -> Result<usize, i64> {
     channel_write(log_channel, message, &[])
 }
@@ -302,6 +314,39 @@ impl Ring {
             reserved: handles_ptr,
         };
         abi::ring_push_submission(self.memory(), submission)
+    }
+
+    /// Completes when the clock has reached `deadline`, see [`sleep_until`].
+    pub fn push_wait_until(&mut self, id: u64, deadline: u64, slack: u64) -> bool {
+        self.push_simple(id, abi::RING_OP_WAIT_UNTIL, 0, deadline, slack)
+    }
+
+    /// Completes when it has taken a signal of the event.
+    pub fn push_event_wait(&mut self, id: u64, event: u64) -> bool {
+        self.push_simple(id, abi::RING_OP_EVENT_WAIT, event, 0, 0)
+    }
+
+    /// Completes after the process has ended, with its exit code in `length`.
+    pub fn push_process_wait(&mut self, id: u64, process: u64) -> bool {
+        self.push_simple(id, abi::RING_OP_PROCESS_WAIT, process, 0, 0)
+    }
+
+    /// Cancels the operation `target` of this ring. It still completes, with
+    /// `ERR_CANCELED` or with a result that came at the same moment.
+    pub fn push_cancel(&mut self, id: u64, target: u64) -> bool {
+        self.push_simple(id, abi::RING_OP_CANCEL, 0, target, 0)
+    }
+
+    fn push_simple(&mut self, id: u64, opcode: u32, handle: u64, buffer: u64, length: u64) -> bool {
+        self.push_raw(abi::Submission {
+            id,
+            opcode,
+            flags: 0,
+            channel: handle,
+            buffer,
+            length,
+            reserved: 0,
+        })
     }
 
     pub fn push_raw(&mut self, submission: abi::Submission) -> bool {

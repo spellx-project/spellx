@@ -20,6 +20,8 @@ pub const SYSCALL_PROCESS_WAIT: u64 = 14;
 pub const SYSCALL_YIELD: u64 = 15;
 pub const SYSCALL_MEMORY_UNMAP: u64 = 16;
 pub const SYSCALL_INITRAMFS_OPEN: u64 = 17;
+pub const SYSCALL_CLOCK_READ: u64 = 18;
+pub const SYSCALL_SLEEP_UNTIL: u64 = 19;
 
 pub const RIGHT_READ: u32 = 1 << 0;
 pub const RIGHT_WRITE: u32 = 1 << 1;
@@ -41,6 +43,7 @@ pub const ERR_NO_MEMORY: i64 = -7;
 pub const ERR_NO_SPACE: i64 = -8;
 pub const ERR_UNSUPPORTED: i64 = -9;
 pub const ERR_NOT_FOUND: i64 = -10;
+pub const ERR_CANCELED: i64 = -11;
 
 pub const MAX_MESSAGE_BYTES: usize = 256;
 pub const MAX_MESSAGE_HANDLES: usize = 4;
@@ -78,6 +81,14 @@ pub const RING_SIZE: usize =
     RING_COMPLETE_OFFSET + RING_COMPLETE_CAPACITY * RING_COMPLETE_ENTRY_SIZE;
 pub const RING_OP_CHANNEL_READ: u32 = 1;
 pub const RING_OP_CHANNEL_WRITE: u32 = 2;
+/// `buffer` holds the deadline and `length` the slack.
+pub const RING_OP_WAIT_UNTIL: u32 = 3;
+/// `channel` holds the event handle.
+pub const RING_OP_EVENT_WAIT: u32 = 4;
+/// `channel` holds the process handle. The exit code comes in `length`.
+pub const RING_OP_PROCESS_WAIT: u32 = 5;
+/// `buffer` holds the `id` of the operation to cancel.
+pub const RING_OP_CANCEL: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingHeader {

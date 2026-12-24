@@ -62,6 +62,9 @@ indexing_slicing = "deny"
 # The bare-metal kernel has no unwinding runtime.
 [profile.dev]
 panic = "abort"
+# Without any optimisation, asynchronous code needs a multiple of the stack, and the tests
+# measure the compiler and not the kernel. The checks for overflow stay on.
+opt-level = 1
 
 [profile.release]
 panic = "abort"

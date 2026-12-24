@@ -23,6 +23,7 @@ cargo test --workspace --exclude spellx-kernel
 scripts/check-unsafe.sh
 scripts/check-wording.sh
 scripts/check-quirks.sh
+scripts/check-idl.sh
 ```
 
 Boot tests build the kernel and run it in QEMU:

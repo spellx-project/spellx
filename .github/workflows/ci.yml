@@ -35,6 +35,13 @@ jobs:
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
       - run: scripts/check-quirks.sh
 
+  idl-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
+      - run: scripts/check-idl.sh
+
   dts-check:
     runs-on: ubuntu-latest
     steps:
@@ -130,6 +137,7 @@ jobs:
       - unsafe-check
       - wording-check
       - quirks-check
+      - idl-check
       - dts-check
       - bootimg
       - clippy

@@ -53,6 +53,7 @@ cargo test --workspace --exclude spellx-kernel
 cargo build --workspace --exclude bootimg --exclude idl --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
 cargo build --workspace --exclude bootimg --exclude idl --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
 scripts/check-unsafe.sh
+scripts/check-idl.sh
 scripts/run-qemu-aarch64.sh
 scripts/run-qemu-riscv64.sh
 ```

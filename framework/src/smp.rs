@@ -21,6 +21,7 @@ pub enum SmpError {
     AlreadyOnline,
     Unsupported,
     StartFailed,
+    Psci(crate::psci::PsciError),
     Timeout,
 }
 
@@ -35,6 +36,7 @@ impl fmt::Display for SmpError {
             Self::AlreadyOnline => "CPU is already online",
             Self::Unsupported => "secondary CPU bring-up is not supported",
             Self::StartFailed => "firmware rejected CPU startup",
+            Self::Psci(error) => return write!(f, "firmware rejected CPU startup: {error}"),
             Self::Timeout => "secondary CPU did not come online",
         })
     }
@@ -47,6 +49,7 @@ pub struct SmpReport {
     pub started: usize,
     pub already_online: usize,
     pub failed: usize,
+    pub last_error: Option<SmpError>,
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +62,7 @@ struct SecondaryParams {
     exception_stack_top: usize,
     per_cpu: usize,
     cpu_id: usize,
+    stage: usize,
 }
 
 impl SecondaryParams {
@@ -71,18 +75,37 @@ impl SecondaryParams {
             exception_stack_top: 0,
             per_cpu: 0,
             cpu_id: 0,
+            stage: 0,
         }
     }
 }
 
-static mut BOOT_PARAMS: [SecondaryParams; cpu::MAX_CPUS] =
+#[unsafe(no_mangle)]
+static mut SPELLX_BOOT_PARAMS: [SecondaryParams; cpu::MAX_CPUS] =
     [const { SecondaryParams::empty() }; cpu::MAX_CPUS];
+const _: () = assert!(size_of::<SecondaryParams>() == 64);
 static SECONDARY_HOOK: SpinLock<Option<fn(usize) -> !>> = SpinLock::new(None);
 static STARTING: SpinLock<()> = SpinLock::new(());
 
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+extern "C" {
+    fn spellx_secondary_entry_0();
+    fn spellx_secondary_entry_1();
+    fn spellx_secondary_entry_2();
+    fn spellx_secondary_entry_3();
+    fn spellx_secondary_entry_4();
+    fn spellx_secondary_entry_5();
+    fn spellx_secondary_entry_6();
+    fn spellx_secondary_entry_7();
+}
+
+extern "C" {
+    fn spellx_secondary_resume();
+}
+
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
 extern "C" {
     fn spellx_secondary_entry();
-    fn spellx_secondary_resume();
 }
 
 pub fn set_secondary_hook(hook: fn(usize) -> !) {
@@ -95,7 +118,7 @@ fn params_pointer(id: usize) -> Option<*mut SecondaryParams> {
     }
     // SAFETY: the static parameter table is framework-owned and indexed below
     // MAX_CPUS; the boot CPU writes one entry before starting that CPU.
-    Some(unsafe { (core::ptr::addr_of_mut!(BOOT_PARAMS) as *mut SecondaryParams).add(id) })
+    Some(unsafe { (core::ptr::addr_of_mut!(SPELLX_BOOT_PARAMS) as *mut SecondaryParams).add(id) })
 }
 
 fn write_params(id: usize, params: SecondaryParams) -> Option<usize> {
@@ -107,6 +130,46 @@ fn write_params(id: usize, params: SecondaryParams) -> Option<usize> {
     }
     crate::arch::flush_data_cache(slot as usize, size_of::<SecondaryParams>());
     Some(slot as usize)
+}
+
+fn params(id: usize) -> Option<*mut SecondaryParams> {
+    if id >= cpu::MAX_CPUS {
+        return None;
+    }
+    params_pointer(id)
+}
+
+pub fn stage(id: usize) -> usize {
+    params(id).map_or(0, |pointer| {
+        // SAFETY: `pointer` addresses the framework-owned per-CPU parameter
+        // record; reading the stage field has no side effects.
+        unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*pointer).stage)) }
+    })
+}
+
+fn set_stage(id: usize, value: usize) {
+    if let Some(pointer) = params(id) {
+        // SAFETY: `pointer` addresses the framework-owned per-CPU parameter
+        // record written by that CPU while bringing itself online.
+        unsafe {
+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*pointer).stage), value);
+        }
+    }
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+fn secondary_entry(id: usize) -> Option<usize> {
+    Some(match id {
+        0 => spellx_secondary_entry_0 as *const () as usize,
+        1 => spellx_secondary_entry_1 as *const () as usize,
+        2 => spellx_secondary_entry_2 as *const () as usize,
+        3 => spellx_secondary_entry_3 as *const () as usize,
+        4 => spellx_secondary_entry_4 as *const () as usize,
+        5 => spellx_secondary_entry_5 as *const () as usize,
+        6 => spellx_secondary_entry_6 as *const () as usize,
+        7 => spellx_secondary_entry_7 as *const () as usize,
+        _ => return None,
+    })
 }
 
 fn wait_online(id: usize) -> bool {
@@ -133,9 +196,6 @@ fn start_cpu(id: usize) -> Result<bool, SmpError> {
         return Ok(false);
     }
     let root_phys = crate::mm::kernel::kernel_root_physical().ok_or(SmpError::NoKernelRoot)?;
-    let entry_virtual = spellx_secondary_entry as *const () as usize;
-    let entry_physical =
-        crate::mm::kernel::virtual_to_physical(entry_virtual).ok_or(SmpError::DeviceTree)?;
     let high_entry = spellx_secondary_resume as *const () as usize;
     let stack_top = cpu::kernel_stack_top(id);
     let exception_stack_top = cpu::exception_stack_top(id);
@@ -161,25 +221,29 @@ fn start_cpu(id: usize) -> Result<bool, SmpError> {
         exception_stack_top,
         per_cpu,
         cpu_id: id,
+        stage: 0,
     };
-    let params_virtual = write_params(id, params).ok_or(SmpError::MissingStacks)?;
-    let params_physical =
-        crate::mm::kernel::virtual_to_physical(params_virtual).ok_or(SmpError::DeviceTree)?;
+    write_params(id, params).ok_or(SmpError::MissingStacks)?;
     let hardware_id = cpu::hardware_id(id);
     if hardware_id == usize::MAX {
         return Err(SmpError::DeviceTree);
     }
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     {
-        crate::psci::cpu_on(
-            hardware_id as u64,
-            entry_physical as u64,
-            params_physical as u64,
-        )
-        .map_err(|_| SmpError::StartFailed)?;
+        let entry_virtual = secondary_entry(id).ok_or(SmpError::DeviceTree)?;
+        let entry_physical =
+            crate::mm::kernel::virtual_to_physical(entry_virtual).ok_or(SmpError::DeviceTree)?;
+        crate::psci::cpu_on(hardware_id as u64, entry_physical as u64, 0)
+            .map_err(SmpError::Psci)?;
     }
     #[cfg(all(target_os = "none", target_arch = "riscv64"))]
     {
+        let entry_virtual = spellx_secondary_entry as *const () as usize;
+        let entry_physical =
+            crate::mm::kernel::virtual_to_physical(entry_virtual).ok_or(SmpError::DeviceTree)?;
+        let params_virtual = params_pointer(id).ok_or(SmpError::MissingStacks)? as usize;
+        let params_physical =
+            crate::mm::kernel::virtual_to_physical(params_virtual).ok_or(SmpError::DeviceTree)?;
         crate::sbi::hart_start(
             hardware_id as u64,
             entry_physical as u64,
@@ -212,6 +276,7 @@ pub fn start_all() -> Result<SmpReport, SmpError> {
         started: 0,
         already_online: 0,
         failed: 0,
+        last_error: None,
     };
     crate::ipi::init_cpu();
     for id in 0..count {
@@ -227,8 +292,9 @@ pub fn start_all() -> Result<SmpReport, SmpError> {
                 report.already_online += 1;
                 report.online += 1;
             }
-            Err(_) => {
+            Err(error) => {
                 report.failed += 1;
+                report.last_error = Some(error);
             }
         }
     }
@@ -270,11 +336,15 @@ pub fn measure_ipi(target: usize) -> Result<u64, SmpError> {
 #[unsafe(no_mangle)]
 extern "C" fn spellx_secondary_main(cpu_id: usize) -> ! {
     cpu::bind_current(cpu_id);
+    set_stage(cpu_id, 4);
     crate::trap::init();
+    set_stage(cpu_id, 5);
     let _ = crate::irq::init_cpu();
     crate::timer::init_cpu();
     crate::ipi::init_cpu();
+    set_stage(cpu_id, 6);
     cpu::mark_online(cpu_id, true);
+    set_stage(cpu_id, 7);
     crate::arch::enable_interrupts();
     let hook = *SECONDARY_HOOK.lock();
     match hook {

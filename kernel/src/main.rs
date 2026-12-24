@@ -822,14 +822,19 @@ fn kmain(context: framework::BootContext) -> ! {
             let smp_result = framework::smp::start_all();
             #[cfg(not(feature = "selftest"))]
             match smp_result {
-                Ok(report) => print_args(format_args!(
-                    "smp: cpus={} online={} started={} already_online={} failed={}\n",
-                    report.cpus,
-                    report.online,
-                    report.started,
-                    report.already_online,
-                    report.failed
-                )),
+                Ok(report) => {
+                    print_args(format_args!(
+                        "smp: cpus={} online={} started={} already_online={} failed={}\n",
+                        report.cpus,
+                        report.online,
+                        report.started,
+                        report.already_online,
+                        report.failed
+                    ));
+                    if let Some(error) = report.last_error {
+                        print_args(format_args!("smp: last_error={error}\n"));
+                    }
+                }
                 Err(error) => print_args(format_args!("smp: {error}\n")),
             }
 
@@ -873,6 +878,18 @@ fn kmain(context: framework::BootContext) -> ! {
                             report.failed,
                             smp_ok
                         ));
+                        if !smp_ok {
+                            if let Some(error) = report.last_error {
+                                print_args(format_args!("selftest: smp last_error={error}\n"));
+                            }
+                            for id in 0..report.cpus {
+                                print_args(format_args!(
+                                    "selftest: smp stage id={} stage={}\n",
+                                    id,
+                                    framework::smp::stage(id)
+                                ));
+                            }
+                        }
                         platform_ok &= smp_ok;
                         let frequency = framework::timer::Timer::frequency_hz();
                         for target in 0..report.cpus {

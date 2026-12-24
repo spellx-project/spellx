@@ -959,15 +959,7 @@ fn channel_write_internal(
         for entry in removed {
             release_ref(entry.object);
         }
-        let response = match result {
-            Ok(response) => response,
-            Err(error) => {
-                framework::console::write(
-                    format!("debug: display request error {error}\n").as_bytes(),
-                );
-                return Err(error);
-            }
-        };
+        let response = result?;
         {
             let mut queue = endpoint.queue.lock();
             if queue.len() >= MAX_CHANNEL_QUEUE {
@@ -2952,22 +2944,12 @@ fn process_display_request(
     let mut server = KernelDisplayServer { pid, handles };
     let response = match crate::ipc::display::dispatch_display(&mut server, bytes, handles.len()) {
         Ok(response) => response,
-        Err(error) => {
-            framework::console::write(
-                format!("debug: display decode error {error:?}\n").as_bytes(),
-            );
-            return Err(ERR_INVALID_ARGUMENT);
-        }
+        Err(_) => return Err(ERR_INVALID_ARGUMENT),
     };
     let mut output = [0u8; MAX_MESSAGE_BYTES];
     let length = match response.encode(&mut output) {
         Ok(length) => length,
-        Err(error) => {
-            framework::console::write(
-                format!("debug: display encode error {error:?}\n").as_bytes(),
-            );
-            return Err(ERR_NO_SPACE);
-        }
+        Err(_) => return Err(ERR_NO_SPACE),
     };
     output
         .get(..length)
@@ -3400,6 +3382,7 @@ fn start_init_bytes(bytes: &'static [u8], arg: u64) -> Result<SlabKey, InitLoadE
     start_init_image(image, bytes, arg)
 }
 
+#[cfg_attr(feature = "selftest", allow(dead_code))]
 pub fn start_init_from_boot(
     context: &boot::BootContext,
     arg: u64,

@@ -428,7 +428,12 @@ fn ticks_per_second(frequency: u64) -> u64 {
     frequency.max(1)
 }
 
-#[cfg(not(feature = "console-shell"))]
+#[cfg(not(any(
+    feature = "console-shell",
+    feature = "selftest",
+    feature = "selftest-wx",
+    feature = "a30s-probe"
+)))]
 fn run_plain_init(context: &framework::BootContext) -> bool {
     if context.initramfs.is_none() {
         framework::console::write(b"no init found\n");
@@ -868,21 +873,9 @@ fn kmain(context: framework::BootContext) -> ! {
 
     // The stock firmware devicetree hands over the display through
     // exynos,dpu_fb_handover, so fall back to the board devicetree geometry.
-    let firmware_fb = FramebufferInfo::from_dtb(context.devicetree());
-    let board_fb = FramebufferInfo::from_dtb(board::DEVICETREE);
-    log.error(format_args!(
-        "debug: fb firmware={:?} board={:?} dtb_len={}",
-        firmware_fb
-            .as_ref()
-            .err()
-            .map(|error| alloc::format!("{error}")),
-        board_fb
-            .as_ref()
-            .err()
-            .map(|error| alloc::format!("{error}")),
-        context.devicetree().len()
-    ));
-    let framebuffer_info = firmware_fb.or(board_fb).ok();
+    let framebuffer_info = FramebufferInfo::from_dtb(context.devicetree())
+        .or_else(|_| FramebufferInfo::from_dtb(board::DEVICETREE))
+        .ok();
     if let Some(info) = framebuffer_info {
         if let Ok(mut console) = TextConsole::open(info) {
             if console.clear().is_ok() {
@@ -962,11 +955,6 @@ fn kmain(context: framework::BootContext) -> ! {
 
         #[cfg(not(feature = "selftest-wx"))]
         {
-            print_args(format_args!(
-                "debug: dtb=0x{:x} initramfs={}\n",
-                context.boot_dtb_pointer,
-                context.initramfs.is_some()
-            ));
             let timer_result = framework::timer::init(context.devicetree());
             #[cfg(feature = "selftest")]
             let timer_ready = match timer_result {
@@ -1214,6 +1202,7 @@ fn kmain(context: framework::BootContext) -> ! {
                 }
                 #[cfg(not(feature = "console-shell"))]
                 {
+                    #[cfg(not(any(feature = "selftest", feature = "a30s-probe")))]
                     let _ = run_plain_init(&context);
                     #[cfg(feature = "auto-reboot")]
                     auto_reboot("boot");

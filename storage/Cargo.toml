@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+block = { path = "../class/block" }
+framework = { path = "../framework" }
+
+[dev-dependencies]
+framework = { path = "../framework", features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! What lies between a disk and the files on it.
+//!
+//! Everything read from a disk is input from outside. The code here checks it before
+//! use, and none of it can do more than return an error.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+mod crc32;
+pub mod gpt;
+mod range;
+
+pub use range::Range;

@@ -456,11 +456,12 @@ impl Future for IntervalTest {
             state.stats.allowed_off = this.allowed_off;
             state.waker = Some(cx.waker().clone());
             state.result = None;
+            // The guard keeps interrupts masked until the first tick is armed.
+            timer.programmed.store(scheduled, Ordering::Release);
+            crate::arch::timer_program(scheduled);
             drop(state);
             this.started = true;
             this.owner = owner;
-            timer.programmed.store(scheduled, Ordering::Release);
-            crate::arch::timer_program(scheduled);
             return Poll::Pending;
         }
 
@@ -513,8 +514,10 @@ impl Drop for IntervalTest {
             }
         }
         if disarm {
-            timer.programmed.store(u64::MAX, Ordering::Release);
-            crate::arch::timer_disable();
+            crate::arch::without_interrupts(|| {
+                timer.programmed.store(u64::MAX, Ordering::Release);
+                crate::arch::timer_disable();
+            });
         }
     }
 }
@@ -776,6 +779,13 @@ fn release_slot(cpu: usize, slot: Option<usize>) {
 }
 
 fn reprogram_cpu(cpu: usize) {
+    // `programmed` and the hardware change together. An interrupt between the two
+    // would find them disagreeing, leave an expired deadline in place and be
+    // taken again at once, forever.
+    crate::arch::without_interrupts(|| reprogram_masked(cpu));
+}
+
+fn reprogram_masked(cpu: usize) {
     let Some(timer) = cpu_timer(cpu) else {
         return;
     };
@@ -873,6 +883,8 @@ pub(crate) fn timer_expired(cpu: usize) {
         if let Some(waker) = interval_waker {
             waker.wake();
         }
+        // Deadlines set while the test owned the timer are still waiting.
+        reprogram_cpu(cpu);
         return;
     }
     if let Some(next) = interval_next {

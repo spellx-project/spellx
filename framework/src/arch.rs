@@ -110,7 +110,6 @@ pub fn disable_interrupts() -> usize {
     }
 }
 
-/// Restores the interrupt state returned by `disable_interrupts`.
 /// Invalidates user translations on this CPU without clearing the root.
 pub fn flush_user_tlb() {
     #[cfg(all(
@@ -122,6 +121,7 @@ pub fn flush_user_tlb() {
     }
 }
 
+/// Restores the interrupt state returned by `disable_interrupts`.
 pub fn restore_interrupts(state: usize) {
     #[cfg(all(
         target_os = "none",

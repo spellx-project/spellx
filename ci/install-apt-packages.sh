@@ -74,6 +74,7 @@ if all_satisfied; then
   exit 0
 fi
 
+half_installed=false
 if [[ -f $marker && "$(<"$marker")" == "$set_name $manifest_digest" ]]; then
   shopt -s nullglob
   cached_debs=("$debs_dir"/*.deb)
@@ -84,6 +85,7 @@ if [[ -f $marker && "$(<"$marker")" == "$set_name $manifest_digest" ]]; then
       exit 0
     fi
     echo "warning: cached $set_name packages were incomplete; refreshing from apt" >&2
+    half_installed=true
   fi
 fi
 
@@ -101,6 +103,12 @@ done
 if [[ "$updated" != true ]]; then
   echo "error: apt-get update failed for $set_name" >&2
   exit 1
+fi
+
+# apt refuses everything else while an unpacked package misses a dependency.
+if [[ "$half_installed" == true ]]; then
+  sudo env DEBIAN_FRONTEND=noninteractive timeout 600 \
+    apt-get "${apt_options[@]}" install -y --fix-broken
 fi
 
 resolved=()

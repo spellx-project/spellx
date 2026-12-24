@@ -480,6 +480,21 @@ console = "/soc/serial@9000000""#,
 }
 
 #[test]
+fn device_initramfs_address_is_accepted() {
+    let device = parse_device(
+        "name = \"qemu-virt-aarch64\"\narchitecture = \"aarch64\"\ndevicetree = \"devicetree.dts\"\ninitramfs_address = 0x47e00000\n",
+    )
+    .unwrap();
+    assert_eq!(device.initramfs_address, Some(0x47e00000));
+}
+
+fn invalid_device_initramfs_address_is_rejected() {
+    assert!(parse_device(
+        "name = \"qemu-virt-aarch64\"\narchitecture = \"aarch64\"\ndevicetree = \"devicetree.dts\"\ninitramfs_address = \"0x47e00000\"\n",
+    )
+    .is_err());
+}
+
 fn device_auto_reboot_seconds_is_accepted() {
     let source = device_with("").replace(
         "devicetree = \"devicetree.dts\"",

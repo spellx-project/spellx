@@ -12,13 +12,14 @@ use crate::validate::{
 };
 use crate::{BootImageMetadata, DeviceMetadata, RamoopsMetadata, SchemaError};
 
-const TOP_LEVEL_KEYS: [&str; 7] = [
+const TOP_LEVEL_KEYS: [&str; 8] = [
     "name",
     "architecture",
     "chip",
     "devicetree",
     "disabled_drivers",
     "kernel_load_address",
+    "initramfs_address",
     "auto_reboot_seconds",
 ];
 const RAMOOPS_KEYS: [&str; 4] = ["address", "size", "record_size", "console_size"];
@@ -54,6 +55,7 @@ pub(crate) fn validate_device(root: &Table) -> Result<DeviceMetadata, SchemaErro
     let chip = optional_string(root, "chip", "device")?;
     let devicetree = require_string(root, "devicetree", "device")?;
     let kernel_load_address = optional_integer(root, "kernel_load_address", "device")?;
+    let initramfs_address = optional_integer(root, "initramfs_address", "device")?;
     let auto_reboot_seconds = optional_integer(root, "auto_reboot_seconds", "device")?;
     if auto_reboot_seconds == Some(0) {
         return Err(SchemaError::at(
@@ -106,6 +108,7 @@ pub(crate) fn validate_device(root: &Table) -> Result<DeviceMetadata, SchemaErro
         devicetree,
         chip,
         kernel_load_address,
+        initramfs_address,
         auto_reboot_seconds,
         disabled_drivers,
         overrides,

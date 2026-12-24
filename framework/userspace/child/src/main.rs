@@ -17,6 +17,8 @@ fn main(arg: u64) -> ! {
         3 => run_busy_worker(),
         6 => run_unmap_first(),
         7 => run_unmap_second(),
+        8 => run_ping(true),
+        9 => run_ping(false),
         _ => runtime::exit(2),
     }
 }
@@ -516,6 +518,7 @@ fn test_ring_handle_transfer() -> bool {
     ok
 }
 
+const PING_ROUNDS: u32 = 1_000;
 const MEMORY_MAGIC: u64 = 0x5350_454c_4c58_3031;
 
 fn test_memory_rights_and_zero() -> bool {
@@ -674,6 +677,28 @@ fn test_memory_unmap() -> bool {
         && matches!(runtime::memory_unmap(address), Err(abi::ERR_INVALID_ARGUMENT))
         && runtime::handle_close(handle).is_ok();
     ok
+}
+
+fn run_ping(first: bool) -> ! {
+    let channel = abi::initial_handle(0);
+    let mut handles = [0u64; abi::MAX_MESSAGE_HANDLES];
+    let mut round = 0u32;
+    while round < PING_ROUNDS {
+        let expected = round.to_le_bytes();
+        if first && runtime::channel_write(channel, &expected, &[]).is_err() {
+            runtime::exit(1);
+        }
+        let mut buffer = [0u8; 4];
+        match runtime::channel_read(channel, &mut buffer, &mut handles) {
+            Ok((4, 0)) if buffer == expected => {}
+            _ => runtime::exit(2),
+        }
+        if !first && runtime::channel_write(channel, &expected, &[]).is_err() {
+            runtime::exit(3);
+        }
+        round += 1;
+    }
+    runtime::exit(0)
 }
 
 fn run_unmap_first() -> ! {

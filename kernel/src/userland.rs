@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use framework::boot;
@@ -674,6 +674,9 @@ fn release_channel_ref(slot: SlabKey) {
     let mut orphaned = Vec::new();
     {
         let mut queue = removed.queue.lock();
+        // Checked by writers under the queue lock, so no message with handles
+        // can land in a queue that has been drained.
+        removed.peer_closed.store(true, Ordering::Release);
         while let Some(message) = queue.pop_front() {
             for handle in message.handles {
                 orphaned.push(handle.object);
@@ -976,6 +979,9 @@ fn channel_write_internal(
         return Ok(length);
     }
     let mut queue = peer.queue.lock();
+    if peer.peer_closed.load(Ordering::Acquire) {
+        return Err(ERR_PEER_CLOSED);
+    }
     if queue.len() >= MAX_CHANNEL_QUEUE {
         return Err(ERR_NO_SPACE);
     }
@@ -1195,11 +1201,7 @@ fn push_ring_completion(ring: ObjectKey, completion: Completion) -> bool {
     ring_push(ring, completion)
 }
 
-fn complete_pending_ring_ops(
-    process_key: SlabKey,
-    process: &ProcessObject,
-    channel: Option<ObjectKey>,
-) {
+fn complete_pending_ring_ops(process: &ProcessObject, channel: Option<ObjectKey>) {
     loop {
         let pending = {
             let mut state = process.state.lock();
@@ -1221,8 +1223,10 @@ fn complete_pending_ring_ops(
             pending.id,
         );
         let Some(completion) = outcome else {
-            let mut state = process.state.lock();
-            state.ring_pending.push(pending);
+            process.state.lock().ring_pending.push(pending);
+            if channel_ready(pending.channel) {
+                continue;
+            }
             break;
         };
         let mut pushed = false;
@@ -1245,7 +1249,6 @@ fn complete_pending_ring_ops(
             }
             break;
         }
-        let _ = process_key;
     }
     wake_ring_waiters_process(process);
 }
@@ -1294,62 +1297,90 @@ fn find_process_key(target: &ProcessObject) -> Option<SlabKey> {
     None
 }
 
+/// Orders "went to sleep, then looked for work" against "published work, then
+/// looked for sleepers". Without a full fence on both sides each CPU may miss
+/// the other's store.
+fn sleep_wake_fence() {
+    fence(Ordering::SeqCst);
+}
+
+/// Reports whether a read on `channel` would finish now, with a message or with
+/// the peer-closed error.
+fn channel_ready(channel: ObjectKey) -> bool {
+    sleep_wake_fence();
+    get_channel(channel.slot).is_none_or(|endpoint| {
+        endpoint.peer_closed.load(Ordering::Acquire) || !endpoint.queue.lock().is_empty()
+    })
+}
+
+/// Takes the blocked read of `process` on `channel`, so that only one waker
+/// consumes a message for it.
+fn claim_channel_read(process: &ProcessObject, channel: ObjectKey) -> Option<PendingOp> {
+    let mut state = process.state.lock();
+    if state.state != ProcessState::Blocked {
+        return None;
+    }
+    match state.pending {
+        Some(PendingOp::ChannelRead {
+            channel: pending, ..
+        }) if pending == channel => state.pending.take(),
+        _ => None,
+    }
+}
+
+fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey) {
+    while let Some(operation) = claim_channel_read(process, channel) {
+        let PendingOp::ChannelRead {
+            data,
+            len,
+            handles,
+            handle_capacity,
+            ..
+        } = operation
+        else {
+            return;
+        };
+        let result =
+            match channel_read_internal(process, channel, data, len, handles, handle_capacity) {
+                ReadOutcome::Complete(result) => result,
+                ReadOutcome::Error(error) => SyscallReturn::error(error),
+                ReadOutcome::Blocked => {
+                    process.state.lock().pending = Some(operation);
+                    // A message that arrived while the read was claimed found
+                    // no waiter, so look again before leaving it asleep.
+                    if channel_ready(channel) {
+                        continue;
+                    }
+                    return;
+                }
+            };
+        let cpu = {
+            let mut state = process.state.lock();
+            if let Some(frame) = state.saved_frame.as_mut() {
+                frame.set_result(result.value as usize, result.extra as usize);
+            }
+            state.state = ProcessState::Runnable;
+            state.last_cpu
+        };
+        enqueue_on_cpu(cpu, key, process);
+        return;
+    }
+}
+
 fn wake_channel_readers(channel: ObjectKey) {
+    sleep_wake_fence();
     let keys = PROCESSES.lock().keys();
     for key in keys {
         let Some(process) = get_process(key) else {
             continue;
         };
-        let direct = {
-            let state = process.state.lock();
-            match state.pending {
-                Some(PendingOp::ChannelRead {
-                    channel: pending_channel,
-                    data,
-                    len,
-                    handles,
-                    handle_capacity,
-                }) if state.state == ProcessState::Blocked
-                    && pending_channel.kind == channel.kind
-                    && pending_channel.slot == channel.slot =>
-                {
-                    Some((pending_channel, data, len, handles, handle_capacity))
-                }
-                _ => None,
-            }
-        };
-        if let Some((pending_channel, data, len, handles, handle_capacity)) = direct {
-            let result = match channel_read_internal(
-                &process,
-                pending_channel,
-                data,
-                len,
-                handles,
-                handle_capacity,
-            ) {
-                ReadOutcome::Complete(result) => Some(result),
-                ReadOutcome::Error(error) => Some(SyscallReturn::error(error)),
-                ReadOutcome::Blocked => None,
-            };
-            if let Some(result) = result {
-                let mut state = process.state.lock();
-                if state.state == ProcessState::Blocked {
-                    if let Some(frame) = state.saved_frame.as_mut() {
-                        frame.set_result(result.value as usize, result.extra as usize);
-                    }
-                    state.pending = None;
-                    state.state = ProcessState::Runnable;
-                    let cpu = state.last_cpu;
-                    drop(state);
-                    enqueue_on_cpu(cpu, key, &process);
-                }
-            }
-        }
-        complete_pending_ring_ops(key, &process, Some(channel));
+        finish_channel_read(key, &process, channel);
+        complete_pending_ring_ops(&process, Some(channel));
     }
 }
 
 fn wake_event_waiters(event: ObjectKey) {
+    sleep_wake_fence();
     let keys = PROCESSES.lock().keys();
     for key in keys {
         let Some(process) = get_process(key) else {
@@ -1650,6 +1681,7 @@ fn enqueue_on_cpu(cpu: usize, key: SlabKey, process: &ProcessObject) {
     if index.queue.lock().iter().all(|queued| *queued != key) {
         index.queue.lock().push_back(key);
     }
+    sleep_wake_fence();
     if index.idle.load(Ordering::Acquire) {
         let _ = framework::ipi::send(cpu);
     }
@@ -1948,6 +1980,12 @@ fn syscall_channel_read(
             });
             state.saved_frame = Some(*frame);
             state.state = ProcessState::Blocked;
+            drop(state);
+            // A writer on another CPU may have run between the empty read and
+            // the state change, when there was nobody to wake yet.
+            if channel_ready(channel) {
+                wake_channel_readers(channel);
+            }
             DispatchOutcome::Block
         }
     }
@@ -2233,6 +2271,11 @@ fn syscall_event_wait(
     state.pending = Some(PendingOp::EventWait { event });
     state.saved_frame = Some(*frame);
     state.state = ProcessState::Blocked;
+    drop(state);
+    sleep_wake_fence();
+    if event_object.signaled.load(Ordering::Acquire) > 0 {
+        wake_event_waiters(event);
+    }
     DispatchOutcome::Block
 }
 
@@ -2242,7 +2285,7 @@ fn retry_ring_pending_for_ring(ring: ObjectKey) {
         let Some(process) = get_process(key) else {
             continue;
         };
-        complete_pending_ring_ops(key, &process, None);
+        complete_pending_ring_ops(&process, None);
         let _ = ring;
     }
     wake_ring_waiters_all();
@@ -2414,6 +2457,10 @@ fn syscall_ring_enter(
                     len: buffer_len,
                     id: submission.id,
                 });
+                drop(state);
+                if channel_ready(channel) {
+                    complete_pending_ring_ops(process, Some(channel));
+                }
             }
         }
     }
@@ -2429,6 +2476,8 @@ fn syscall_ring_enter(
         state.pending = Some(PendingOp::RingWait { ring, min_complete });
         state.saved_frame = Some(*frame);
         state.state = ProcessState::Blocked;
+        drop(state);
+        wake_ring_waiters_process(process);
         return DispatchOutcome::Block;
     }
     DispatchOutcome::Return(SyscallReturn::ok(i64::from(available)))
@@ -2463,6 +2512,14 @@ fn syscall_process_wait(
     state.pending = Some(PendingOp::ProcessWait { target });
     state.saved_frame = Some(*frame);
     state.state = ProcessState::Blocked;
+    drop(state);
+    let exit_code = {
+        let target_state = target_process.state.lock();
+        (target_state.state == ProcessState::Dead).then_some(target_state.exit_code)
+    };
+    if let Some(exit_code) = exit_code {
+        wake_process_waiters(target.slot, exit_code);
+    }
     DispatchOutcome::Block
 }
 
@@ -3871,6 +3928,45 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
     report.shootdowns = after.0;
     report.pass = first_ok && second_ok && after.0 > before.0 && after.1 == report.online as u64;
     report
+}
+
+/// Bounces messages between two CPUs, where a wake that races with a blocking
+/// read would leave both processes asleep.
+pub fn run_ping_scenario(child_image: &'static [u8]) -> bool {
+    let online = policy::online_cpus();
+    let cpu_a = online.first().copied().unwrap_or(cpu::current_id());
+    let cpu_b = online.get(1).copied().unwrap_or(cpu_a);
+    let owner = ProcessObject::new(0, false);
+    if !matches!(
+        syscall_channel_create(&owner),
+        DispatchOutcome::Return(result) if result.value > 0
+    ) {
+        return false;
+    }
+    let ends = owner.handles.lock().take_all();
+    let mut keys = Vec::new();
+    for ((end, arg), target) in ends.into_iter().zip([8u64, 9]).zip([cpu_a, cpu_b]) {
+        let Ok((key, _)) = create_process_from_image(child_image, alloc::vec![end], arg, true)
+        else {
+            release_ref(end.object);
+            continue;
+        };
+        if let Some(process) = get_process(key.slot) {
+            start_created_process(key.slot, &process, Some(target));
+        }
+        keys.push(key.slot);
+    }
+    let boot = cpu::current_id();
+    let mut pass = keys.len() == 2;
+    for key in keys {
+        let _ = wait_for_process_key(boot, key);
+        pass &= get_process(key).is_some_and(|process| {
+            let state = process.state.lock();
+            state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
+        });
+    }
+    reap_pinned();
+    pass
 }
 
 pub fn run_selftest_child(child_image: &'static [u8]) -> bool {

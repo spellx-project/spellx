@@ -137,6 +137,7 @@ for expected in \
     "selftest: input queue delivered=8 lost=1 dropped=2 scope=true pass=true" \
     "selftest: unmap shared online=4 shootdowns=" \
     "acks=4 pass=true" \
+    "selftest: channel ping across cpus pass=true" \
     "selftest: shell restart pass=true" \
     "user fault:" \
     "selftest: user fault isolation pass=true" \

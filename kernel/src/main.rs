@@ -705,6 +705,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         "selftest: unmap shared online={} shootdowns={} acks={} pass={}\n",
         unmap.online, unmap.shootdowns, unmap.acks, unmap.pass
     ));
+    let ping = userland::run_ping_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: channel ping across cpus pass={ping}\n"
+    ));
     let restart = userland::run_init_restart_scenario();
     print_args(format_args!("selftest: shell restart pass={restart}\n"));
     let user_fault_ok = userland::run_fault_child(user_images::CHILD_IMAGE);
@@ -783,6 +787,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && display.pass
         && input.pass
         && unmap.pass
+        && ping
         && restart
         && user_fault_ok
         && user_preempt_ok

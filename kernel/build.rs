@@ -199,20 +199,6 @@ fn main() -> Result<(), io::Error> {
         String::from("None")
     };
 
-    let initramfs_hint = device_meta
-        .initramfs_address
-        .and_then(|value| usize::try_from(value).ok())
-        .or_else(|| {
-            device_meta.boot_image.as_ref().and_then(|image| {
-                image.base.and_then(|base| {
-                    image
-                        .ramdisk_offset
-                        .and_then(|offset| base.checked_add(offset))
-                        .and_then(|value| usize::try_from(value).ok())
-                })
-            })
-        });
-
     let classes: BTreeMap<String, String> = drivers
         .iter()
         .map(|driver| (driver.name.clone(), driver.class.clone()))
@@ -229,7 +215,6 @@ fn main() -> Result<(), io::Error> {
         prefer_firmware_dtb,
         &probe_pmsg,
         auto_reboot_seconds,
-        initramfs_hint,
     );
     fs::write(path, generated)?;
 
@@ -921,7 +906,6 @@ fn generate_board(
     prefer_firmware_dtb: bool,
     probe_pmsg: &str,
     auto_reboot_seconds: u64,
-    initramfs_hint: Option<usize>,
 ) -> String {
     let mut drivers: Vec<String> = Vec::new();
     for driver in compatibles.values() {
@@ -962,10 +946,6 @@ fn generate_board(
         "    prefer_firmware_dtb: {prefer_firmware_dtb},\n"
     ));
     out.push_str(&format!("    probe_pmsg: {probe_pmsg},\n"));
-    match initramfs_hint {
-        Some(address) => out.push_str(&format!("    initramfs_hint: Some(0x{address:x}),\n")),
-        None => out.push_str("    initramfs_hint: None,\n"),
-    }
     out.push_str("};\n\n");
 
     for driver in unused_drivers {

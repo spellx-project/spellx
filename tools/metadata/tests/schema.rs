@@ -480,25 +480,6 @@ console = "/soc/serial@9000000""#,
 }
 
 #[test]
-fn device_initramfs_address_is_accepted() {
-    let source = device_with("").replace(
-        "devicetree = \"devicetree.dts\"",
-        "devicetree = \"devicetree.dts\"\ninitramfs_address = 0x47e00000",
-    );
-    let device = parse_device(&source).unwrap_or_else(|error| gap_error(error));
-    assert_eq!(device.initramfs_address, Some(0x47e00000));
-}
-
-#[test]
-fn invalid_device_initramfs_address_is_rejected() {
-    let text = device_with("").replace(
-        "devicetree = \"devicetree.dts\"",
-        "devicetree = \"devicetree.dts\"\ninitramfs_address = \"0x47e00000\"",
-    );
-    assert!(parse_device(&text).is_err());
-}
-
-#[test]
 fn device_auto_reboot_seconds_is_accepted() {
     let source = device_with("").replace(
         "devicetree = \"devicetree.dts\"",

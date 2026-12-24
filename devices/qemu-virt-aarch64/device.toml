@@ -3,7 +3,6 @@
 name = "qemu-virt-aarch64"
 architecture = "aarch64"
 devicetree = "devicetree.dts"
-initramfs_address = 0x42000000
 disabled_drivers = []
 
 [overrides]

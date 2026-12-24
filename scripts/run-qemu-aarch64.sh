@@ -38,6 +38,11 @@ if ! grep -q "SpellX" "$log"; then
     exit 1
 fi
 
+if ! grep -qF -- "no init found" "$log"; then
+    echo "error: a boot without an initramfs did not report the missing init" >&2
+    exit 1
+fi
+
 if ! grep -qF -- "smp: cpus=4 online=4 started=3 already_online=0 failed=0" "$log"; then
     echo "error: expected four-CPU SMP startup line not found" >&2
     exit 1

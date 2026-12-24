@@ -3,7 +3,6 @@
 name = "qemu-virt-riscv64"
 architecture = "riscv64"
 devicetree = "devicetree.dts"
-initramfs_address = 0x82000000
 disabled_drivers = []
 
 [overrides]

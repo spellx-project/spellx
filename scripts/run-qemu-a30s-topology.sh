@@ -19,20 +19,6 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-objcopy_bin="${LLVM_OBJCOPY:-}"
-if [[ -z "$objcopy_bin" ]]; then
-    if command -v llvm-objcopy >/dev/null 2>&1; then
-        objcopy_bin="$(command -v llvm-objcopy)"
-    else
-        sysroot="$(rustc --print sysroot)"
-        objcopy_bin="$(find "$sysroot/lib/rustlib" -type f -name llvm-objcopy | head -n 1)"
-    fi
-fi
-if [[ -z "$objcopy_bin" || ! -x "$objcopy_bin" ]]; then
-    echo "error: llvm-objcopy not found; install the Rust llvm-tools component" >&2
-    exit 1
-fi
-
 cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" \
     --package spellx-kernel --target aarch64-unknown-none --bin spellx \
     --features spellx-kernel/qemu-virt-aarch64,spellx-kernel/selftest,spellx-kernel/selftest-light-load
@@ -45,8 +31,8 @@ dts="$repo_root/target/qemu-a30s-topology.dts"
 log="$repo_root/target/qemu-a30s-topology.log"
 mkdir -p "$repo_root/target"
 
-"$objcopy_bin" -O binary "$kernel" "$raw"
-"$qemu_bin" -machine virt,gic-version=3,dumpdtb="$dtb" -cpu cortex-a53 -m 128M \
+"$repo_root/scripts/raw-kernel-image.sh" "$kernel" "$raw"
+"$qemu_bin" -machine virt,gic-version=3,dumpdtb="$dtb" -cpu cortex-a53 -m 256M \
     -smp 8,clusters=2,cores=4,threads=1 -display none -monitor none >/dev/null 2>&1
 dtc -I dtb -O dts -o "$dts" "$dtb" 2>/dev/null
 python3 - "$dts" <<'PY'
@@ -71,13 +57,13 @@ set +e
 ( sleep 1; printf 'Z'; sleep "${QEMU_TIMEOUT:-90}" ) | timeout "${QEMU_TIMEOUT:-90}" "$qemu_bin" \
     -machine virt,gic-version=3 \
     -cpu cortex-a53 \
-    -m 128M \
+    -m 256M \
     -smp 8,clusters=2,cores=4,threads=1 \
     -dtb "$dtb" \
     -display none \
     -monitor none \
     -serial stdio \
-    -device loader,file="$initrd",addr=0x42000000,force-raw=on \
+    -initrd "$initrd" \
     -kernel "$raw" >"$log" 2>&1
 status=$?
 set -e

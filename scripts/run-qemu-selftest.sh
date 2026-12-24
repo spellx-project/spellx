@@ -18,14 +18,12 @@ case "$arch" in
         features="qemu-virt-aarch64"
         qemu_bin="qemu-system-aarch64"
         qemu_args=(-machine virt,gic-version=3 -cpu cortex-a53)
-        initrd_addr=0x42000000
         ;;
     riscv64)
         target="riscv64gc-unknown-none-elf"
         features="qemu-virt-riscv64"
         qemu_bin="qemu-system-riscv64"
         qemu_args=(-machine virt -cpu rv64)
-        initrd_addr=0x82000000
         ;;
     *)
         echo "error: unsupported architecture '$arch'" >&2
@@ -52,6 +50,11 @@ kernel="$repo_root/target/$target/debug/spellx"
 initrd="$repo_root/target/$target/debug/initramfs.cpio"
 log="$repo_root/target/qemu-selftest-$arch.log"
 mkdir -p "$repo_root/target"
+if [[ "$arch" == "aarch64" ]]; then
+    raw="$repo_root/target/qemu-aarch64.bin"
+    "$repo_root/scripts/raw-kernel-image.sh" "$kernel" "$raw"
+    kernel="$raw"
+fi
 
 echo "$("$qemu_bin" --version | sed -n '1p')"
 
@@ -65,12 +68,12 @@ rm -f "$stdin"
 ( sleep 1; printf 'Z' >&3 ) &
 timeout "${QEMU_TIMEOUT:-60}" "$qemu_bin" \
     "${qemu_args[@]}" \
-    -m 128M \
+    -m 256M \
     -smp 4 \
     -display none \
     -monitor none \
     -serial stdio \
-    -device loader,file="$initrd",addr="$initrd_addr",force-raw=on \
+    -initrd "$initrd" \
     -kernel "$kernel" >"$log" 2>&1 <&3 &
 qemu_pid=$!
 while kill -0 "$qemu_pid" 2>/dev/null; do

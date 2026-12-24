@@ -94,7 +94,6 @@ pub struct BoardDescription {
     pub ramoops: Option<pstore::RamoopsRegion>,
     pub prefer_firmware_dtb: bool,
     pub probe_pmsg: Option<pstore::RamoopsRegion>,
-    pub initramfs_hint: Option<usize>,
 }
 
 impl BoardDescription {
@@ -103,7 +102,6 @@ impl BoardDescription {
         ramoops: None,
         prefer_firmware_dtb: true,
         probe_pmsg: None,
-        initramfs_hint: None,
     };
 
     pub const fn new(
@@ -115,7 +113,6 @@ impl BoardDescription {
             ramoops,
             prefer_firmware_dtb: true,
             probe_pmsg: None,
-            initramfs_hint: None,
         }
     }
 }
@@ -232,37 +229,6 @@ pub fn format_probe_line(
     )
     .ok()?;
     Some(buffer.len)
-}
-
-#[cfg(target_os = "none")]
-const MAX_INITRAMFS_SCAN: usize = 8 * 1024 * 1024;
-
-#[cfg(target_os = "none")]
-fn scan_initramfs_hint(memory: &MemoryMap, hint: usize) -> Option<MemoryRegion> {
-    let mut available = 0usize;
-    for region in memory.regions() {
-        let end = region.base.checked_add(region.len)?;
-        if hint >= region.base && hint < end {
-            available = end.saturating_sub(hint).min(MAX_INITRAMFS_SCAN);
-            break;
-        }
-    }
-    if available < 116 {
-        return None;
-    }
-    // SAFETY: the hint lies inside a firmware memory region and the early
-    // boot identity map covers it on the only board that sets the hint.
-    let bytes = unsafe { core::slice::from_raw_parts(hint as *const u8, available) };
-    let len = crate::initramfs::archive_size(bytes).ok()?;
-    if len == 0 {
-        return None;
-    }
-    Some(MemoryRegion { base: hint, len })
-}
-
-#[cfg(not(target_os = "none"))]
-fn scan_initramfs_hint(_memory: &MemoryMap, _hint: usize) -> Option<MemoryRegion> {
-    None
 }
 
 /// Returns the initramfs bytes through the kernel direct map once memory
@@ -413,19 +379,23 @@ impl BootContext {
                 .property("linux,initrd-end")
                 .and_then(property_address);
             if let (Some(start), Some(end)) = (start, end) {
-                if end > start {
+                let inside_ram = end > start
+                    && context.memory_map.regions().iter().any(|region| {
+                        start >= region.base
+                            && region
+                                .base
+                                .checked_add(region.len)
+                                .is_some_and(|limit| end <= limit)
+                    });
+                if inside_ram {
                     context.initramfs = Some(MemoryRegion {
                         base: start,
-                        len: end.saturating_sub(start),
+                        len: end - start,
                     });
-                }
-            }
-        }
-
-        if context.initramfs.is_none() {
-            if let Some(hint) = board.initramfs_hint {
-                if let Some(region) = scan_initramfs_hint(&context.memory_map, hint) {
-                    context.initramfs = Some(region);
+                } else {
+                    crate::log::global().error(format_args!(
+                        "initramfs: range 0x{start:x}..0x{end:x} is not inside memory, ignored"
+                    ));
                 }
             }
         }
@@ -931,6 +901,50 @@ mod tests {
         );
     }
 
+    fn initrd_context(start: u32, end: u32) -> crate::boot::BootContext {
+        let mut builder = DtbBuilder::new();
+        builder.begin_node("");
+        builder.prop("#address-cells", &cells(&[1]));
+        builder.prop("#size-cells", &cells(&[1]));
+        builder.begin_node("chosen");
+        builder.prop("linux,initrd-start", &cells(&[start]));
+        builder.prop("linux,initrd-end", &cells(&[end]));
+        builder.end_node();
+        builder.begin_node("memory");
+        builder.prop("device_type", &cstr("memory"));
+        builder.prop("reg", &cells(&[0x4000_0000, 0x10_0000]));
+        builder.end_node();
+        builder.end_node();
+        builder.end();
+        crate::boot::BootContext::from_dtb_slice(
+            crate::boot::DtbSource::Embedded,
+            leaked(builder.finish()),
+        )
+    }
+
+    #[test]
+    fn boot_context_accepts_an_initramfs_inside_memory() {
+        assert_eq!(
+            initrd_context(0x4001_0000, 0x4001_2345).initramfs,
+            Some(crate::boot::MemoryRegion {
+                base: 0x4001_0000,
+                len: 0x2345,
+            })
+        );
+    }
+
+    #[test]
+    fn boot_context_ignores_an_initramfs_outside_memory() {
+        for (start, end) in [
+            (0x1100_0000, 0x1100_1000),
+            (0x400f_f000, 0x4010_0001),
+            (0x4001_1000, 0x4001_0000),
+            (0x4001_0000, 0x4001_0000),
+        ] {
+            assert_eq!(initrd_context(start, end).initramfs, None);
+        }
+    }
+
     #[test]
     fn boot_context_falls_back_on_empty_or_invalid_dtb() {
         let context =
@@ -1003,7 +1017,6 @@ mod tests {
             }),
             prefer_firmware_dtb: true,
             probe_pmsg: None,
-            initramfs_hint: None,
         };
         let context = crate::boot::BootContext::from_dtb_slice_with_board(
             crate::boot::DtbSource::Embedded,

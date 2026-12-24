@@ -765,6 +765,11 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         scheduler.small_placements,
         scheduler.tickless_idle_entries
     ));
+    let (protected_cpus, unprotected_cpus) = userland::protection_checks();
+    let protections_ok = protected_cpus > 1 && unprotected_cpus == 0;
+    print_args(format_args!(
+        "selftest: cpu protections checked={protected_cpus} lost={unprotected_cpus} pass={protections_ok}\n"
+    ));
     // The CPU that ran the last process may still be dropping its references.
     let mut user_frames_after = framework::mm::frame::GLOBAL.stats();
     for _ in 0..100 {
@@ -810,6 +815,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && alloc_ok
         && stack_ok
         && cpu_stacks_ok
+        && protections_ok
         && user_init_ok
         && user_selftest_ok
         && loader.pass

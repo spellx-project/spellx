@@ -336,6 +336,7 @@ pub fn measure_ipi(target: usize) -> Result<u64, SmpError> {
 #[unsafe(no_mangle)]
 extern "C" fn spellx_secondary_main(cpu_id: usize) -> ! {
     cpu::bind_current(cpu_id);
+    crate::mm::kernel::protect_secondary_cpu();
     set_stage(cpu_id, 4);
     crate::trap::init();
     set_stage(cpu_id, 5);

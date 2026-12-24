@@ -17,13 +17,13 @@ case "$arch" in
         target="aarch64-unknown-none"
         features="qemu-virt-aarch64"
         qemu_bin="qemu-system-aarch64"
-        qemu_args=(-machine virt,gic-version=3 -cpu cortex-a53)
+        qemu_args=(-machine virt,gic-version=3 -cpu "${SELFTEST_CPU:-cortex-a53}")
         ;;
     riscv64)
         target="riscv64gc-unknown-none-elf"
         features="qemu-virt-riscv64"
         qemu_bin="qemu-system-riscv64"
-        qemu_args=(-machine virt -cpu rv64)
+        qemu_args=(-machine virt -cpu "${SELFTEST_CPU:-rv64}")
         ;;
     *)
         echo "error: unsupported architecture '$arch'" >&2
@@ -143,6 +143,7 @@ for expected in \
     "selftest: user fault isolation pass=true" \
     "selftest: user vector registers pass=true" \
     "selftest: malformed system calls pass=true" \
+    "selftest: cpu protections checked=4 lost=0 pass=true" \
     "selftest: damaged programs pass=true" \
     "selftest: user preemption pass=true" \
     "selftest: placement " \

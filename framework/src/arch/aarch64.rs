@@ -91,6 +91,7 @@ pub fn timer_disable() {
     unsafe {
         asm!(
             "msr cntp_ctl_el0, xzr",
+            "isb",
             options(nomem, nostack, preserves_flags)
         );
     }
@@ -215,6 +216,18 @@ pub fn read_current_el() -> u64 {
     (value >> 2) & 3
 }
 
+/// Reports whether kernel access to user addresses is blocked on this CPU.
+/// Only meaningful when `has_pan` is true.
+pub fn pan_active() -> bool {
+    let value: u64;
+    // SAFETY: callers check that FEAT_PAN exists; reading PSTATE.PAN through its
+    // encoded name has no side effects.
+    unsafe {
+        asm!("mrs {}, s3_0_c4_c2_3", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value & (1 << 22) != 0
+}
+
 pub fn read_mpidr_el1() -> u64 {
     let value: u64;
     // SAFETY: MPIDR_EL1 is a readable CPU affinity register.
@@ -263,17 +276,18 @@ pub fn has_pan() -> bool {
     ((read_id_aa64mmfr1_el1() >> 20) & 0xf) != 0
 }
 
-pub fn enable_pan_after_boot() -> bool {
+/// Blocks kernel access to user addresses on this CPU, now and after every
+/// exception.
+pub fn enable_pan() -> bool {
     if !has_pan() {
         return false;
     }
-    // SAFETY: FEAT_PAN was detected in ID_AA64MMFR1_EL1, so SPAN and PSTATE.PAN
-    // exist on this CPU.
+    // With SPAN set, an exception keeps PSTATE.PAN as it was in user mode, which
+    // is clear. With SPAN clear, taking an exception to EL1 sets it.
+    write_sctlr_el1(read_sctlr_el1() & !(1 << 23));
+    // SAFETY: FEAT_PAN was detected in ID_AA64MMFR1_EL1, so PSTATE.PAN exists on
+    // this CPU.
     unsafe {
-        let mut sctlr = read_sctlr_el1();
-        sctlr |= 1 << 23; // SPAN
-        asm!("msr sctlr_el1, {}", in(reg) sctlr, options(nostack, preserves_flags));
-        asm!("isb", options(nostack, preserves_flags));
         // Encoded `msr PAN, #1` (0xd500419f) so the instruction is emitted
         // even though the generic target does not enable the PAN feature.
         asm!(".inst 0xd500419f", options(nostack, preserves_flags));

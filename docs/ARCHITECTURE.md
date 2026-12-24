@@ -156,7 +156,7 @@ Per-section mappings are:
 - Exception stacks: 32 KiB for the boot CPU and 16 KiB per secondary CPU, read-write and non-executable, with an unmapped 4 KiB guard page below the boot exception stack.
 - Device regions: AArch64 uses MAIR Attr1 `Device-nGnRE`; RISC-V uses Svpbmt `PBMT=2` (I/O) when the devicetree advertises `svpbmt`, otherwise normal read-write non-executable mappings.
 
-`Mapping` has only `ReadOnly`, `ReadWrite`, `ReadExecute` and `Device` variants, so a writable and executable mapping cannot be constructed. On AArch64 `SCTLR_EL1.WXN` is set. Kernel mappings set `UXN`; user mappings are given `PXN`. `FEAT_PAN` is detected at boot; when present `SCTLR_EL1.SPAN` and `PSTATE.PAN` are enabled, and on ARMv8.0 CPUs without PAN the kernel continues with `pan=off` instead of failing. RISC-V keeps `sstatus.SUM` and `sstatus.MXR` clear. The kernel logs the active protections as `protections: wxn=... uxn=... pxn=... pan=...` on AArch64 or `protections: wx=... sum=... mxr=... svpbmt=...` on RISC-V.
+`Mapping` has only `ReadOnly`, `ReadWrite`, `ReadExecute` and `Device` variants, so a writable and executable mapping cannot be constructed. On AArch64 `SCTLR_EL1.WXN` is set. Kernel mappings set `UXN`; user mappings are given `PXN`. `FEAT_PAN` is detected at boot; when present `PSTATE.PAN` is set and `SCTLR_EL1.SPAN` is cleared so that every exception sets it again, and on ARMv8.0 CPUs without PAN the kernel continues with `pan=off` instead of failing. RISC-V keeps `sstatus.SUM` and `sstatus.MXR` clear. The kernel logs the active protections as `protections: wxn=... uxn=... pxn=... pan=...` on AArch64 or `protections: wx=... sum=... mxr=... svpbmt=...` on RISC-V.
 
 ## Exceptions and faults
 

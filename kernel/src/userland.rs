@@ -3190,6 +3190,9 @@ fn run_process(cpu: usize, key: SlabKey) {
     }
     framework::arch::enable_interrupts();
     let _ = user::enter_user(root, &frame);
+    #[cfg(feature = "selftest")]
+    PROTECTION_CHECKS[usize::from(framework::mm::kernel::cpu_protections_active())]
+        .fetch_or(1 << cpu, Ordering::AcqRel);
     timer::set_tick_deadline(cpu, None);
     let _ = scheduler.current.lock().take();
     let _ = process;
@@ -4028,6 +4031,22 @@ pub fn run_abuse_scenario(child_image: &'static [u8]) -> bool {
     flush_log_pending();
     reap_pinned();
     pass
+}
+
+/// CPUs that came back from user mode without and with their memory protections.
+#[cfg(feature = "selftest")]
+static PROTECTION_CHECKS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Returns how many CPUs ran a user program and how many of them lost a memory
+/// protection on the way back into the kernel.
+#[cfg(feature = "selftest")]
+pub fn protection_checks() -> (u32, u32) {
+    let [missing, active] = [0, 1].map(|index| {
+        PROTECTION_CHECKS
+            .get(index)
+            .map_or(0, |cpus| cpus.load(Ordering::Acquire))
+    });
+    ((missing | active).count_ones(), missing.count_ones())
 }
 
 /// Loads a program whose headers were damaged one byte at a time. Every load has

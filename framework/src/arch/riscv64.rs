@@ -216,6 +216,15 @@ pub fn clear_sum_mxr() {
     }
 }
 
+pub fn sum_mxr_clear() -> bool {
+    let value: usize;
+    // SAFETY: reading sstatus has no side effects.
+    unsafe {
+        asm!("csrr {}, sstatus", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value & ((1 << 18) | (1 << 19)) == 0
+}
+
 pub fn enable_external_and_timer_interrupts() {
     // sie: supervisor software interrupt enable is bit 1 (SSIE); supervisor
     // timer enable is bit 5 (STIE); supervisor external interrupt enable is

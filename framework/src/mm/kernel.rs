@@ -611,10 +611,7 @@ fn activate_aarch64(root: usize) -> Protections {
         MMU_ACTIVE.store(true, Ordering::Release);
         ROOT_PHYSICAL.store(root, Ordering::Release);
     });
-    let mut sctlr = crate::arch::aarch64::read_sctlr_el1();
-    sctlr |= 1 << 19;
-    crate::arch::aarch64::write_sctlr_el1(sctlr);
-    let pan = crate::arch::aarch64::enable_pan_after_boot();
+    let pan = protect_cpu();
     let protections = Protections {
         wxn: true,
         uxn: true,
@@ -650,6 +647,45 @@ fn activate_riscv(root: usize, svpbmt: bool) -> Protections {
     };
     store_protections(protections);
     protections
+}
+
+/// Turns on the memory protections that are kept in per-CPU registers. Every CPU
+/// calls this while it starts. Returns whether FEAT_PAN is in use.
+#[cfg(target_arch = "aarch64")]
+fn protect_cpu() -> bool {
+    // Write permission implies execute-never.
+    let sctlr = crate::arch::aarch64::read_sctlr_el1() | (1 << 19);
+    crate::arch::aarch64::write_sctlr_el1(sctlr);
+    crate::arch::aarch64::enable_pan()
+}
+
+/// Gives a secondary CPU the protections that the boot CPU already has.
+pub(crate) fn protect_secondary_cpu() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = protect_cpu();
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        crate::arch::riscv64::clear_sum_mxr();
+    }
+}
+
+/// Reads back whether this CPU still enforces the protections reported at boot.
+pub fn cpu_protections_active() -> bool {
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        let wxn = crate::arch::aarch64::read_sctlr_el1() & (1 << 19) != 0;
+        wxn && (!crate::arch::aarch64::has_pan() || crate::arch::aarch64::pan_active())
+    }
+    #[cfg(all(target_os = "none", target_arch = "riscv64"))]
+    {
+        crate::arch::riscv64::sum_mxr_clear()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        true
+    }
 }
 
 fn store_protections(protections: Protections) {

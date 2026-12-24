@@ -744,7 +744,15 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         scheduler.small_placements,
         scheduler.tickless_idle_entries
     ));
-    let user_frames_after = framework::mm::frame::GLOBAL.stats();
+    // The CPU that ran the last process may still be dropping its references.
+    let mut user_frames_after = framework::mm::frame::GLOBAL.stats();
+    for _ in 0..100 {
+        if user_frames_after.free == user_frames_before.free {
+            break;
+        }
+        Timer::busy_wait(Duration::from_millis(1));
+        user_frames_after = framework::mm::frame::GLOBAL.stats();
+    }
     let user_frames_ok = user_frames_before.total == user_frames_after.total
         && user_frames_before.reserved == user_frames_after.reserved
         && user_frames_before.free == user_frames_after.free;

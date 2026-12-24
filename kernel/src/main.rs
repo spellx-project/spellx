@@ -790,6 +790,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: user preemption pass={user_preempt_ok}\n"
     ));
+    let late_start = userland::run_late_start_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: late start of a time slice pass={late_start}\n"
+    ));
     let placement = userland::run_placement_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: placement online={} small_cpus={} high_cpus={} min_capacity={} max_capacity={} placed_small={} promoted={} pass={}\n",

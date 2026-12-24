@@ -216,6 +216,7 @@ for expected in \
     "selftest: memory exhaustion pass=true" \
     "selftest: damaged programs pass=true" \
     "selftest: user preemption pass=true" \
+    "selftest: late start of a time slice pass=true" \
     "selftest: placement " \
     "selftest: scheduler " \
     "selftest: user memory free_before=" \

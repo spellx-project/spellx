@@ -185,6 +185,7 @@ mod a30s_recovery {
         Ok(timeout_sec)
     }
 
+    #[cfg(not(any(feature = "selftest", feature = "a30s-probe")))]
     pub fn pet_watchdog() {
         let mut guard = WATCHDOG.lock();
         if let Some(driver) = guard.as_mut() {
@@ -423,7 +424,11 @@ fn run_console_shell(context: &framework::BootContext) -> bool {
     }
 }
 
-#[cfg(all(feature = "galaxy-a30s", feature = "console-shell"))]
+#[cfg(all(
+    feature = "galaxy-a30s",
+    feature = "console-shell",
+    not(any(feature = "selftest", feature = "a30s-probe"))
+))]
 fn ticks_per_second(frequency: u64) -> u64 {
     frequency.max(1)
 }

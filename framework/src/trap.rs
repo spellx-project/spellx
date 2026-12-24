@@ -204,7 +204,10 @@ pub fn set_user_trap_handler(handler: UserTrapHandler) {
     any(target_arch = "aarch64", target_arch = "riscv64")
 ))]
 fn dispatch_user_trap(frame: &mut TrapFrame, event: UserEvent) {
-    let action = match *USER_HANDLER.lock() {
+    // Copy the handler out first: a guard in the match would stay locked for
+    // the whole trap and serialise every CPU.
+    let handler = *USER_HANDLER.lock();
+    let action = match handler {
         Some(handler) => handler(frame, event),
         None => UserAction::Leave,
     };

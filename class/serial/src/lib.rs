@@ -16,7 +16,6 @@ impl From<framework::MmioError> for SerialError {
     }
 }
 
-// Hand-written in the shape the IDL code generator will emit.
 pub trait Serial {
     fn write<'a>(
         &'a mut self,

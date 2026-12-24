@@ -9,7 +9,7 @@
 
 The kernel of SpellX, an operating system of its own for ARM and RISC-V devices. It is written in Rust and is not a Linux distribution.
 
-[Architecture](docs/ARCHITECTURE.md) · [Handles and channels](docs/handles.md) · [Galaxy A30s](docs/devices/galaxy-a30s.md) · [Contributing](CONTRIBUTING.md)
+[Architecture](docs/ARCHITECTURE.md) · [Handles and channels](docs/handles.md) · [Write a driver](docs/writing-a-driver.md) · [Add a board](docs/adding-a-board.md) · [Testing](docs/testing.md) · [Galaxy A30s](docs/devices/galaxy-a30s.md) · [Contributing](CONTRIBUTING.md)
 
 - **Typed handles.** A process can use only what it was handed: no global names, no file descriptors. Passing a handle on can narrow its rights, never widen them.
 - **Unsafe code in one place.** Only `framework/` may contain `unsafe`. Drivers and kernel services are safe Rust, and CI checks it.
@@ -24,7 +24,8 @@ These parts work and are tested in QEMU on AArch64 and RISC-V with every change:
 - all cores start, and a preemptive scheduler shares them
 - programs run in user mode, separated from the kernel and from each other
 - they talk through channels, handles and asynchronous rings
-- a small text console runs as a user program
+- a small text console runs as a user program, started from an initramfs
+- the kernel hands devices memory for DMA and runs its own work in asynchronous tasks
 
 The kernel's tests also pass on a real phone, the Samsung Galaxy A30s, on all eight cores.
 

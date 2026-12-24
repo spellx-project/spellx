@@ -32,7 +32,6 @@ impl From<framework::MmioError> for WatchdogError {
     }
 }
 
-// Hand-written in the shape the IDL code generator will emit.
 pub trait Watchdog {
     fn start<'a>(
         &'a mut self,

@@ -6,7 +6,7 @@ These rules apply to automated agents and human contributors working in this rep
 
 ## Layout
 
-- `framework/`: boot, MMIO, interrupts, FDT parsing, executor and other primitives. The only crate that may contain `unsafe`.
+- `framework/`: boot, MMIO, interrupts, FDT parsing, executor and other primitives. The only directory that may contain `unsafe`. The programs in `framework/userspace/` belong to it.
 - `kernel/`: kernel services and the bare-metal binary.
 - `class/<class>/`: traits shared by every driver of a kind, for example `class/serial/`.
 - `drivers/<class>/<name>/`: one driver per crate, for example `drivers/serial/pl011/`.
@@ -15,7 +15,7 @@ These rules apply to automated agents and human contributors working in this rep
 - `devices/<name>/`: board definitions with `device.toml` and a devicetree.
 - `tools/metadata/`: host crate that parses and validates `device.toml` and `driver.toml` and generates driver tables at build time.
 - `idl/`: interface definitions and the code generator.
-- `docs/`: design documents, with driver documentation under `docs/drivers/`.
+- `docs/`: design documents. `docs/ARCHITECTURE.md` is the entry, `docs/writing-a-driver.md` and `docs/adding-a-board.md` are guides, and driver documentation is under `docs/drivers/`. Change them together with the code they describe.
 - `docs/rfc/`: RFCs for breaking changes, with `0000-template.md` as the template.
 
 ## Code rules
@@ -27,7 +27,7 @@ These rules apply to automated agents and human contributors working in this rep
 - Drivers are safe and asynchronous: methods return futures with `Result` errors. Do not use `panic!`, `unwrap`, `expect` or slice indexing; return an error instead.
 - Hardware access goes through the framework's safe abstractions (`MmioRegion`, `Irq`), never through raw pointers or inline assembly.
 - Driver bindings use `[[match]]` entries in `driver.toml`, either a devicetree `compatible` string or bus IDs (`bus`, `vendor`, `product`, `class`). Driver quirks use `[[quirks]]` entries with `name`, `documentation`, `test` and exactly one selector, `ids` or `family`. Metadata validation lives in `tools/metadata`.
-- Kernel driver crates are optional and selected by board features `qemu-virt-aarch64` and `qemu-virt-riscv64`. Pass the matching board feature to build, clippy and boot commands.
+- Kernel driver crates are optional and selected by board features `qemu-virt-aarch64`, `qemu-virt-riscv64` and `galaxy-a30s`. Pass the matching board feature to build and clippy commands.
 - Internal interfaces and the IDL are unstable before 1.0. A breaking change needs a short RFC in `docs/rfc/` using `docs/rfc/0000-template.md`, and the commit message must mark the RFC number.
 - List any new dependency in the commit message and explain why it is needed.
 
@@ -42,20 +42,14 @@ These rules apply to automated agents and human contributors working in this rep
 
 ## Verification
 
-Before reporting a change as done, run and report the result of:
+Before reporting a change as done, run the checks under "Before a commit" in `docs/testing.md`, and the QEMU scripts that cover the change. For anything in `framework/` or `kernel/`, these are at least:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
-cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
-cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support
-cargo test --workspace --exclude spellx-kernel
-cargo build --workspace --exclude bootimg --exclude idl --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
-cargo build --workspace --exclude bootimg --exclude idl --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
-scripts/check-unsafe.sh
-scripts/check-idl.sh
-scripts/run-qemu-aarch64.sh
-scripts/run-qemu-riscv64.sh
+scripts/run-qemu-selftest.sh aarch64
+scripts/run-qemu-selftest.sh riscv64
+scripts/run-qemu-console.sh aarch64
 ```
+
+The selftest measures timing, so run it while the computer is otherwise idle and set `SELFTEST_LIGHT_LOAD=1`.
 
 Report any command that could not be run and why. Do not claim a check passed without running it.

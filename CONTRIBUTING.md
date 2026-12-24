@@ -12,53 +12,24 @@ cargo build --workspace --exclude bootimg --exclude idl --target aarch64-unknown
 cargo build --workspace --exclude bootimg --exclude idl --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
 ```
 
-Before sending a change, run:
+Before sending a change, run the checks in [`docs/testing.md`](docs/testing.md). It also explains the tests in QEMU.
 
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
-cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
-cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support
-cargo test --workspace --exclude spellx-kernel
-scripts/check-unsafe.sh
-scripts/check-wording.sh
-scripts/check-quirks.sh
-scripts/check-idl.sh
-```
-
-Boot tests build the kernel and run it in QEMU:
-
-```sh
-scripts/run-qemu-aarch64.sh
-scripts/run-qemu-aarch64-relocated.sh
-scripts/run-qemu-probe.sh
-scripts/run-qemu-riscv64.sh
-scripts/run-qemu-selftest.sh aarch64
-scripts/run-qemu-selftest.sh riscv64
-scripts/run-qemu-selftest-wx.sh aarch64
-scripts/run-qemu-selftest-wx.sh riscv64
-```
+[`docs/writing-a-driver.md`](docs/writing-a-driver.md) and [`docs/adding-a-board.md`](docs/adding-a-board.md) show the way from an empty folder to a tested driver or board.
 
 For the Galaxy A30s build and boot image, see [`docs/devices/galaxy-a30s.md`](docs/devices/galaxy-a30s.md).
 
 ## Code rules
 
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains the design behind these rules.
+
 - Only crates under `framework/` may contain `unsafe` code, and each must be allowlisted by directory prefix in `ci/unsafe-allowlist`. `scripts/check-unsafe.sh` enforces this.
 - Every source file starts with an SPDX license identifier, for example `// SPDX-License-Identifier: GPL-2.0-only`.
 - Comments explain why, not what. Do not leave commented-out code.
+- Drivers return errors. They do not use `panic!`, `unwrap`, `expect` or slice indexing.
 - Do not copy code from other kernels. Use datasheets, specifications and public documentation, and describe the source in the commit message.
 - Driver metadata uses `[[match]]` entries for devicetree compatible strings or bus IDs, and `[[quirks]]` entries with `name`, `documentation`, `test` and exactly one selector, `ids` or `family`.
 - Kernel driver crates are optional and selected by board features such as `qemu-virt-aarch64` and `qemu-virt-riscv64`.
 - Internal interfaces and the IDL are unstable before 1.0. Breaking changes need a short RFC in `docs/rfc/` from `docs/rfc/0000-template.md` and must mark the RFC number in the commit message.
-
-## Design notes
-
-- **Discovery:** SoC devices bind through the devicetree at build time. USB and PCIe will enumerate at runtime once the bus cores exist.
-- **Buses:** bus cores are their own layer under `bus/`, with separate crates for controller and device drivers and framework-owned DMA buffers.
-- **GPU:** `class/gpu/` defines the interface. Kernel GPU drivers cover memory, DMA, submission, scheduling and sync; userspace gets GPU buffers only as handles, never MMIO or DMA control.
-- **Framekernel:** one address space, with all `unsafe` and hardware primitives wrapped in typed framework objects. Everything else is safe Rust using only the objects it is given.
-
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for details.
 
 ## Commits
 

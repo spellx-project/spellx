@@ -1,0 +1,94 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+
+# Testing
+
+Everything here runs on a computer without a board. CI runs all of it for every push.
+
+## Before a commit
+
+```sh
+cargo fmt --all --check
+cargo test --workspace --exclude spellx-kernel
+cargo clippy --workspace --all-targets --exclude spellx-kernel --features framework/test-support
+cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target aarch64-unknown-none --features spellx-kernel/qemu-virt-aarch64
+cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target aarch64-unknown-none --features spellx-kernel/galaxy-a30s
+cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
+```
+
+Four scripts check rules that the compiler does not know:
+
+| Script | Rule |
+|---|---|
+| `scripts/check-unsafe.sh` | `unsafe` only in the directories of `ci/unsafe-allowlist` |
+| `scripts/check-quirks.sh` | every quirk names a test that exists |
+| `scripts/check-idl.sh` | the generated interface code matches `idl/` |
+| `scripts/check-wording.sh` | no internal planning words in the history and the files |
+
+## In QEMU
+
+You need `qemu-system-aarch64`, `qemu-system-riscv64` and `dtc`. Each script builds the
+kernel, starts it, checks what it prints and returns an error if a line is missing.
+
+| Script | What it shows |
+|---|---|
+| `run-qemu-aarch64.sh`, `run-qemu-riscv64.sh` | the kernel boots with four CPUs |
+| `run-qemu-aarch64-relocated.sh` | it boots at another address than the linked one |
+| `run-qemu-selftest.sh <arch>` | the tests inside the kernel, see below |
+| `run-qemu-selftest-wx.sh <arch>` | a write to kernel code is a reported fault |
+| `run-qemu-console.sh <arch>` | `/init` starts the console shell, and it reacts to keys |
+| `run-qemu-a30s-topology.sh` | the selftest with six small and two large CPUs |
+| `run-qemu-probe.sh` | the boot probe image and its restart |
+
+`<arch>` is `aarch64` or `riscv64`.
+
+| Variable | Effect |
+|---|---|
+| `QEMU_TIMEOUT` | seconds before a run counts as stuck |
+| `SELFTEST_LIGHT_LOAD=1` | keeps only one CPU busy during the timer test |
+| `SELFTEST_CPU` | another CPU model of QEMU, for example `cortex-a76` |
+| `SELFTEST_PROFILE=release` | an optimised kernel |
+
+## The selftest
+
+The feature `selftest` adds tests to the kernel that need a running machine: CPU start,
+interrupts, timers, stacks, memory for devices, kernel tasks, the scheduler, and programs
+that use every system call, crash, take all memory or call the kernel with random
+arguments. Each test prints one line, and the last line is the verdict:
+
+```
+selftest: channel ping across cpus pass=true
+SELFTEST PASS
+```
+
+Search the output for `pass=false` to find what failed. If the output just stops, the test
+after the last line hangs. The same image runs on a phone, see
+[Galaxy A30s](devices/galaxy-a30s.md).
+
+The timer test compares 300 interrupts with the clock. It fails when the computer is so
+busy that QEMU does not get its share, and so it runs up to three times.
+
+### Latency
+
+The lines that start with `latency:` are measurements, not tests:
+
+| Value | Meaning |
+|---|---|
+| `process_us` | starting a program, giving the CPU away five times and exiting |
+| `syscall_ns` | the shortest system call |
+| `message_ns` | sending a message to a program on the same CPU that waits for it |
+| `message_other_cpu_ns` | the same between two CPUs |
+| `wake_ns` | from waking an urgent task to its first instruction on a sleeping CPU |
+| `wake_busy_ns` | the same on a CPU that runs a normal task |
+| `timer_late_ns` | how late a sleep of one millisecond ends |
+
+The last three are the median and the worst of 101 samples. Compare only optimised builds
+from the same computer. QEMU translates code and has no real caches, so its numbers say
+nothing about a phone.
+
+## Writing a test
+
+- Logic without hardware belongs in a host test next to the code. `framework::testing` has
+  fake registers, interrupts and DMA memory for drivers.
+- Behaviour that needs a CPU, a page table or a program belongs in the selftest. Add a line
+  that ends with `pass=true` and require it in `scripts/run-qemu-selftest.sh`.
+- A fixed error gets a test that fails without the fix.

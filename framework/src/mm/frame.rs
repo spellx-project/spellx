@@ -499,8 +499,13 @@ impl<'a> SharedBytes<'a> {
     }
 }
 
-/// A contiguous run of frames owned by a safe wrapper. The frames are
-/// returned to the global allocator on drop.
+/// Frames that programs cannot take, 4 MiB. The kernel heap panics when it runs
+/// dry, so a program that asks for everything must be refused before that.
+pub const KERNEL_RESERVE: usize = 1024;
+
+/// A contiguous run of frames for the memory of programs, owned by a safe
+/// wrapper. The frames are returned to the global allocator on drop. Allocation
+/// fails while it would leave less than `KERNEL_RESERVE` for the kernel.
 pub struct FrameSpan {
     base: usize,
     pages: usize,
@@ -508,7 +513,7 @@ pub struct FrameSpan {
 
 impl FrameSpan {
     pub fn allocate(pages: usize) -> Option<Self> {
-        if pages == 0 {
+        if pages == 0 || GLOBAL.stats().free < pages.checked_add(KERNEL_RESERVE)? {
             return None;
         }
         let range = GLOBAL.allocate_contiguous(pages)?;

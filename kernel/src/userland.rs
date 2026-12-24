@@ -1889,6 +1889,24 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         enqueue_on_cpu(cpu, process_key, &process);
         return DispatchOutcome::Leave;
     }
+    // Each of these calls takes kernel memory that stays in use. Refusing them
+    // while half of the reserve is left keeps the calls that already run, and the
+    // ones that give memory back, away from an empty heap.
+    let grows = matches!(
+        number,
+        SYSCALL_CHANNEL_CREATE
+            | SYSCALL_CHANNEL_WRITE
+            | SYSCALL_MEMORY_CREATE
+            | SYSCALL_MEMORY_MAP
+            | SYSCALL_RING_ENTER
+            | SYSCALL_EVENT_CREATE
+            | SYSCALL_SPAWN
+            | SYSCALL_INITRAMFS_OPEN
+    );
+    if grows && framework::mm::frame::GLOBAL.stats().free < framework::mm::frame::KERNEL_RESERVE / 2
+    {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
+    }
     match number {
         SYSCALL_CHANNEL_CREATE => syscall_channel_create(&process),
         SYSCALL_CHANNEL_WRITE => syscall_channel_write(&process, frame, args),
@@ -4048,6 +4066,22 @@ pub fn run_ping_scenario(child_image: &'static [u8]) -> bool {
 /// Runs a program that calls the kernel with bad and random arguments.
 pub fn run_abuse_scenario(child_image: &'static [u8]) -> bool {
     let Ok(slot) = spawn_kernel_process(child_image, 12, true) else {
+        return false;
+    };
+    let _ = wait_for_process_key(cpu::current_id(), slot);
+    let pass = get_process(slot).is_some_and(|process| {
+        let state = process.state.lock();
+        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
+    });
+    flush_log_pending();
+    reap_pinned();
+    pass
+}
+
+/// Runs a program that takes all memory the kernel is willing to give.
+#[cfg(feature = "selftest")]
+pub fn run_exhaust_scenario(child_image: &'static [u8]) -> bool {
+    let Ok(slot) = spawn_kernel_process(child_image, 13, true) else {
         return false;
     };
     let _ = wait_for_process_key(cpu::current_id(), slot);

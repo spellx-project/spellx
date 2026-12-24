@@ -171,7 +171,12 @@ Details:
 - `handle_duplicate` succeeds only when `rights` is a subset of the source
   handle's rights and of the object type's allowed rights. A zero mask is
   rejected with `ERR_ACCESS_DENIED`.
-- `memory_create` accepts sizes from 1 byte to 1 MiB and allocates zeroed
+- Programs cannot take the last 4 MiB of memory. `memory_create` and `spawn` fail
+  with `ERR_NO_MEMORY` before that, and when half of this reserve is used, so does
+  every call that makes the kernel keep more memory: `channel_create`,
+  `channel_write`, `event_create`, `memory_map`, `ring_enter` and
+  `initramfs_open`. Calls that read, wait or close keep working.
+- `memory_create` accepts sizes from 1 byte to 16 MiB and allocates zeroed
   frames. `memory_map` maps the whole MemoryObject at the next user mapping
   address and returns that address. The mapping is read-write when the handle has
   READ and WRITE and read-only when it has READ alone. It never has execute
@@ -179,9 +184,8 @@ Details:
 - `memory_unmap` takes the address that `memory_map` returned and removes the
   whole mapping. Before it returns, every online CPU has dropped its cached
   translations, so no other CPU can still reach the memory through this address
-  space. If a CPU does not answer within one second, the kernel logs it and keeps
-  the frames allocated instead of reusing them. Mapping addresses are not reused
-  while the process runs.
+  space. If a CPU does not answer within one second, the call returns
+  and the kernel keeps the memory allocated until that CPU has answered.
 - `initramfs_open` looks up a file in the initramfs. A leading `/` or `./` is
   ignored, and a path with a `..` component is not found. The returned handle has
   READ and EXECUTE and can be passed to `spawn` as the image.

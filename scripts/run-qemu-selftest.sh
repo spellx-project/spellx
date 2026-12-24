@@ -144,6 +144,7 @@ for expected in \
     "selftest: user vector registers pass=true" \
     "selftest: malformed system calls pass=true" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \
+    "selftest: memory exhaustion pass=true" \
     "selftest: damaged programs pass=true" \
     "selftest: user preemption pass=true" \
     "selftest: placement " \

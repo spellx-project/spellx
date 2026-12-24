@@ -1,26 +1,60 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-use alloc::rc::Rc;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 use crate::dma::Dma;
 use crate::irq::Irq;
 use crate::mmio::MmioRegion;
+use crate::spin::SpinLock;
+
+type WriteHook = Box<dyn FnMut(usize, u32) + Send>;
+
+/// The registers behind a fake region.
+pub(crate) struct FakeRegisters {
+    pub(crate) bytes: SpinLock<Vec<u8>>,
+    on_write: SpinLock<Option<WriteHook>>,
+}
+
+impl FakeRegisters {
+    pub(crate) fn new(len: usize) -> Self {
+        Self {
+            bytes: SpinLock::new(vec![0u8; len]),
+            on_write: SpinLock::new(None),
+        }
+    }
+
+    /// Tells the test about a write. The hook is taken out meanwhile, so that it may
+    /// itself use the driver.
+    pub(crate) fn written(&self, offset: usize, value: u32) {
+        let hook = self.on_write.lock().take();
+        if let Some(mut hook) = hook {
+            hook(offset, value);
+            self.on_write.lock().get_or_insert(hook);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct FakeMmio {
-    memory: Rc<RefCell<Vec<u8>>>,
+    memory: Arc<FakeRegisters>,
 }
 
 impl FakeMmio {
+    /// Calls `hook` with the offset and the value after every 32-bit write of the
+    /// driver. A test plays the device with it.
+    pub fn on_write(&self, hook: impl FnMut(usize, u32) + Send + 'static) {
+        *self.memory.on_write.lock() = Some(Box::new(hook));
+    }
+
     pub fn read_u8(&self, offset: usize) -> Option<u8> {
-        self.memory.borrow().get(offset).copied()
+        self.memory.bytes.lock().get(offset).copied()
     }
 
     pub fn write_u8(&self, offset: usize, value: u8) -> bool {
-        match self.memory.borrow_mut().get_mut(offset) {
+        match self.memory.bytes.lock().get_mut(offset) {
             Some(byte) => {
                 *byte = value;
                 true
@@ -31,7 +65,7 @@ impl FakeMmio {
 
     pub fn read_u32(&self, offset: usize) -> Option<u32> {
         let end = offset.checked_add(4)?;
-        let memory = self.memory.borrow();
+        let memory = self.memory.bytes.lock();
         let bytes = memory.get(offset..end)?;
         let array: [u8; 4] = bytes.try_into().ok()?;
         Some(u32::from_le_bytes(array))
@@ -41,7 +75,7 @@ impl FakeMmio {
         let Some(end) = offset.checked_add(4) else {
             return false;
         };
-        let mut memory = self.memory.borrow_mut();
+        let mut memory = self.memory.bytes.lock();
         match memory.get_mut(offset..end) {
             Some(bytes) => {
                 bytes.copy_from_slice(&value.to_le_bytes());
@@ -53,8 +87,8 @@ impl FakeMmio {
 }
 
 pub fn fake_mmio(len: usize) -> (MmioRegion, FakeMmio) {
-    let memory = Rc::new(RefCell::new(vec![0u8; len]));
-    let region = MmioRegion::from_memory(0, len, Rc::clone(&memory));
+    let memory = Arc::new(FakeRegisters::new(len));
+    let region = MmioRegion::from_memory(0, len, Arc::clone(&memory));
     (region, FakeMmio { memory })
 }
 
@@ -90,4 +124,9 @@ pub fn device_write(address: u64, input: &[u8]) -> bool {
 
 pub fn fake_irq(number: u32) -> Irq {
     Irq::new(number)
+}
+
+/// Plays the interrupt controller: the next or current wait for this line ends.
+pub fn raise_irq(number: u32) {
+    crate::irq::wake_irq(number);
 }

@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #[cfg(any(test, feature = "test-support"))]
-use alloc::rc::Rc;
-#[cfg(any(test, feature = "test-support"))]
-use alloc::vec;
-#[cfg(any(test, feature = "test-support"))]
-use alloc::vec::Vec;
-#[cfg(any(test, feature = "test-support"))]
-use core::cell::RefCell;
+use alloc::sync::Arc;
 use core::fmt;
+
+#[cfg(any(test, feature = "test-support"))]
+use crate::testing::FakeRegisters;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmioError {
@@ -37,7 +34,7 @@ pub struct MmioRegion {
     #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     kind: RegionKind,
     #[cfg(any(test, feature = "test-support"))]
-    memory: Rc<RefCell<Vec<u8>>>,
+    memory: Arc<FakeRegisters>,
 }
 
 impl MmioRegion {
@@ -48,7 +45,7 @@ impl MmioRegion {
                 base,
                 len,
                 RegionKind::Device,
-                Rc::new(RefCell::new(vec![0u8; len])),
+                Arc::new(FakeRegisters::new(len)),
             )
         }
         #[cfg(not(any(test, feature = "test-support")))]
@@ -68,7 +65,7 @@ impl MmioRegion {
                 base,
                 len,
                 RegionKind::Memory,
-                Rc::new(RefCell::new(vec![0u8; len])),
+                Arc::new(FakeRegisters::new(len)),
             )
         }
         #[cfg(not(any(test, feature = "test-support")))]
@@ -82,7 +79,7 @@ impl MmioRegion {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_memory(base: usize, len: usize, memory: Rc<RefCell<Vec<u8>>>) -> Self {
+    pub(crate) fn from_memory(base: usize, len: usize, memory: Arc<FakeRegisters>) -> Self {
         Self::from_memory_kind(base, len, RegionKind::Device, memory)
     }
 
@@ -91,7 +88,7 @@ impl MmioRegion {
         base: usize,
         len: usize,
         kind: RegionKind,
-        memory: Rc<RefCell<Vec<u8>>>,
+        memory: Arc<FakeRegisters>,
     ) -> Self {
         Self {
             base,
@@ -122,7 +119,7 @@ impl MmioRegion {
         self.check_access(offset, 1, 1)?;
         #[cfg(any(test, feature = "test-support"))]
         {
-            let memory = self.memory.borrow();
+            let memory = self.memory.bytes.lock();
             memory.get(offset).copied().ok_or(MmioError::OutOfBounds)
         }
         #[cfg(not(any(test, feature = "test-support")))]
@@ -140,7 +137,7 @@ impl MmioRegion {
         self.check_access(offset, 1, 1)?;
         #[cfg(any(test, feature = "test-support"))]
         {
-            let mut memory = self.memory.borrow_mut();
+            let mut memory = self.memory.bytes.lock();
             let byte = memory.get_mut(offset).ok_or(MmioError::OutOfBounds)?;
             *byte = value;
             Ok(())
@@ -161,7 +158,7 @@ impl MmioRegion {
         #[cfg(any(test, feature = "test-support"))]
         {
             let end = offset.checked_add(4).ok_or(MmioError::OutOfBounds)?;
-            let memory = self.memory.borrow();
+            let memory = self.memory.bytes.lock();
             let bytes = memory.get(offset..end).ok_or(MmioError::OutOfBounds)?;
             let array: [u8; 4] = bytes.try_into().map_err(|_| MmioError::OutOfBounds)?;
             Ok(u32::from_le_bytes(array))
@@ -183,9 +180,11 @@ impl MmioRegion {
         #[cfg(any(test, feature = "test-support"))]
         {
             let end = offset.checked_add(4).ok_or(MmioError::OutOfBounds)?;
-            let mut memory = self.memory.borrow_mut();
+            let mut memory = self.memory.bytes.lock();
             let bytes = memory.get_mut(offset..end).ok_or(MmioError::OutOfBounds)?;
             bytes.copy_from_slice(&value.to_le_bytes());
+            drop(memory);
+            self.memory.written(offset, value);
             Ok(())
         }
         #[cfg(not(any(test, feature = "test-support")))]
@@ -210,7 +209,7 @@ impl MmioRegion {
             let end = offset
                 .checked_add(bytes.len())
                 .ok_or(MmioError::OutOfBounds)?;
-            let memory = self.memory.borrow();
+            let memory = self.memory.bytes.lock();
             let source = memory.get(offset..end).ok_or(MmioError::OutOfBounds)?;
             bytes.copy_from_slice(source);
             Ok(())
@@ -259,7 +258,7 @@ impl MmioRegion {
             .ok_or(MmioError::OutOfBounds)?;
         #[cfg(any(test, feature = "test-support"))]
         {
-            let mut memory = self.memory.borrow_mut();
+            let mut memory = self.memory.bytes.lock();
             let target = memory.get_mut(offset..end).ok_or(MmioError::OutOfBounds)?;
             target.copy_from_slice(bytes);
             Ok(())

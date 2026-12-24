@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Runs one future per CPU to completion and queues work for the scheduler.
+//! Runs one future to completion while the CPU waits for it. Work that others must
+//! not wait for belongs in a task, see `task`.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -8,78 +9,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use crate::cpu;
-use crate::spin::IrqSpinLock;
-
-const RUN_QUEUE_CAPACITY: usize = 64;
-
-struct RunQueueState {
-    entries: [usize; RUN_QUEUE_CAPACITY],
-    head: usize,
-    tail: usize,
-    len: usize,
-}
-
-impl RunQueueState {
-    const fn new() -> Self {
-        Self {
-            entries: [0; RUN_QUEUE_CAPACITY],
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
-    }
-}
-
-pub struct RunQueue {
-    state: IrqSpinLock<RunQueueState>,
-}
-
-impl RunQueue {
-    pub const fn new() -> Self {
-        Self {
-            state: IrqSpinLock::new(RunQueueState::new()),
-        }
-    }
-
-    pub fn push(&self, task: usize) -> bool {
-        let mut state = self.state.lock();
-        if state.len >= RUN_QUEUE_CAPACITY {
-            return false;
-        }
-        let tail = state.tail;
-        if let Some(slot) = state.entries.get_mut(tail) {
-            *slot = task;
-        }
-        state.tail = (state.tail + 1) % RUN_QUEUE_CAPACITY;
-        state.len += 1;
-        true
-    }
-
-    pub fn pop(&self) -> Option<usize> {
-        let mut state = self.state.lock();
-        if state.len == 0 {
-            return None;
-        }
-        let value = state.entries.get(state.head).copied();
-        state.head = (state.head + 1) % RUN_QUEUE_CAPACITY;
-        state.len -= 1;
-        value
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.state.lock().len == 0
-    }
-
-    pub fn len(&self) -> usize {
-        self.state.lock().len
-    }
-}
-
-impl Default for RunQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// Set when a task that a CPU waits for in `block_on` may make progress.
 static WOKEN: [AtomicBool; cpu::MAX_CPUS] = [const { AtomicBool::new(false) }; cpu::MAX_CPUS];

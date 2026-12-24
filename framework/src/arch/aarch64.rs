@@ -295,6 +295,18 @@ pub fn enable_pan() -> bool {
     true
 }
 
+/// The state that continues EL1 code on its own stack with interrupts masked.
+pub fn kernel_state() -> usize {
+    // EL1 with SP_EL1, with debug exceptions, SError, IRQ and FIQ masked.
+    const EL1H_MASKED: usize = 0x3c5;
+    const PAN: usize = 1 << 22;
+    if has_pan() {
+        EL1H_MASKED | PAN
+    } else {
+        EL1H_MASKED
+    }
+}
+
 const SCTLR_UMA: u64 = 1 << 9;
 
 /// Keeps programs away from the interrupt mask, the timers and the performance

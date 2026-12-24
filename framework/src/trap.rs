@@ -118,6 +118,18 @@ impl TrapFrame {
         }
     }
 
+    /// Starts `entry(argument)` in the kernel on the stack that ends at `stack`, on
+    /// this CPU.
+    pub(crate) fn kernel(entry: usize, stack: usize, argument: usize) -> Self {
+        let mut frame = Self::user(entry, stack, argument, 0);
+        frame.pstate = kernel_state();
+        #[cfg(target_arch = "riscv64")]
+        if let Some(slot) = frame.regs.get_mut(4) {
+            *slot = crate::cpu::per_cpu_pointer(crate::cpu::current_id()).unwrap_or(0);
+        }
+        frame
+    }
+
     pub fn pc(&self) -> usize {
         self.pc
     }
@@ -192,6 +204,23 @@ impl TrapFrame {
         {
             self.pstate & (1 << 8) == 0
         }
+    }
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+/// The processor state that continues kernel code with interrupts masked.
+pub(crate) fn kernel_state() -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::kernel_state()
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SPP selects S-mode. SRET copies SPIE to SIE.
+        (riscv64::read_sstatus() as usize | (1 << 8)) & !((1 << 5) | (1 << 1))
     }
 }
 
@@ -320,13 +349,14 @@ extern "C" {
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[unsafe(no_mangle)]
 extern "C" fn spellx_exception_entry(frame: *mut TrapFrame, kind: usize) {
-    if kind == 1 {
-        crate::irq::dispatch();
-        return;
-    }
     // SAFETY: the assembly vector routine passes a valid frame pointer into
     // the dedicated exception stack.
     let frame = unsafe { &mut *frame };
+    if kind == 1 {
+        crate::irq::dispatch();
+        crate::thread::after_interrupt(frame);
+        return;
+    }
     if kind == 4 {
         crate::irq::dispatch();
         if frame.is_user() {
@@ -382,6 +412,8 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
         }
         if frame.is_user() {
             dispatch_user_trap(frame, UserEvent::Interrupt);
+        } else {
+            crate::thread::after_interrupt(frame);
         }
         return;
     }

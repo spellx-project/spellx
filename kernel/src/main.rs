@@ -35,6 +35,7 @@ use framework::timer::Timer;
 use serial::Serial;
 
 mod elf;
+mod tasks;
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 mod userland;
 
@@ -736,6 +737,15 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     ));
     let damaged = userland::run_damaged_program_scenario(user_images::INIT_IMAGE);
     print_args(format_args!("selftest: damaged programs pass={damaged}\n"));
+    let kernel_tasks = tasks::selftest();
+    print_args(format_args!(
+        "selftest: kernel tasks finished={} interrupted={} urgent_us={} program_us={} pass={}\n",
+        kernel_tasks.finished,
+        kernel_tasks.interrupted,
+        kernel_tasks.urgent_us,
+        kernel_tasks.program_us,
+        kernel_tasks.pass
+    ));
     let registers = userland::run_register_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!("selftest: user registers pass={registers}\n"));
     let user_preempt_ok = userland::run_preempt_scenario(user_images::CHILD_IMAGE);
@@ -830,6 +840,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && user_fault_ok
         && user_preempt_ok
         && registers
+        && kernel_tasks.pass
         && abuse
         && exhausted
         && damaged
@@ -1040,6 +1051,7 @@ fn kmain(context: framework::BootContext) -> ! {
             framework::timer::init_cpu();
             userland::init_trap_handler();
             framework::smp::set_secondary_hook(userland::secondary_loop);
+            userland::start_tasks();
             arch::enable_interrupts();
             let smp_result = framework::smp::start_all();
             #[cfg(not(feature = "selftest"))]

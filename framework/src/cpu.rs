@@ -103,14 +103,16 @@ pub struct CpuReport {
 
 /// Per-CPU state addressed directly by TPIDR_EL1 on AArch64 and tp on RV64.
 ///
-/// The first two fields are fixed offsets used by the assembly entry paths:
-/// offset 0 is the exception stack top and offset 8 is the kernel context
-/// stack pointer saved by user entry.
+/// The assembly entry paths use the first four fields: the top of the exception
+/// stack, the stack pointer that `spellx_return_to_kernel` goes back to, and two
+/// places for registers during a trap.
 #[repr(C, align(16))]
 pub struct PerCpu {
     exception_stack_top: AtomicUsize,
     kernel_context_sp: AtomicUsize,
     trap_scratch: AtomicUsize,
+    trap_sp: AtomicUsize,
+    locks: AtomicUsize,
     kernel_stack_top: AtomicUsize,
     id: AtomicUsize,
     hardware_id: AtomicUsize,
@@ -121,12 +123,21 @@ pub struct PerCpu {
     online: AtomicBool,
 }
 
+const _: () = {
+    assert!(core::mem::offset_of!(PerCpu, exception_stack_top) == 0);
+    assert!(core::mem::offset_of!(PerCpu, kernel_context_sp) == 8);
+    assert!(core::mem::offset_of!(PerCpu, trap_scratch) == 16);
+    assert!(core::mem::offset_of!(PerCpu, trap_sp) == 24);
+};
+
 impl PerCpu {
     const fn new() -> Self {
         Self {
             exception_stack_top: AtomicUsize::new(0),
             kernel_context_sp: AtomicUsize::new(0),
             trap_scratch: AtomicUsize::new(0),
+            trap_sp: AtomicUsize::new(0),
+            locks: AtomicUsize::new(0),
             kernel_stack_top: AtomicUsize::new(0),
             id: AtomicUsize::new(0),
             hardware_id: AtomicUsize::new(usize::MAX),
@@ -399,16 +410,30 @@ pub fn online_count() -> usize {
     (0..count()).filter(|id| is_online(*id)).count()
 }
 
-pub fn note_trap_scratch(id: usize, value: usize) {
-    if let Some(cpu) = entry(id) {
-        cpu.trap_scratch.store(value, Ordering::Release);
+/// Counts a spin lock that this CPU holds or waits for. Interrupt handlers release
+/// every lock they take, so a plain load and store are enough.
+pub(crate) fn lock_taken() {
+    #[cfg(target_os = "none")]
+    if let Some(cpu) = entry(current_id()) {
+        cpu.locks
+            .store(cpu.locks.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
 }
 
-pub fn trap_scratch(id: usize) -> usize {
-    entry(id)
-        .map(|cpu| cpu.trap_scratch.load(Ordering::Acquire))
-        .unwrap_or(0)
+pub(crate) fn lock_released() {
+    #[cfg(target_os = "none")]
+    if let Some(cpu) = entry(current_id()) {
+        cpu.locks.store(
+            cpu.locks.load(Ordering::Relaxed).wrapping_sub(1),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Whether this CPU holds or waits for a spin lock.
+#[cfg(target_os = "none")]
+pub(crate) fn holds_lock() -> bool {
+    entry(current_id()).is_none_or(|cpu| cpu.locks.load(Ordering::Relaxed) != 0)
 }
 
 pub fn note_ipi_wake(id: usize) {

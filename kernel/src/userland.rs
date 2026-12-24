@@ -16,12 +16,14 @@ use framework::mm::paging::{Mapping, PAGE_SIZE};
 use framework::mm::{FrameSpan, SharedBytes};
 use framework::slab::{Slab, SlabKey};
 use framework::spin::SpinLock;
+use framework::task::Priority;
 use framework::timer::{self, Timer};
 use framework::trap::{self, TrapFrame, UserAction, UserEvent};
 use framework::user::{self, UserSpace};
 use framework::user_abi::*;
 
 use crate::elf::{self, ElfError};
+use crate::tasks;
 
 const PROCESS_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const THREAD_ALLOWED_RIGHTS: u32 = RIGHT_WAIT | RIGHT_DUPLICATE | RIGHT_TRANSFER;
@@ -436,6 +438,8 @@ struct CpuScheduler {
     current: SpinLock<Option<SlabKey>>,
     idle: AtomicBool,
     preempt: AtomicBool,
+    /// Whether normal kernel tasks run before the next program.
+    tasks_first: AtomicBool,
 }
 
 impl CpuScheduler {
@@ -445,6 +449,7 @@ impl CpuScheduler {
             current: SpinLock::new(None),
             idle: AtomicBool::new(true),
             preempt: AtomicBool::new(false),
+            tasks_first: AtomicBool::new(false),
         }
     }
 }
@@ -1778,30 +1783,26 @@ fn user_trap_handler(frame: &mut TrapFrame, event: UserEvent) -> UserAction {
             }
             UserAction::Leave
         }
-        UserEvent::Interrupt => {
-            if cpu_scheduler(cpu)
-                .is_some_and(|scheduler| scheduler.preempt.swap(false, Ordering::AcqRel))
-            {
-                reschedule_current(cpu, frame, true);
-                UserAction::Leave
-            } else {
-                UserAction::Resume
-            }
-        }
+        UserEvent::Interrupt => continue_or_leave(cpu, frame),
         UserEvent::Syscall => match dispatch_syscall(cpu, frame) {
             DispatchOutcome::Return(result) => {
                 frame.set_result(result.value as usize, result.extra as usize);
-                if cpu_scheduler(cpu)
-                    .is_some_and(|scheduler| scheduler.preempt.swap(false, Ordering::AcqRel))
-                {
-                    reschedule_current(cpu, frame, true);
-                    UserAction::Leave
-                } else {
-                    UserAction::Resume
-                }
+                continue_or_leave(cpu, frame)
             }
             DispatchOutcome::Block | DispatchOutcome::Leave => UserAction::Leave,
         },
+    }
+}
+
+/// Lets the program go on unless its time slice is over or an urgent task waits.
+fn continue_or_leave(cpu: usize, frame: &TrapFrame) -> UserAction {
+    let slice_over =
+        cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.preempt.swap(false, Ordering::AcqRel));
+    if slice_over || framework::task::ready(cpu, Priority::Urgent) {
+        reschedule_current(cpu, frame, slice_over);
+        UserAction::Leave
+    } else {
+        UserAction::Resume
     }
 }
 
@@ -3197,6 +3198,54 @@ fn pop_runnable(cpu: usize) -> Option<SlabKey> {
     }
 }
 
+/// Runs the most urgent work of this CPU for at most one time slice. Returns false
+/// when there is none.
+fn run_next(cpu: usize) -> bool {
+    let Some(scheduler) = cpu_scheduler(cpu) else {
+        return false;
+    };
+    if tasks::runnable(cpu, Priority::Urgent) {
+        tasks::run(cpu, Priority::Urgent);
+        return true;
+    }
+    let tasks_first = scheduler.tasks_first.fetch_xor(true, Ordering::Relaxed);
+    if tasks_first && run_normal_tasks(cpu, scheduler) {
+        return true;
+    }
+    if let Some(next) = pop_runnable(cpu) {
+        run_process(cpu, next);
+        return true;
+    }
+    run_normal_tasks(cpu, scheduler)
+}
+
+fn run_normal_tasks(cpu: usize, scheduler: &CpuScheduler) -> bool {
+    if !tasks::runnable(cpu, Priority::Normal) {
+        return false;
+    }
+    start_slice(cpu, scheduler);
+    tasks::run(cpu, Priority::Normal);
+    timer::set_tick_deadline(cpu, None);
+    true
+}
+
+/// Whether the running work has used up its time slice.
+pub fn slice_expired(cpu: usize) -> bool {
+    cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.preempt.load(Ordering::Acquire))
+}
+
+fn start_slice(cpu: usize, scheduler: &CpuScheduler) {
+    scheduler.idle.store(false, Ordering::Release);
+    scheduler.preempt.store(false, Ordering::Release);
+    let frequency = Timer::frequency_hz();
+    if frequency > 0 {
+        let ticks =
+            timer::duration_to_ticks(frequency, Duration::from_millis(policy::SLICE_MS)).max(1);
+        let deadline = framework::arch::timer_counter().saturating_add(ticks);
+        timer::set_tick_deadline(cpu, Some(deadline));
+    }
+}
+
 fn run_process(cpu: usize, key: SlabKey) {
     let Some(scheduler) = cpu_scheduler(cpu) else {
         return;
@@ -3224,20 +3273,15 @@ fn run_process(cpu: usize, key: SlabKey) {
         (root, frame)
     };
     *scheduler.current.lock() = Some(key);
-    scheduler.idle.store(false, Ordering::Release);
-    scheduler.preempt.store(false, Ordering::Release);
-    let frequency = Timer::frequency_hz();
-    if frequency > 0 {
-        let ticks =
-            timer::duration_to_ticks(frequency, Duration::from_millis(policy::SLICE_MS)).max(1);
-        let deadline = framework::arch::timer_counter().saturating_add(ticks);
-        timer::set_tick_deadline(cpu, Some(deadline));
-    }
+    start_slice(cpu, scheduler);
     framework::arch::enable_interrupts();
     let _ = user::enter_user(root, &frame);
     #[cfg(feature = "selftest")]
-    PROTECTION_CHECKS[usize::from(framework::mm::kernel::cpu_protections_active())]
-        .fetch_or(1 << cpu, Ordering::AcqRel);
+    if let Some(cpus) =
+        PROTECTION_CHECKS.get(usize::from(framework::mm::kernel::cpu_protections_active()))
+    {
+        cpus.fetch_or(1 << cpu, Ordering::AcqRel);
+    }
     timer::set_tick_deadline(cpu, None);
     let _ = scheduler.current.lock().take();
     let _ = process;
@@ -3254,7 +3298,9 @@ fn idle_cpu(cpu: usize, epoch: u64, deadline: Option<u64>) {
     timer::set_tick_deadline(cpu, deadline);
     scheduler.idle.store(true, Ordering::Release);
     sleep_wake_fence();
-    if scheduler.queue.lock().is_empty() && wake_epoch() == epoch {
+    let tasks_waiting =
+        tasks::runnable(cpu, Priority::Urgent) || tasks::runnable(cpu, Priority::Normal);
+    if !tasks_waiting && scheduler.queue.lock().is_empty() && wake_epoch() == epoch {
         if deadline.is_none() && !Timer::cpu_programmed(cpu) {
             TICKLESS_IDLE_COUNT.fetch_add(1, Ordering::AcqRel);
         }
@@ -3277,8 +3323,7 @@ fn wait_for_process_key(cpu: usize, key: SlabKey) -> bool {
         } else {
             return false;
         }
-        if let Some(next) = pop_runnable(cpu) {
-            run_process(cpu, next);
+        if run_next(cpu) {
             continue;
         }
         cleanup_dead_processes();
@@ -3293,11 +3338,33 @@ fn wait_for_process_key(cpu: usize, key: SlabKey) -> bool {
     }
 }
 
+/// Runs this CPU like any other until `done` returns true or `limit` has passed.
+#[cfg(feature = "selftest")]
+pub fn run_until(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let cpu = cpu::current_id();
+    let frequency = Timer::frequency_hz();
+    let start = framework::arch::timer_counter();
+    let limit = timer::duration_to_ticks(frequency, limit);
+    let poll = timer::duration_to_ticks(frequency, Duration::from_millis(1));
+    loop {
+        let epoch = wake_epoch();
+        if done() {
+            return true;
+        }
+        let now = framework::arch::timer_counter();
+        if now.wrapping_sub(start) > limit {
+            return false;
+        }
+        if !run_next(cpu) {
+            idle_cpu(cpu, epoch, Some(now.saturating_add(poll)));
+        }
+    }
+}
+
 fn secondary_loop_inner(cpu: usize) {
     loop {
         let epoch = wake_epoch();
-        if let Some(next) = pop_runnable(cpu) {
-            run_process(cpu, next);
+        if run_next(cpu) {
             continue;
         }
         cleanup_dead_processes();
@@ -3318,7 +3385,10 @@ fn secondary_loop_inner(cpu: usize) {
                         .wrapping_add(1);
                 }
                 core::hint::black_box(accumulator);
-                if !cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.queue.lock().is_empty()) {
+                if tasks::runnable(cpu, Priority::Urgent)
+                    || !cpu_scheduler(cpu)
+                        .is_some_and(|scheduler| scheduler.queue.lock().is_empty())
+                {
                     break;
                 }
             }
@@ -3330,9 +3400,17 @@ fn secondary_loop_inner(cpu: usize) {
 }
 
 pub fn secondary_loop(cpu: usize) -> ! {
+    start_tasks();
     secondary_loop_inner(cpu);
     loop {
         framework::arch::wait_for_interrupt();
+    }
+}
+
+/// Creates the task threads of this CPU. Without them the CPU still runs programs.
+pub fn start_tasks() {
+    if !tasks::init_cpu() {
+        framework::console::write(b"tasks: no memory for the kernel threads\n");
     }
 }
 
@@ -3615,8 +3693,7 @@ pub fn serve_init(
         if dead {
             break;
         }
-        if let Some(next) = pop_runnable(cpu) {
-            run_process(cpu, next);
+        if run_next(cpu) {
             flush_log_pending();
             continue;
         }
@@ -4181,6 +4258,20 @@ fn spawn_pinned_on_cpu(image: &'static [u8], arg: u64, target_cpu: usize) -> Res
     };
     start_created_process(process.slot, &created, Some(target_cpu));
     Ok(process.slot)
+}
+
+/// Runs a short program on `cpu` that gives the CPU away a few times.
+pub fn run_yielding_program(child_image: &'static [u8], cpu: usize) -> bool {
+    let Ok(key) = spawn_pinned_on_cpu(child_image, 14, cpu) else {
+        return false;
+    };
+    let _ = wait_for_process_key(cpu::current_id(), key);
+    let ok = get_process(key).is_some_and(|process| {
+        let state = process.state.lock();
+        state.exit_code == EXIT_NORMAL && !state.faulted
+    });
+    reap_pinned();
+    ok
 }
 
 pub fn run_preempt_scenario(child_image: &'static [u8]) -> bool {

@@ -40,8 +40,14 @@ pub mod slab;
 pub mod smp;
 pub mod spin;
 pub mod stack;
+pub mod task;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub mod thread;
 pub mod timer;
 pub mod trap;
 #[cfg(all(

@@ -24,6 +24,8 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        // A kernel thread must not lose the CPU from here until the release.
+        crate::cpu::lock_taken();
         loop {
             if self
                 .locked
@@ -42,13 +44,19 @@ impl<T> SpinLock<T> {
     }
 
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
-        self.locked
+        crate::cpu::lock_taken();
+        if self
+            .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| SpinLockGuard {
-                lock: self,
-                _not_send: PhantomData,
-            })
+            .is_err()
+        {
+            crate::cpu::lock_released();
+            return None;
+        }
+        Some(SpinLockGuard {
+            lock: self,
+            _not_send: PhantomData,
+        })
     }
 }
 
@@ -82,6 +90,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        crate::cpu::lock_released();
     }
 }
 

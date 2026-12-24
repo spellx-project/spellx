@@ -23,8 +23,16 @@ fn main(arg: u64) -> ! {
         11 => run_register_check(0xaaaa_3333_0000_4444),
         12 => run_abuse(),
         13 => run_exhaust(),
+        14 => run_yielding(),
         _ => runtime::exit(2),
     }
+}
+
+fn run_yielding() -> ! {
+    for _ in 0..5 {
+        let _ = runtime::yield_now();
+    }
+    runtime::exit(0)
 }
 
 /// Takes all the memory it can get, uses the kernel in that state, gives

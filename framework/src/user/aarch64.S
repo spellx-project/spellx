@@ -4,7 +4,8 @@
 .balign 4
 .global spellx_enter_user
 
-// x0 is the user page-table root, x1 is the TrapFrame in kernel memory.
+// x0 is the user page-table root, or 0 to keep the current page tables and run a
+// kernel thread. x1 is the TrapFrame in kernel memory.
 // Saves the kernel callee-saved state, copies the frame onto the per-CPU
 // exception stack, and returns to EL0. spellx_return_to_kernel restores this
 // context.
@@ -27,12 +28,13 @@ spellx_enter_user:
     mov x3, sp
     str x3, [x2, #8]
 
+    cbz x0, 2f
     msr ttbr0_el1, x0
     dsb ish
     tlbi vmalle1
     dsb ish
     isb
-
+2:
     mrs x3, tpidr_el1
     ldr x3, [x3, #0]
     sub sp, x3, #816
@@ -47,6 +49,31 @@ spellx_enter_user:
     b.lo 1b
 
     b spellx_restore_frame
+
+// Stops the running kernel thread. x0 is its TrapFrame and x1 the processor state
+// to continue with. The registers that a call may change are not saved, and the
+// thread continues as if this call had returned.
+.global spellx_give_way
+spellx_give_way:
+    str x18, [x0, #144]
+    stp x19, x20, [x0, #152]
+    stp x21, x22, [x0, #168]
+    stp x23, x24, [x0, #184]
+    stp x25, x26, [x0, #200]
+    stp x27, x28, [x0, #216]
+    stp x29, x30, [x0, #232]
+    mov x2, sp
+    stp x2, x30, [x0, #248]
+    str x1, [x0, #264]
+    stp q8, q9, [x0, #400]
+    stp q10, q11, [x0, #432]
+    stp q12, q13, [x0, #464]
+    stp q14, q15, [x0, #496]
+    mrs x2, fpcr
+    mrs x3, fpsr
+    str x2, [x0, #784]
+    str x3, [x0, #792]
+    b spellx_return_to_kernel
 
 .global spellx_return_to_kernel
 spellx_return_to_kernel:

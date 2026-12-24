@@ -30,8 +30,8 @@ spellx_vectors:
     vector_entry lower_entry_error
     vector_entry lower_entry_error
 
-// Per-CPU layout: offset 0 exception stack top, 8 kernel context sp,
-// 16 trap scratch. TPIDR_EL1 holds the per-CPU pointer.
+// TPIDR_EL1 holds the per-CPU pointer. Of the record behind it, this code uses the
+// exception stack top at offset 0 and two places for registers at 16 and 24.
 .macro save_simd
     stp q0, q1, [sp, #272]
     stp q2, q3, [sp, #304]
@@ -63,7 +63,7 @@ spellx_vectors:
     mrs x0, tpidr_el1
     str x1, [x0, #16]
     mov x1, sp
-    str x1, [x0, #8]
+    str x1, [x0, #24]
     ldr x1, [x0, #16]
     ldr x0, [x0, #0]
     mov sp, x0
@@ -86,7 +86,7 @@ spellx_vectors:
     mrs x1, sp_el0
     str x1, [sp, #0]
     mrs x1, tpidr_el1
-    ldr x1, [x1, #8]
+    ldr x1, [x1, #24]
     str x1, [sp, #248]
     mrs x1, elr_el1
     str x1, [sp, #256]

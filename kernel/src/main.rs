@@ -6,9 +6,14 @@
 
 extern crate alloc;
 
+#[path = "../../idl/generated/spellx_ipc.rs"]
+#[rustfmt::skip]
+mod ipc;
+
 #[cfg(feature = "selftest")]
 use alloc::boxed::Box;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(
     feature = "selftest",
     feature = "a30s-probe",
@@ -19,7 +24,7 @@ use core::time::Duration;
 
 use framework::arch;
 use framework::executor;
-use framework::framebuffer::{FramebufferInfo, TextConsole};
+use framework::framebuffer::{Framebuffer, FramebufferInfo, TextConsole};
 #[cfg(any(
     feature = "selftest",
     feature = "a30s-probe",
@@ -29,10 +34,8 @@ use framework::framebuffer::{FramebufferInfo, TextConsole};
 use framework::timer::Timer;
 use serial::Serial;
 
-#[cfg(any(feature = "selftest", feature = "console-shell"))]
 mod elf;
-#[cfg(any(feature = "selftest", feature = "console-shell"))]
-#[cfg_attr(feature = "console-shell", allow(dead_code))]
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 mod userland;
 
 #[cfg(all(
@@ -46,8 +49,7 @@ mod board {
     include!(concat!(env!("OUT_DIR"), "/board.rs"));
 }
 
-#[cfg(any(feature = "selftest", feature = "console-shell"))]
-#[cfg_attr(feature = "console-shell", allow(dead_code))]
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 mod user_images {
     include!(concat!(env!("OUT_DIR"), "/user_images.rs"));
 }
@@ -67,6 +69,7 @@ mod a30s_recovery {
     use framework::mmio::{MmioRegion, Register32};
     #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
     use framework::pstore::{PstoreError, RamoopsRegion};
+    use framework::spin::SpinLock;
     use s3c2410_wdt::{S3c2410Wdt, Watchdog};
 
     // Samsung Exynos 7885 reboot interface, from the Samsung 4.4 kernel tree:
@@ -84,6 +87,8 @@ mod a30s_recovery {
     const SEC_POWER_RESET: u32 = 0x1234_5678;
     const SEC_RESET_REASON_RECOVERY: u32 = 0x1234_5674;
     const REBOOT_MODE_RECOVERY: u32 = 0xFF;
+
+    static WATCHDOG: SpinLock<Option<S3c2410Wdt>> = SpinLock::new(None);
 
     // Samsung clk-exynos7885.c defines OSCCLK ("fin_pll") as 26 MHz. The
     // A30s watchdog node names this clock as rate_watchdog and timeout-sec=30.
@@ -176,7 +181,15 @@ mod a30s_recovery {
             .configure(OSCCLK_HZ, timeout_sec)
             .map_err(|_| "watchdog configure failed")?;
         framework::executor::block_on(driver.start()).map_err(|_| "watchdog start failed")?;
+        *WATCHDOG.lock() = Some(driver);
         Ok(timeout_sec)
+    }
+
+    pub fn pet_watchdog() {
+        let mut guard = WATCHDOG.lock();
+        if let Some(driver) = guard.as_mut() {
+            let _ = framework::executor::block_on(driver.pet());
+        }
     }
 
     #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
@@ -195,8 +208,12 @@ static CONSOLE: framework::spin::SpinLock<Option<board::Device>> =
     framework::spin::SpinLock::new(None);
 static FRAMEBUFFER: framework::spin::SpinLock<Option<TextConsole>> =
     framework::spin::SpinLock::new(None);
+static USER_DISPLAY: AtomicBool = AtomicBool::new(false);
 
 fn framebuffer_write(bytes: &[u8]) {
+    if USER_DISPLAY.load(Ordering::Acquire) && !framework::console::in_panic() {
+        return;
+    }
     if let Some(mut guard) = FRAMEBUFFER.try_lock() {
         if let Some(console) = guard.as_mut() {
             let _ = console.write_bytes(bytes);
@@ -275,6 +292,19 @@ fn auto_reboot(prefix: &str) -> ! {
     feature = "console-shell",
     not(any(feature = "selftest", feature = "a30s-probe"))
 ))]
+fn now_micros() -> u64 {
+    let frequency = Timer::frequency_hz();
+    if frequency == 0 {
+        return 0;
+    }
+    let ticks = framework::arch::timer_counter();
+    u64::try_from((u128::from(ticks) * 1_000_000) / u128::from(frequency)).unwrap_or(u64::MAX)
+}
+
+#[cfg(all(
+    feature = "console-shell",
+    not(any(feature = "selftest", feature = "a30s-probe"))
+))]
 fn run_console_shell(context: &framework::BootContext) -> bool {
     #[cfg(not(feature = "galaxy-a30s"))]
     let _ = context;
@@ -291,43 +321,133 @@ fn run_console_shell(context: &framework::BootContext) -> bool {
             None
         }
     };
-    let shell = match userland::spawn_shell_process(user_images::SHELL_IMAGE) {
-        Ok(shell) => shell,
+    let init = match userland::start_init_from_boot(context, 0) {
+        Ok(key) => key,
         Err(error) => {
-            print_args(format_args!("console: shell spawn failed: {error}\n"));
+            if matches!(error, userland::InitLoadError::Missing) {
+                framework::console::write(b"no init found\n");
+            } else {
+                print_args(format_args!("console: init failed: {error}\n"));
+            }
             print_args(format_args!("console: shell pass=false\n"));
             return false;
         }
     };
+    USER_DISPLAY.store(true, Ordering::Release);
     #[cfg(feature = "galaxy-a30s")]
     {
         let duration = Duration::from_secs(board::AUTO_REBOOT_SECONDS);
         let ticks = framework::timer::duration_to_ticks(frequency, duration).max(1);
         let deadline = framework::arch::timer_counter().saturating_add(ticks);
-        let ok = userland::serve_shell(boot, shell, deadline, || {
-            keys.as_mut().and_then(|keys| keys.poll())
-        });
+        let mut next_pet = framework::arch::timer_counter();
+        let ok = userland::serve_init(
+            boot,
+            init,
+            deadline,
+            || {
+                let now = now_micros();
+                keys.as_mut().and_then(|keys| keys.poll(now)).map(|(code, pressed)| {
+                    userland::InputKey {
+                        code,
+                        pressed,
+                        timestamp: now,
+                    }
+                })
+            },
+            || {
+                let now = framework::arch::timer_counter();
+                if now >= next_pet {
+                    a30s_recovery::pet_watchdog();
+                    next_pet = now.saturating_add(ticks_per_second(frequency));
+                }
+            },
+        );
         print_args(format_args!("console: shell pass={ok}\n"));
         ok
     }
     #[cfg(not(feature = "galaxy-a30s"))]
     {
         print_args(format_args!("console: keys=simulated\n"));
-        let script = [b'p', b'd', b'p', b'd', b'p', b'u', b'p', b'd', b'p'];
-        let mut index = 0usize;
+        const SCRIPT: [(u32, bool); 18] = [
+            (3, true),
+            (3, false),
+            (2, true),
+            (2, false),
+            (3, true),
+            (3, false),
+            (2, true),
+            (2, false),
+            (3, true),
+            (3, false),
+            (1, true),
+            (1, false),
+            (3, true),
+            (3, false),
+            (2, true),
+            (2, false),
+            (3, true),
+            (3, false),
+        ];
         let ticks =
-            framework::timer::duration_to_ticks(frequency, Duration::from_millis(1000)).max(1);
+            framework::timer::duration_to_ticks(frequency, Duration::from_millis(2000)).max(1);
         let deadline = framework::arch::timer_counter().saturating_add(ticks);
-        let ok = userland::serve_shell(boot, shell, deadline, || {
-            let key = script.get(index).copied();
-            if key.is_some() {
+        let mut index = 0usize;
+        let mut next_event = framework::arch::timer_counter();
+        let ok = userland::serve_init(
+            boot,
+            init,
+            deadline,
+            || {
+                let now = framework::arch::timer_counter();
+                if now < next_event {
+                    return None;
+                }
+                let Some(&(code, pressed)) = SCRIPT.get(index) else {
+                    return None;
+                };
                 index = index.saturating_add(1);
-            }
-            key
-        });
+                next_event = now.saturating_add(
+                    framework::timer::duration_to_ticks(frequency, Duration::from_millis(20))
+                        .max(1),
+                );
+                Some(userland::InputKey {
+                    code,
+                    pressed,
+                    timestamp: now_micros(),
+                })
+            },
+            || {},
+        );
         print_args(format_args!("console: shell pass={ok}\n"));
         ok
     }
+}
+
+#[cfg(all(feature = "galaxy-a30s", feature = "console-shell"))]
+fn ticks_per_second(frequency: u64) -> u64 {
+    frequency.max(1)
+}
+
+#[cfg(not(feature = "console-shell"))]
+fn run_plain_init(context: &framework::BootContext) -> bool {
+    if context.initramfs.is_none() {
+        framework::console::write(b"no init found\n");
+        return false;
+    }
+    let init = match userland::start_init_from_boot(context, 0) {
+        Ok(key) => key,
+        Err(error) => {
+            if matches!(error, userland::InitLoadError::Missing) {
+                framework::console::write(b"no init found\n");
+            } else {
+                print_args(format_args!("init: {error}\n"));
+            }
+            return false;
+        }
+    };
+    USER_DISPLAY.store(true, Ordering::Release);
+    let boot = framework::cpu::current_id();
+    userland::serve_init(boot, init, u64::MAX, || None, || {})
 }
 
 #[cfg(feature = "a30s-probe")]
@@ -555,6 +675,30 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: user selftests pass={user_selftest_ok}\n"
     ));
+    let loader = userland::selftest_init_loader();
+    print_args(format_args!(
+        "selftest: init loader missing={} malformed={} write_execute={} pass={}\n",
+        loader.missing, loader.malformed, loader.write_execute, loader.pass
+    ));
+    let display = userland::selftest_display();
+    print_args(format_args!(
+        "selftest: display full_us={} damage_us={} rejected={} reclaimed={} pass={}\n",
+        display.full_us, display.damage_us, display.rejected, display.reclaimed, display.pass
+    ));
+    let input = userland::selftest_input_queue();
+    print_args(format_args!(
+        "selftest: input queue delivered={} lost={} dropped={} scope={} pass={}\n",
+        input.keys, input.lost_events, input.dropped, input.scope, input.pass
+    ));
+    let unmap = userland::run_unmap_shared_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: unmap shared online={} shootdowns={} acks={} pass={}\n",
+        unmap.online, unmap.shootdowns, unmap.acks, unmap.pass
+    ));
+    let restart = userland::run_init_restart_scenario();
+    print_args(format_args!(
+        "selftest: shell restart pass={restart}\n"
+    ));
     let user_fault_ok = userland::run_fault_child(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: user fault isolation pass={user_fault_ok}\n"
@@ -617,6 +761,11 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && stack_ok
         && user_init_ok
         && user_selftest_ok
+        && loader.pass
+        && display.pass
+        && input.pass
+        && unmap.pass
+        && restart
         && user_fault_ok
         && user_preempt_ok
         && placement.pass
@@ -721,13 +870,24 @@ fn kmain(context: framework::BootContext) -> ! {
 
     // The stock firmware devicetree hands over the display through
     // exynos,dpu_fb_handover, so fall back to the board devicetree geometry.
-    if let Ok(mut console) = FramebufferInfo::from_dtb(context.devicetree())
-        .or_else(|_| FramebufferInfo::from_dtb(board::DEVICETREE))
-        .and_then(TextConsole::open)
-    {
-        if console.clear().is_ok() {
-            *FRAMEBUFFER.lock() = Some(console);
-            framework::console::set_writer(console_write);
+    let firmware_fb = FramebufferInfo::from_dtb(context.devicetree());
+    let board_fb = FramebufferInfo::from_dtb(board::DEVICETREE);
+    log.error(format_args!(
+        "debug: fb firmware={:?} board={:?} dtb_len={}",
+        firmware_fb.as_ref().err().map(|error| alloc::format!("{error}")),
+        board_fb.as_ref().err().map(|error| alloc::format!("{error}")),
+        context.devicetree().len()
+    ));
+    let framebuffer_info = firmware_fb.or(board_fb).ok();
+    if let Some(info) = framebuffer_info {
+        if let Ok(mut console) = TextConsole::open(info) {
+            if console.clear().is_ok() {
+                *FRAMEBUFFER.lock() = Some(console);
+                framework::console::set_writer(console_write);
+            }
+        }
+        if let Ok(framebuffer) = Framebuffer::open(info) {
+            userland::install_display(framebuffer);
         }
     }
     #[cfg(all(
@@ -798,6 +958,11 @@ fn kmain(context: framework::BootContext) -> ! {
 
         #[cfg(not(feature = "selftest-wx"))]
         {
+            print_args(format_args!(
+                "debug: dtb=0x{:x} initramfs={}\n",
+                context.boot_dtb_pointer,
+                context.initramfs.is_some()
+            ));
             let timer_result = framework::timer::init(context.devicetree());
             #[cfg(feature = "selftest")]
             let timer_ready = match timer_result {
@@ -813,11 +978,8 @@ fn kmain(context: framework::BootContext) -> ! {
             }
 
             framework::timer::init_cpu();
-            #[cfg(any(feature = "selftest", feature = "console-shell"))]
-            {
-                userland::init_trap_handler();
-                framework::smp::set_secondary_hook(userland::secondary_loop);
-            }
+            userland::init_trap_handler();
+            framework::smp::set_secondary_hook(userland::secondary_loop);
             arch::enable_interrupts();
             let smp_result = framework::smp::start_all();
             #[cfg(not(feature = "selftest"))]
@@ -931,8 +1093,14 @@ fn kmain(context: framework::BootContext) -> ! {
                         platform_ok = false;
                     }
                 }
+                let boot_initramfs_ok = framework::boot::initramfs_bytes(&context)
+                    .is_some_and(|bytes| userland::init_image_from_bytes(bytes).is_ok());
+                print_args(format_args!(
+                    "selftest: boot initramfs pass={boot_initramfs_ok}\n"
+                ));
                 let mut passed = executor::block_on(run_selftest(has_serial, timer_ready));
                 passed &= platform_ok;
+                passed &= boot_initramfs_ok;
                 #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]
                 {
                     let armed = watchdog_timeout.is_some();
@@ -1042,6 +1210,7 @@ fn kmain(context: framework::BootContext) -> ! {
                 }
                 #[cfg(not(feature = "console-shell"))]
                 {
+                    let _ = run_plain_init(&context);
                     #[cfg(feature = "auto-reboot")]
                     auto_reboot("boot");
 

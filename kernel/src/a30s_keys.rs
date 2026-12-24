@@ -16,17 +16,20 @@ const KEY_UP: u8 = 1 << 0;
 const KEY_DOWN: u8 = 1 << 1;
 const KEY_POWER: u8 = 1 << 2;
 const _: () = assert!(GPA1_OFFSET + 0x04 == 0x64);
+const MAX_PENDING: usize = 24;
 
-pub const KEY_UP_BYTE: u8 = b'u';
-pub const KEY_DOWN_BYTE: u8 = b'd';
-pub const KEY_POWER_BYTE: u8 = b'p';
+const CODE_VOLUME_UP: u32 = 1;
+const CODE_VOLUME_DOWN: u32 = 2;
+const CODE_POWER: u32 = 3;
 
 pub struct Keys {
     region: MmioRegion,
     last_raw: u8,
     stable: u8,
     stable_count: u8,
-    pending: u8,
+    pending: [(u32, bool, u64); MAX_PENDING],
+    head: usize,
+    len: usize,
 }
 
 fn pinctrl_region(dtb: &'static [u8]) -> Option<MmioRegion> {
@@ -56,7 +59,9 @@ impl Keys {
             last_raw: 0,
             stable: 0,
             stable_count: 0,
-            pending: 0,
+            pending: [(0, false, 0); MAX_PENDING],
+            head: 0,
+            len: 0,
         })
     }
 
@@ -77,7 +82,38 @@ impl Keys {
         Ok(raw)
     }
 
-    pub fn poll(&mut self) -> Option<u8> {
+    fn push(&mut self, code: u32, pressed: bool, timestamp: u64) {
+        if self.len >= MAX_PENDING {
+            return;
+        }
+        let index = (self.head + self.len) % MAX_PENDING;
+        if let Some(entry) = self.pending.get_mut(index) {
+            *entry = (code, pressed, timestamp);
+            self.len += 1;
+        }
+    }
+
+    fn collect_changes(&mut self, changed: u8, pressed: bool, timestamp: u64) {
+        if changed & KEY_UP != 0 {
+            self.push(CODE_VOLUME_UP, pressed, timestamp);
+        }
+        if changed & KEY_DOWN != 0 {
+            self.push(CODE_VOLUME_DOWN, pressed, timestamp);
+        }
+        if changed & KEY_POWER != 0 {
+            self.push(CODE_POWER, pressed, timestamp);
+        }
+    }
+
+    pub fn poll(&mut self, now_us: u64) -> Option<(u32, bool)> {
+        if self.len > 0 {
+            let entry = self.pending.get(self.head).copied();
+            if let Some((code, pressed, _timestamp)) = entry {
+                self.head = (self.head + 1) % MAX_PENDING;
+                self.len -= 1;
+                return Some((code, pressed));
+            }
+        }
         let raw = self.read_raw().ok()?;
         if raw == self.last_raw {
             self.stable_count = self.stable_count.saturating_add(1);
@@ -86,20 +122,18 @@ impl Keys {
             self.stable_count = 0;
         }
         if self.stable_count >= DEBOUNCE_POLLS && raw != self.stable {
-            self.pending |= raw & !self.stable;
+            let changed = raw ^ self.stable;
             self.stable = raw;
+            self.collect_changes(changed & raw, true, now_us);
+            self.collect_changes(changed & !raw, false, now_us);
         }
-        if self.pending & KEY_UP != 0 {
-            self.pending &= !KEY_UP;
-            return Some(KEY_UP_BYTE);
-        }
-        if self.pending & KEY_DOWN != 0 {
-            self.pending &= !KEY_DOWN;
-            return Some(KEY_DOWN_BYTE);
-        }
-        if self.pending & KEY_POWER != 0 {
-            self.pending &= !KEY_POWER;
-            return Some(KEY_POWER_BYTE);
+        if self.len > 0 {
+            let entry = self.pending.get(self.head).copied();
+            if let Some((code, pressed, _timestamp)) = entry {
+                self.head = (self.head + 1) % MAX_PENDING;
+                self.len -= 1;
+                return Some((code, pressed));
+            }
         }
         None
     }

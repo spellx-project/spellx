@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
+use framework::boot;
 use framework::cpu::{self, MAX_CPUS};
+use framework::framebuffer::{DamageRect, Framebuffer};
+use framework::initramfs;
 use framework::mm::paging::{Mapping, PAGE_SIZE};
 use framework::mm::FrameSpan;
 use framework::slab::{Slab, SlabKey};
@@ -28,7 +33,10 @@ const MEMORY_ALLOWED_RIGHTS: u32 =
     RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER | RIGHT_MAP | RIGHT_EXECUTE;
 const EVENT_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_SIGNAL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const EVENT_ALLOWED_RIGHTS: u32 = EVENT_DEFAULT_RIGHTS;
-const MAX_MEMORY_BYTES: usize = 1024 * 1024;
+const INITRAMFS_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INITRAMFS_PATH: usize = 64;
+const DISPLAY_FORMAT_A8R8G8B8: u32 = 1;
 const MAX_LOG_PENDING: usize = 8192;
 const LOG_WRITE_ATTEMPTS: usize = 64;
 #[cfg(feature = "selftest-light-load")]
@@ -133,6 +141,7 @@ fn allowed_rights(kind: ObjectKind) -> u32 {
         ObjectKind::Memory => MEMORY_ALLOWED_RIGHTS,
         ObjectKind::Channel => CHANNEL_DEFAULT_RIGHTS,
         ObjectKind::Event => EVENT_ALLOWED_RIGHTS,
+        ObjectKind::Initramfs => INITRAMFS_ALLOWED_RIGHTS,
     }
 }
 
@@ -144,6 +153,7 @@ enum ObjectKind {
     Memory,
     Channel,
     Event,
+    Initramfs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +291,8 @@ struct ChannelEndpointObject {
     queue: SpinLock<VecDeque<Message>>,
     refs: AtomicU32,
     log_sink: bool,
+    display_server: bool,
+    dropped: AtomicU32,
     kernel_owned: bool,
 }
 
@@ -299,10 +311,22 @@ struct EventObject {
     refs: AtomicU32,
 }
 
+struct InitramfsObject {
+    bytes: &'static [u8],
+    refs: AtomicU32,
+}
+
+#[derive(Clone, Copy)]
+struct MappedMemory {
+    object: ObjectKey,
+    va: usize,
+    len: usize,
+}
+
 struct AddressSpaceInner {
     space: UserSpace,
     _owned: Vec<FrameSpan>,
-    mapped_memories: Vec<ObjectKey>,
+    mapped_memories: Vec<MappedMemory>,
     next_map_va: usize,
 }
 
@@ -313,7 +337,7 @@ struct AddressSpaceObject {
 impl Drop for AddressSpaceInner {
     fn drop(&mut self) {
         for memory in self.mapped_memories.drain(..) {
-            release_ref(memory);
+            release_ref(memory.object);
         }
     }
 }
@@ -429,10 +453,33 @@ static SPACES: SpinLock<Slab<Arc<AddressSpaceObject>>> = SpinLock::new(Slab::new
 static MEMORIES: SpinLock<Slab<Arc<MemoryObject>>> = SpinLock::new(Slab::new());
 static CHANNELS: SpinLock<Slab<Arc<ChannelEndpointObject>>> = SpinLock::new(Slab::new());
 static EVENTS: SpinLock<Slab<Arc<EventObject>>> = SpinLock::new(Slab::new());
+static INITRAMFS: SpinLock<Slab<Arc<InitramfsObject>>> = SpinLock::new(Slab::new());
 static LOG_PENDING: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
 static LOG_FLUSH: SpinLock<()> = SpinLock::new(());
-#[cfg(feature = "console-shell")]
-static KEY_SOURCE: SpinLock<Option<ObjectKey>> = SpinLock::new(None);
+static INPUT_ENDPOINT: SpinLock<Option<ObjectKey>> = SpinLock::new(None);
+static TLB_LOCK: SpinLock<()> = SpinLock::new(());
+static TLB_SHOOTDOWN_SEQ: AtomicU64 = AtomicU64::new(0);
+static TLB_SHOOTDOWN_COUNT: AtomicU64 = AtomicU64::new(0);
+static TLB_SHOOTDOWN_LAST_ACKS: AtomicU64 = AtomicU64::new(0);
+static TLB_SHOOTDOWN_ACK: [AtomicU64; MAX_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_CPUS];
+static DISPLAY: SpinLock<DisplayState> = SpinLock::new(DisplayState {
+    framebuffer: None,
+    owner_pid: None,
+    presents: 0,
+});
+
+struct DisplayState {
+    framebuffer: Option<Framebuffer>,
+    owner_pid: Option<u64>,
+    presents: u64,
+}
+
+pub struct InputKey {
+    pub code: u32,
+    pub pressed: bool,
+    pub timestamp: u64,
+}
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static FAULT_COUNT: AtomicU32 = AtomicU32::new(0);
 static PLACE_CURSOR: AtomicUsize = AtomicUsize::new(0);
@@ -502,6 +549,10 @@ fn get_event(key: SlabKey) -> Option<Arc<EventObject>> {
     EVENTS.lock().get(key).cloned()
 }
 
+fn get_initramfs(key: SlabKey) -> Option<Arc<InitramfsObject>> {
+    INITRAMFS.lock().get(key).cloned()
+}
+
 fn object_exists(key: ObjectKey) -> bool {
     match key.kind {
         ObjectKind::Process => PROCESSES.lock().contains(key.slot),
@@ -510,6 +561,7 @@ fn object_exists(key: ObjectKey) -> bool {
         ObjectKind::Memory => MEMORIES.lock().contains(key.slot),
         ObjectKind::Channel => CHANNELS.lock().contains(key.slot),
         ObjectKind::Event => EVENTS.lock().contains(key.slot),
+        ObjectKind::Initramfs => INITRAMFS.lock().contains(key.slot),
     }
 }
 
@@ -532,6 +584,11 @@ fn add_ref(key: ObjectKey) {
         }
         ObjectKind::Event => {
             if let Some(object) = get_event(key.slot) {
+                object.refs.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        ObjectKind::Initramfs => {
+            if let Some(object) = get_initramfs(key.slot) {
                 object.refs.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -586,6 +643,17 @@ fn release_ref(key: ObjectKey) {
             }
         }
         ObjectKind::Channel => release_channel_ref(key.slot),
+        ObjectKind::Initramfs => {
+            if let Some(object) = get_initramfs(key.slot) {
+                let Some(previous) = decrement(&object.refs) else {
+                    return;
+                };
+                if previous == 1 {
+                    let removed = INITRAMFS.lock().remove(key.slot);
+                    drop(removed);
+                }
+            }
+        }
         ObjectKind::Thread | ObjectKind::AddressSpace => {}
     }
 }
@@ -769,6 +837,87 @@ fn ring_valid(ring: ObjectKey) -> bool {
     with_ring(ring, |bytes| ring_available_completions(bytes).map(|_| ())).is_some()
 }
 
+struct KernelShellSink<'a> {
+    output: &'a mut Vec<u8>,
+}
+
+impl KernelShellSink<'_> {
+    fn append(&mut self, bytes: &[u8]) {
+        let remaining = MAX_LOG_PENDING.saturating_sub(self.output.len());
+        if bytes.len() <= remaining {
+            self.output.extend_from_slice(bytes);
+        }
+    }
+
+    fn select_line(&mut self, prefix: &[u8], command: crate::ipc::shell::Command) {
+        let mut line = Vec::new();
+        line.extend_from_slice(prefix);
+        line.extend_from_slice(command.as_str().as_bytes());
+        line.push(b'\n');
+        self.append(&line);
+    }
+}
+
+impl crate::ipc::shell::ConsoleShellServer for KernelShellSink<'_> {
+    fn ready(&mut self) {
+        self.append(b"shell: ready\n");
+    }
+
+    fn select(&mut self, command: crate::ipc::shell::Command) {
+        self.select_line(b"shell: select=", command);
+    }
+
+    fn run(&mut self, command: crate::ipc::shell::Command) {
+        self.select_line(b"shell: run=", command);
+    }
+
+    fn input_closed(&mut self) {
+        self.append(b"shell: input closed\n");
+    }
+
+    fn present(&mut self, stats: crate::ipc::shell::PresentStats) {
+        let line = format!(
+            "shell: present full={} elapsed_us={} width={} height={}\n",
+            stats.full, stats.elapsed_us, stats.width, stats.height
+        );
+        self.append(line.as_bytes());
+    }
+}
+
+fn decode_shell_event(bytes: &[u8], pending: &mut Vec<u8>) -> bool {
+    let mut sink = KernelShellSink { output: pending };
+    crate::ipc::shell::dispatch_console_shell_event(&mut sink, bytes).is_ok()
+}
+
+fn move_out_handles(
+    process: &ProcessObject,
+    handle_ids: &[u64],
+) -> Result<Vec<HandleEntry>, i64> {
+    let mut seen = Vec::with_capacity(handle_ids.len());
+    for id in handle_ids {
+        if seen.contains(id) {
+            return Err(ERR_INVALID_ARGUMENT);
+        }
+        seen.push(*id);
+    }
+    let mut removed = Vec::with_capacity(handle_ids.len());
+    let mut handles = process.handles.lock();
+    for id in handle_ids {
+        let entry = handles.lookup(*id).ok_or(ERR_BAD_HANDLE)?;
+        if entry.rights & RIGHT_TRANSFER != RIGHT_TRANSFER {
+            return Err(ERR_ACCESS_DENIED);
+        }
+        if !object_exists(entry.object) {
+            return Err(ERR_BAD_HANDLE);
+        }
+    }
+    for id in handle_ids {
+        let entry = handles.remove(*id).ok_or(ERR_BAD_HANDLE)?;
+        removed.push(entry);
+    }
+    Ok(removed)
+}
+
 fn channel_write_internal(
     process: &ProcessObject,
     channel_handle: u64,
@@ -793,46 +942,61 @@ fn channel_write_internal(
             return Err(ERR_UNSUPPORTED);
         }
         let mut pending = LOG_PENDING.lock();
-        if pending.len().saturating_add(bytes.len()) > MAX_LOG_PENDING {
+        if pending.len() >= MAX_LOG_PENDING {
             return Err(ERR_NO_SPACE);
         }
-        pending.extend_from_slice(&bytes);
+        if !decode_shell_event(&bytes, &mut pending) {
+            if pending.len().saturating_add(bytes.len()) > MAX_LOG_PENDING {
+                return Err(ERR_NO_SPACE);
+            }
+            pending.extend_from_slice(&bytes);
+        }
         return Ok(bytes.len());
     }
-    let mut seen = Vec::with_capacity(handle_ids.len());
-    for id in &handle_ids {
-        if seen.contains(id) {
-            return Err(ERR_INVALID_ARGUMENT);
+    if peer.display_server {
+        if endpoint.queue.lock().len() >= MAX_CHANNEL_QUEUE {
+            return Err(ERR_NO_SPACE);
         }
-        seen.push(*id);
+        let length = bytes.len();
+        let removed = move_out_handles(process, &handle_ids)?;
+        let result = process_display_request(process.pid, &bytes, &removed);
+        for entry in removed {
+            release_ref(entry.object);
+        }
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                framework::console::write(format!("debug: display request error {error}\n").as_bytes());
+                return Err(error);
+            }
+        };
+        {
+            let mut queue = endpoint.queue.lock();
+            if queue.len() >= MAX_CHANNEL_QUEUE {
+                return Err(ERR_NO_SPACE);
+            }
+            queue.push_back(Message {
+                bytes: response,
+                handles: Vec::new(),
+            });
+        }
+        drop(peer);
+        drop(endpoint);
+        wake_channel_readers(channel);
+        return Ok(length);
     }
     let mut queue = peer.queue.lock();
     if queue.len() >= MAX_CHANNEL_QUEUE {
         return Err(ERR_NO_SPACE);
     }
-    let mut removed = Vec::with_capacity(handle_ids.len());
-    {
-        let mut handles = process.handles.lock();
-        for id in &handle_ids {
-            let entry = handles.lookup(*id).ok_or(ERR_BAD_HANDLE)?;
-            if entry.rights & RIGHT_TRANSFER != RIGHT_TRANSFER {
-                return Err(ERR_ACCESS_DENIED);
-            }
-            if !object_exists(entry.object) {
-                return Err(ERR_BAD_HANDLE);
-            }
-        }
-        for id in &handle_ids {
-            let entry = handles.remove(*id).ok_or(ERR_BAD_HANDLE)?;
-            removed.push(entry);
-        }
-    }
+    let removed = move_out_handles(process, &handle_ids)?;
     let length = bytes.len();
     queue.push_back(Message {
         bytes,
         handles: removed,
     });
     drop(queue);
+    drop(peer);
     drop(endpoint);
     wake_channel_readers(peer_key);
     Ok(length)
@@ -896,6 +1060,7 @@ fn channel_read_internal(
     let Some(message) = queue.pop_front() else {
         return ReadOutcome::Error(ERR_BAD_HANDLE);
     };
+    maybe_queue_loss(&endpoint, &mut queue);
     let mut handle_ids = [0u64; MAX_MESSAGE_HANDLES];
     let mut handle_count = 0usize;
     {
@@ -1010,6 +1175,7 @@ fn ring_read_once(
             ..Completion::EMPTY
         });
     };
+    maybe_queue_loss(&endpoint, &mut queue);
     let mut handle_ids = [0u64; MAX_MESSAGE_HANDLES];
     let mut handle_count = 0usize;
     {
@@ -1277,6 +1443,89 @@ fn wake_process_waiters(dead_key: SlabKey, exit_code: i64) {
     }
 }
 
+fn handle_ipi() {
+    let sequence = TLB_SHOOTDOWN_SEQ.load(Ordering::Acquire);
+    if sequence == 0 {
+        return;
+    }
+    let current = cpu::current_id();
+    let Some(slot) = TLB_SHOOTDOWN_ACK.get(current) else {
+        return;
+    };
+    if slot.load(Ordering::Acquire) == sequence {
+        return;
+    }
+    framework::user::flush_local_tlb();
+    slot.store(sequence, Ordering::Release);
+}
+
+fn shootdown_user_tlb() {
+    let guard = TLB_LOCK.lock();
+    let sequence = TLB_SHOOTDOWN_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let sequence = if sequence == 0 { 1 } else { sequence };
+    framework::user::flush_local_tlb();
+    let current = cpu::current_id();
+    if let Some(slot) = TLB_SHOOTDOWN_ACK.get(current) {
+        slot.store(sequence, Ordering::Release);
+    }
+    let online = policy::online_cpus();
+    for id in &online {
+        if *id != current {
+            let _ = framework::ipi::send(*id);
+        }
+    }
+    let frequency = Timer::frequency_hz();
+    let timeout = if frequency > 0 {
+        framework::timer::duration_to_ticks(frequency, Duration::from_millis(100)).max(1)
+    } else {
+        50_000_000
+    };
+    let start = framework::arch::timer_counter();
+    let mut acked = 1u64;
+    loop {
+        let mut pending = false;
+        for id in &online {
+            if *id == current {
+                continue;
+            }
+            let ack = TLB_SHOOTDOWN_ACK
+                .get(*id)
+                .map(|slot| slot.load(Ordering::Acquire))
+                .unwrap_or(0);
+            if ack != sequence {
+                pending = true;
+            }
+        }
+        if !pending {
+            acked = 0;
+            for id in &online {
+                let ack = TLB_SHOOTDOWN_ACK
+                    .get(*id)
+                    .map(|slot| slot.load(Ordering::Acquire))
+                    .unwrap_or(0);
+                if ack == sequence {
+                    acked = acked.saturating_add(1);
+                }
+            }
+            break;
+        }
+        if framework::arch::timer_counter().wrapping_sub(start) >= timeout {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::AcqRel);
+    TLB_SHOOTDOWN_LAST_ACKS.store(acked, Ordering::Release);
+    drop(guard);
+}
+
+pub fn tlb_shootdown_stats() -> (u64, u64) {
+    (
+        TLB_SHOOTDOWN_COUNT.load(Ordering::Acquire),
+        TLB_SHOOTDOWN_LAST_ACKS.load(Ordering::Acquire),
+    )
+}
+
 fn cleanup_process_resources(key: SlabKey) {
     let Some(process) = get_process(key) else {
         return;
@@ -1284,6 +1533,7 @@ fn cleanup_process_resources(key: SlabKey) {
     if process.resources_cleaned.swap(true, Ordering::AcqRel) {
         return;
     }
+    release_display_owner(process.pid);
     let entries = {
         let mut handles = process.handles.lock();
         handles.take_all()
@@ -1572,6 +1822,8 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         SYSCALL_HANDLE_RIGHTS => syscall_handle_rights(&process, args),
         SYSCALL_MEMORY_CREATE => syscall_memory_create(&process, args),
         SYSCALL_MEMORY_MAP => syscall_memory_map(&process, args),
+        SYSCALL_MEMORY_UNMAP => syscall_memory_unmap(&process, args),
+        SYSCALL_INITRAMFS_OPEN => syscall_initramfs_open(&process, args),
         SYSCALL_RING_ENTER => syscall_ring_enter(&process, frame, args),
         SYSCALL_EVENT_CREATE => syscall_event_create(&process),
         SYSCALL_EVENT_WAIT => syscall_event_wait(&process, frame, args),
@@ -1589,6 +1841,8 @@ fn syscall_channel_create(process: &ProcessObject) -> DispatchOutcome {
         queue: SpinLock::new(VecDeque::new()),
         refs: AtomicU32::new(1),
         log_sink: false,
+        display_server: false,
+        dropped: AtomicU32::new(0),
         kernel_owned: false,
     })) {
         Some(key) => key,
@@ -1600,6 +1854,8 @@ fn syscall_channel_create(process: &ProcessObject) -> DispatchOutcome {
         queue: SpinLock::new(VecDeque::new()),
         refs: AtomicU32::new(1),
         log_sink: false,
+        display_server: false,
+        dropped: AtomicU32::new(0),
         kernel_owned: false,
     })) {
         Some(key) => key,
@@ -1771,13 +2027,23 @@ fn syscall_memory_create(process: &ProcessObject, args: [usize; 6]) -> DispatchO
 
 fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
     let handle = args[0] as u64;
-    let memory = match lookup_handle(process, handle, RIGHT_MAP) {
-        Ok(entry) => entry.object,
+    let entry = match lookup_handle(process, handle, RIGHT_MAP) {
+        Ok(entry) => entry,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
-    if memory.kind != ObjectKind::Memory {
+    if entry.object.kind != ObjectKind::Memory {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
     }
+    let mapping = if entry.rights & RIGHT_READ != 0 {
+        if entry.rights & RIGHT_WRITE != 0 {
+            Mapping::UserReadWrite
+        } else {
+            Mapping::UserReadOnly
+        }
+    } else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_ACCESS_DENIED));
+    };
+    let memory = entry.object;
     let Some(memory_object) = get_memory(memory.slot) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
     };
@@ -1802,7 +2068,7 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
         if va == 0 {
             return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
         }
-        if let Err(error) = inner.space.map_range(va, base, len, Mapping::UserReadWrite) {
+        if let Err(error) = inner.space.map_range(va, base, len, mapping) {
             let code = match error {
                 framework::user::UserError::PageTable(_) => ERR_NO_SPACE,
                 _ => ERR_INVALID_ARGUMENT,
@@ -1813,11 +2079,108 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
             return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
         };
         inner.next_map_va = next;
-        inner.mapped_memories.push(memory);
+        inner.mapped_memories.push(MappedMemory {
+            object: memory,
+            va,
+            len,
+        });
         va
     };
     add_ref(memory);
     DispatchOutcome::Return(SyscallReturn::ok(va as i64))
+}
+
+fn syscall_memory_unmap(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
+    let address = args[0];
+    if address == 0 || !address.is_multiple_of(PAGE_SIZE) {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
+    }
+    let Some(space_key) = *process.space.lock() else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
+    };
+    let Some(space) = get_space(space_key.slot) else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
+    };
+    let record = {
+        let inner = space.inner.lock();
+        match inner
+            .mapped_memories
+            .iter()
+            .find(|mapping| mapping.va == address)
+            .copied()
+        {
+            Some(record) => record,
+            None => return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
+        }
+    };
+    {
+        let mut inner = space.inner.lock();
+        if let Err(error) = inner.space.unmap_range(record.va, record.len) {
+            let code = match error {
+                framework::user::UserError::PageTable(_) => ERR_INVALID_ARGUMENT,
+                _ => ERR_INVALID_ARGUMENT,
+            };
+            return DispatchOutcome::Return(SyscallReturn::error(code));
+        }
+        if let Some(position) = inner
+            .mapped_memories
+            .iter()
+            .position(|mapping| mapping.va == record.va)
+        {
+            inner.mapped_memories.remove(position);
+        }
+    }
+    shootdown_user_tlb();
+    release_ref(record.object);
+    DispatchOutcome::Return(SyscallReturn::ok(0))
+}
+
+fn syscall_initramfs_open(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
+    let handle = args[0] as u64;
+    let path_ptr = args[1];
+    let path_len = args[2];
+    if path_len == 0 || path_len > MAX_INITRAMFS_PATH {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
+    }
+    let entry = match lookup_handle(process, handle, RIGHT_READ) {
+        Ok(entry) => entry,
+        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
+    };
+    if entry.object.kind != ObjectKind::Initramfs {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
+    }
+    let path_bytes = match copy_from_process(process, path_ptr, path_len) {
+        Ok(bytes) => bytes,
+        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
+    };
+    let Ok(path) = core::str::from_utf8(&path_bytes) else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
+    };
+    let Some(object) = get_initramfs(entry.object.slot) else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
+    };
+    let archive = match initramfs::parse(object.bytes) {
+        Ok(archive) => archive,
+        Err(_) => return DispatchOutcome::Return(SyscallReturn::error(ERR_UNSUPPORTED)),
+    };
+    let Some(file) = archive.lookup(path) else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_NOT_FOUND));
+    };
+    let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
+        backing: SpinLock::new(MemoryBacking::Static(file.data)),
+        refs: AtomicU32::new(1),
+    })) else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
+    };
+    let memory = ObjectKey::new(ObjectKind::Memory, slot);
+    match insert_handle_for(process, memory, RIGHT_READ | RIGHT_EXECUTE, false) {
+        Ok(memory_handle) => DispatchOutcome::Return(SyscallReturn::ok(memory_handle as i64)),
+        Err(error) => {
+            let removed = MEMORIES.lock().remove(slot);
+            drop(removed);
+            DispatchOutcome::Return(SyscallReturn::error(error))
+        }
+    }
 }
 
 fn syscall_event_create(process: &ProcessObject) -> DispatchOutcome {
@@ -2132,12 +2495,11 @@ fn load_user_space(image: &[u8]) -> Result<(AddressSpaceObject, usize, usize), i
     ))
 }
 
-fn create_process_from_image(
+fn create_process_suspended(
     image: &[u8],
-    initial_handles: Vec<HandleEntry>,
     arg: u64,
     pinned: bool,
-) -> Result<(ObjectKey, u64), i64> {
+) -> Result<(ObjectKey, Arc<ProcessObject>), i64> {
     let (address_space, entry, stack) = load_user_space(image)?;
     let Some(space_slot) = SPACES.lock().insert(Arc::new(address_space)) else {
         return Err(ERR_NO_MEMORY);
@@ -2149,27 +2511,43 @@ fn create_process_from_image(
     };
     let pid = NEXT_PID.fetch_add(1, Ordering::AcqRel);
     let process = Arc::new(ProcessObject::new(pid, pinned));
+    *process.space.lock() = Some(ObjectKey::new(ObjectKind::AddressSpace, space_slot));
+    *process.thread.lock() = Some(ObjectKey::new(ObjectKind::Thread, thread_slot));
     {
-        *process.space.lock() = Some(ObjectKey::new(ObjectKind::AddressSpace, space_slot));
-        *process.thread.lock() = Some(ObjectKey::new(ObjectKind::Thread, thread_slot));
-        let mut handles = process.handles.lock();
-        for entry in initial_handles {
-            if handles.insert(entry).is_none() {
-                let _ = THREADS.lock().remove(thread_slot);
-                let _ = SPACES.lock().remove(space_slot);
-                return Err(ERR_NO_SPACE);
-            }
-        }
         let mut state = process.state.lock();
         state.saved_frame = Some(TrapFrame::user(entry, stack, arg as usize, 0));
         state.state = ProcessState::Runnable;
     }
     let Some(slot) = PROCESSES.lock().insert(Arc::clone(&process)) else {
         let _ = THREADS.lock().remove(thread_slot);
-        let _ = SPACES.lock().remove(space_slot);
+        let removed = SPACES.lock().remove(space_slot);
+        drop(removed);
         return Err(ERR_NO_MEMORY);
     };
-    Ok((ObjectKey::new(ObjectKind::Process, slot), pid))
+    Ok((ObjectKey::new(ObjectKind::Process, slot), process))
+}
+
+fn create_process_from_image(
+    image: &[u8],
+    initial_handles: Vec<HandleEntry>,
+    arg: u64,
+    pinned: bool,
+) -> Result<(ObjectKey, u64), i64> {
+    let (process_key, process) = create_process_suspended(image, arg, pinned)?;
+    let slot = process_key.slot;
+    {
+        let mut handles = process.handles.lock();
+        for entry in initial_handles {
+            if handles.insert(entry).is_none() {
+                drop(handles);
+                cleanup_process_resources(slot);
+                let removed = PROCESSES.lock().remove(slot);
+                drop(removed);
+                return Err(ERR_NO_SPACE);
+            }
+        }
+    }
+    Ok((process_key, process.pid))
 }
 
 fn start_created_process(slot: SlabKey, process: &ProcessObject, placement: Option<usize>) {
@@ -2186,7 +2564,7 @@ fn start_created_process(slot: SlabKey, process: &ProcessObject, placement: Opti
 }
 
 fn spawn_kernel_process(image: &[u8], arg: u64, with_log: bool) -> Result<SlabKey, i64> {
-    let (space_key, pid) = create_process_from_image(image, Vec::new(), arg, true)?;
+    let (space_key, _pid) = create_process_from_image(image, Vec::new(), arg, true)?;
     let key = space_key.slot;
     let Some(process) = get_process(key) else {
         return Err(ERR_BAD_HANDLE);
@@ -2200,7 +2578,6 @@ fn spawn_kernel_process(image: &[u8], arg: u64, with_log: bool) -> Result<SlabKe
         }
     }
     start_created_process(key, &process, None);
-    let _ = pid;
     Ok(key)
 }
 
@@ -2211,6 +2588,8 @@ fn create_log_channel(process: &ProcessObject) -> Result<u64, i64> {
         queue: SpinLock::new(VecDeque::new()),
         refs: AtomicU32::new(1),
         log_sink: true,
+        display_server: false,
+        dropped: AtomicU32::new(0),
         kernel_owned: true,
     })) else {
         return Err(ERR_NO_MEMORY);
@@ -2221,6 +2600,8 @@ fn create_log_channel(process: &ProcessObject) -> Result<u64, i64> {
         queue: SpinLock::new(VecDeque::new()),
         refs: AtomicU32::new(1),
         log_sink: false,
+        display_server: false,
+        dropped: AtomicU32::new(0),
         kernel_owned: false,
     })) else {
         let removed = CHANNELS.lock().remove(sink_slot);
@@ -2235,7 +2616,8 @@ fn create_log_channel(process: &ProcessObject) -> Result<u64, i64> {
     if let Some(user) = get_channel(user_slot) {
         *user.peer.lock() = Some(sink_key);
     }
-    match insert_handle_for(process, user_key, RIGHT_WRITE, false) {
+    let rights = RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+    match insert_handle_for(process, user_key, rights, false) {
         Ok(handle) => Ok(handle),
         Err(error) => {
             let _ = CHANNELS.lock().remove(sink_slot);
@@ -2245,200 +2627,348 @@ fn create_log_channel(process: &ProcessObject) -> Result<u64, i64> {
     }
 }
 
-#[cfg(feature = "console-shell")]
-fn create_key_channel(process: &ProcessObject) -> Result<u64, i64> {
-    let Some(source_slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-        peer: SpinLock::new(None),
-        peer_closed: AtomicBool::new(false),
-        queue: SpinLock::new(VecDeque::new()),
+fn create_initramfs_handle(process: &ProcessObject, bytes: &'static [u8]) -> Result<u64, i64> {
+    let Some(slot) = INITRAMFS.lock().insert(Arc::new(InitramfsObject {
+        bytes,
         refs: AtomicU32::new(1),
-        log_sink: false,
-        kernel_owned: true,
     })) else {
         return Err(ERR_NO_MEMORY);
     };
-    let Some(user_slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
+    let object = ObjectKey::new(ObjectKind::Initramfs, slot);
+    match insert_handle_for(process, object, RIGHT_READ, false) {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            let removed = INITRAMFS.lock().remove(slot);
+            drop(removed);
+            Err(error)
+        }
+    }
+}
+
+fn create_display_channel(process: &ProcessObject) -> Result<u64, i64> {
+    let Some(client_slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
         peer: SpinLock::new(None),
         peer_closed: AtomicBool::new(false),
         queue: SpinLock::new(VecDeque::new()),
         refs: AtomicU32::new(1),
         log_sink: false,
+        display_server: false,
+        dropped: AtomicU32::new(0),
         kernel_owned: false,
     })) else {
-        let removed = CHANNELS.lock().remove(source_slot);
+        return Err(ERR_NO_MEMORY);
+    };
+    let Some(server_slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
+        peer: SpinLock::new(None),
+        peer_closed: AtomicBool::new(false),
+        queue: SpinLock::new(VecDeque::new()),
+        refs: AtomicU32::new(1),
+        log_sink: false,
+        display_server: true,
+        dropped: AtomicU32::new(0),
+        kernel_owned: true,
+    })) else {
+        let removed = CHANNELS.lock().remove(client_slot);
         drop(removed);
         return Err(ERR_NO_MEMORY);
     };
-    let source_key = ObjectKey::new(ObjectKind::Channel, source_slot);
-    let user_key = ObjectKey::new(ObjectKind::Channel, user_slot);
-    if let Some(source) = get_channel(source_slot) {
-        *source.peer.lock() = Some(user_key);
+    let client_key = ObjectKey::new(ObjectKind::Channel, client_slot);
+    let server_key = ObjectKey::new(ObjectKind::Channel, server_slot);
+    if let Some(client) = get_channel(client_slot) {
+        *client.peer.lock() = Some(server_key);
     }
-    if let Some(user) = get_channel(user_slot) {
-        *user.peer.lock() = Some(source_key);
+    if let Some(server) = get_channel(server_slot) {
+        *server.peer.lock() = Some(client_key);
     }
-    let handle = match insert_handle_for(process, user_key, RIGHT_READ, false) {
+    let rights = RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+    match insert_handle_for(process, client_key, rights, false) {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            let _ = CHANNELS.lock().remove(client_slot);
+            let _ = CHANNELS.lock().remove(server_slot);
+            Err(error)
+        }
+    }
+}
+
+fn create_input_channel(process: &ProcessObject) -> Result<u64, i64> {
+    let Some(slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
+        peer: SpinLock::new(None),
+        peer_closed: AtomicBool::new(false),
+        queue: SpinLock::new(VecDeque::new()),
+        refs: AtomicU32::new(1),
+        log_sink: false,
+        display_server: false,
+        dropped: AtomicU32::new(0),
+        kernel_owned: false,
+    })) else {
+        return Err(ERR_NO_MEMORY);
+    };
+    let key = ObjectKey::new(ObjectKind::Channel, slot);
+    let rights = RIGHT_READ | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+    let handle = match insert_handle_for(process, key, rights, false) {
         Ok(handle) => handle,
         Err(error) => {
-            let _ = CHANNELS.lock().remove(source_slot);
-            let _ = CHANNELS.lock().remove(user_slot);
+            let removed = CHANNELS.lock().remove(slot);
+            drop(removed);
             return Err(error);
         }
     };
-    let previous = KEY_SOURCE.lock().replace(source_key);
+    let previous = INPUT_ENDPOINT.lock().replace(key);
     if let Some(previous) = previous {
         release_channel_ref(previous.slot);
     }
     Ok(handle)
 }
 
-#[cfg(feature = "console-shell")]
-pub fn inject_key(byte: u8) -> bool {
-    let source_key = match *KEY_SOURCE.lock() {
-        Some(key) => key,
-        None => return false,
+pub fn close_input_channel() {
+    let key = *INPUT_ENDPOINT.lock();
+    let Some(key) = key else {
+        return;
     };
-    let Some(source) = get_channel(source_key.slot) else {
-        *KEY_SOURCE.lock() = None;
-        return false;
-    };
-    let Some(peer_key) = *source.peer.lock() else {
-        return false;
-    };
-    let Some(peer) = get_channel(peer_key.slot) else {
-        return false;
-    };
-    if peer.peer_closed.load(Ordering::Acquire) {
-        return false;
+    if let Some(endpoint) = get_channel(key.slot) {
+        endpoint.peer_closed.store(true, Ordering::Release);
     }
+    wake_channel_readers(key);
+}
+
+fn maybe_queue_loss(endpoint: &ChannelEndpointObject, queue: &mut VecDeque<Message>) {
+    let dropped = endpoint.dropped.load(Ordering::Acquire);
+    if dropped == 0 || queue.len() >= MAX_CHANNEL_QUEUE {
+        return;
+    }
+    if endpoint
+        .dropped
+        .compare_exchange(dropped, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let event = crate::ipc::input::InputEvent::Lost(crate::ipc::input::Lost { dropped });
+    let mut buffer = [0u8; MAX_MESSAGE_BYTES];
+    match event.encode(&mut buffer) {
+        Ok(length) => {
+            if let Some(bytes) = buffer.get(..length) {
+                queue.push_front(Message {
+                    bytes: bytes.to_vec(),
+                    handles: Vec::new(),
+                });
+            } else {
+                endpoint.dropped.fetch_add(dropped, Ordering::AcqRel);
+            }
+        }
+        Err(_) => {
+            endpoint.dropped.fetch_add(dropped, Ordering::AcqRel);
+        }
+    }
+}
+
+fn push_input_message(endpoint_key: ObjectKey, bytes: Vec<u8>) -> bool {
+    let Some(endpoint) = get_channel(endpoint_key.slot) else {
+        return false;
+    };
     let pushed = {
-        let mut queue = peer.queue.lock();
+        let mut queue = endpoint.queue.lock();
         if queue.len() >= MAX_CHANNEL_QUEUE {
+            endpoint.dropped.fetch_add(1, Ordering::AcqRel);
             false
         } else {
             queue.push_back(Message {
-                bytes: alloc::vec![byte],
+                bytes,
                 handles: Vec::new(),
             });
             true
         }
     };
-    drop(source);
+    drop(endpoint);
     if pushed {
-        wake_channel_readers(peer_key);
+        wake_channel_readers(endpoint_key);
     }
     pushed
 }
 
-#[cfg(feature = "console-shell")]
-pub fn close_key_channel() {
-    let source = KEY_SOURCE.lock().take();
-    if let Some(source) = source {
-        release_channel_ref(source.slot);
-    }
+fn log_input_key(key: &InputKey) {
+    let state = if key.pressed { "pressed" } else { "released" };
+    let text = format!(
+        "input: key code={} state={state} timestamp={}\n",
+        key.code, key.timestamp
+    );
+    framework::console::write(text.as_bytes());
 }
 
-#[cfg(feature = "console-shell")]
-pub fn spawn_shell_process(image: &'static [u8]) -> Result<SlabKey, i64> {
-    let (process_key, _pid) = create_process_from_image(image, Vec::new(), 0, true)?;
-    let key = process_key.slot;
-    let Some(process) = get_process(key) else {
-        return Err(ERR_BAD_HANDLE);
+pub fn inject_key_event(key: &InputKey) -> bool {
+    log_input_key(key);
+    let Some(endpoint) = *INPUT_ENDPOINT.lock() else {
+        return false;
     };
-    if let Err(error) = create_log_channel(&process) {
-        cleanup_process_resources(key);
-        let removed = PROCESSES.lock().remove(key);
-        drop(removed);
-        return Err(error);
-    }
-    if let Err(error) = create_key_channel(&process) {
-        cleanup_process_resources(key);
-        let removed = PROCESSES.lock().remove(key);
-        drop(removed);
-        return Err(error);
-    }
-    start_created_process(key, &process, None);
-    Ok(key)
-}
-
-#[cfg(feature = "console-shell")]
-pub fn serve_shell(
-    cpu: usize,
-    key: SlabKey,
-    deadline: u64,
-    mut poll_key: impl FnMut() -> Option<u8>,
-) -> bool {
-    let mut closing = false;
-    loop {
-        let dead =
-            get_process(key).is_none_or(|process| process.state.lock().state == ProcessState::Dead);
-        if dead {
-            break;
-        }
-        if let Some(next) = pop_runnable(cpu) {
-            run_process(cpu, next);
-            flush_log_pending();
-            continue;
-        }
-        cleanup_dead_processes();
-        flush_log_pending();
-        if get_process(key).is_none_or(|process| process.state.lock().state == ProcessState::Dead) {
-            break;
-        }
-        if !closing {
-            if let Some(byte) = poll_key() {
-                let _ = inject_key(byte);
-                continue;
-            }
-            if framework::arch::timer_counter() >= deadline {
-                close_key_channel();
-                closing = true;
-                continue;
-            }
-        }
-        let now = framework::arch::timer_counter();
-        let poll_ticks =
-            timer::duration_to_ticks(Timer::frequency_hz(), Duration::from_millis(10)).max(1);
-        let next_deadline = if closing {
-            now.saturating_add(poll_ticks)
+    let event = crate::ipc::input::InputEvent::Key(crate::ipc::input::KeyEvent {
+        code: key.code,
+        state: if key.pressed {
+            crate::ipc::input::KeyState::Pressed
         } else {
-            deadline.min(now.saturating_add(poll_ticks))
-        };
-        timer::set_tick_deadline(cpu, Some(next_deadline));
-        framework::arch::enable_interrupts();
-        framework::arch::wait_for_interrupt();
-        timer::set_tick_deadline(cpu, None);
-    }
-    flush_log_pending();
-    close_key_channel();
-    let ok = get_process(key).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
+            crate::ipc::input::KeyState::Released
+        },
+        timestamp: key.timestamp,
     });
-    reap_pinned();
-    ok
+    let mut buffer = [0u8; MAX_MESSAGE_BYTES];
+    let Ok(length) = event.encode(&mut buffer) else {
+        return false;
+    };
+    let Some(bytes) = buffer.get(..length) else {
+        return false;
+    };
+    push_input_message(endpoint, bytes.to_vec())
 }
 
-fn create_memory_object(
-    process: &ProcessObject,
-    bytes: &'static [u8],
-    rights: u32,
-) -> Result<u64, i64> {
-    let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
-        backing: SpinLock::new(MemoryBacking::Static(bytes)),
-        refs: AtomicU32::new(1),
-    })) else {
-        return Err(ERR_NO_MEMORY);
-    };
-    let object = ObjectKey::new(ObjectKind::Memory, slot);
-    match insert_handle_for(process, object, rights, false) {
-        Ok(handle) => Ok(handle),
-        Err(error) => {
-            let removed = MEMORIES.lock().remove(slot);
-            drop(removed);
-            Err(error)
+pub fn install_display(framebuffer: Framebuffer) {
+    let mut state = DISPLAY.lock();
+    state.framebuffer = Some(framebuffer);
+    state.owner_pid = None;
+    state.presents = 0;
+}
+
+pub fn release_display_owner(pid: u64) {
+    let cleared = {
+        let mut state = DISPLAY.lock();
+        if state.owner_pid == Some(pid) {
+            state.owner_pid = None;
+            true
+        } else {
+            false
         }
+    };
+    if cleared {
+        framework::console::write(format!("display: owner released pid={pid}\n").as_bytes());
     }
+}
+
+fn elapsed_us(start: u64) -> u32 {
+    let frequency = Timer::frequency_hz();
+    if frequency == 0 {
+        return 0;
+    }
+    let ticks = framework::arch::timer_counter().wrapping_sub(start);
+    let micros = (u128::from(ticks) * 1_000_000) / u128::from(frequency);
+    u32::try_from(micros).unwrap_or(u32::MAX)
+}
+
+fn present_source(
+    pid: u64,
+    source: &[u8],
+    damage: DamageRect,
+) -> Result<crate::ipc::display::PresentResult, crate::ipc::display::Error> {
+    let start = framework::arch::timer_counter();
+    let mut state = DISPLAY.lock();
+    if state.framebuffer.is_none() {
+        return Err(crate::ipc::display::Error::Unsupported);
+    }
+    match state.owner_pid {
+        Some(owner) if owner != pid => return Err(crate::ipc::display::Error::AccessDenied),
+        Some(_) => {}
+        None => state.owner_pid = Some(pid),
+    }
+    let Some(framebuffer) = state.framebuffer.as_ref() else {
+        return Err(crate::ipc::display::Error::Unsupported);
+    };
+    let info = framebuffer.info();
+    framebuffer
+        .present_damage(source, damage)
+        .map_err(|_| crate::ipc::display::Error::InvalidArgument)?;
+    state.presents = state.presents.saturating_add(1);
+    let elapsed = elapsed_us(start);
+    let full = damage.x == 0
+        && damage.y == 0
+        && damage.width == info.width
+        && damage.height == info.height;
+    let area = if full { "full" } else { "damage" };
+    let line = format!(
+        "display: present area={area} width={} height={} us={elapsed} pid={pid}\n",
+        damage.width, damage.height
+    );
+    drop(state);
+    framework::console::write(line.as_bytes());
+    Ok(crate::ipc::display::PresentResult {
+        elapsed_us: elapsed,
+    })
+}
+
+struct KernelDisplayServer<'a> {
+    pid: u64,
+    handles: &'a [HandleEntry],
+}
+
+impl crate::ipc::display::DisplayServer for KernelDisplayServer<'_> {
+    fn get_mode(&mut self) -> Result<crate::ipc::display::Mode, crate::ipc::display::Error> {
+        let state = DISPLAY.lock();
+        let Some(framebuffer) = state.framebuffer.as_ref() else {
+            return Err(crate::ipc::display::Error::Unsupported);
+        };
+        let info = framebuffer.info();
+        Ok(crate::ipc::display::Mode {
+            width: info.width,
+            height: info.height,
+            stride: info.stride,
+            format: DISPLAY_FORMAT_A8R8G8B8,
+            flags: 0,
+        })
+    }
+
+    fn present(
+        &mut self,
+        buffer: crate::ipc::display::MemoryReadHandle,
+        damage: crate::ipc::display::Damage,
+    ) -> Result<crate::ipc::display::PresentResult, crate::ipc::display::Error> {
+        let Some(entry) = self.handles.get(buffer.index as usize) else {
+            return Err(crate::ipc::display::Error::BadHandle);
+        };
+        if entry.object.kind != ObjectKind::Memory || entry.rights & RIGHT_READ == 0 {
+            return Err(crate::ipc::display::Error::AccessDenied);
+        }
+        let Some(memory) = get_memory(entry.object.slot) else {
+            return Err(crate::ipc::display::Error::BadHandle);
+        };
+        let backing = memory.backing.lock();
+        let MemoryBacking::Frames(span) = &*backing else {
+            return Err(crate::ipc::display::Error::InvalidArgument);
+        };
+        present_source(
+            self.pid,
+            span.as_slice(),
+            DamageRect {
+                x: damage.x,
+                y: damage.y,
+                width: damage.width,
+                height: damage.height,
+            },
+        )
+    }
+}
+
+fn process_display_request(
+    pid: u64,
+    bytes: &[u8],
+    handles: &[HandleEntry],
+) -> Result<Vec<u8>, i64> {
+    let mut server = KernelDisplayServer { pid, handles };
+    let response = match crate::ipc::display::dispatch_display(&mut server, bytes, handles.len()) {
+        Ok(response) => response,
+        Err(error) => {
+            framework::console::write(format!("debug: display decode error {error:?}\n").as_bytes());
+            return Err(ERR_INVALID_ARGUMENT);
+        }
+    };
+    let mut output = [0u8; MAX_MESSAGE_BYTES];
+    let length = match response.encode(&mut output) {
+        Ok(length) => length,
+        Err(error) => {
+            framework::console::write(format!("debug: display encode error {error:?}\n").as_bytes());
+            return Err(ERR_NO_SPACE);
+        }
+    };
+    output
+        .get(..length)
+        .map(|slice| slice.to_vec())
+        .ok_or(ERR_NO_SPACE)
 }
 
 fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
@@ -2715,6 +3245,7 @@ pub fn on_tick(cpu: usize) {
 pub fn init_trap_handler() {
     trap::set_user_trap_handler(user_trap_handler);
     timer::set_tick_hook(on_tick);
+    framework::ipi::set_handler(handle_ipi);
 }
 
 pub fn warm_up() {
@@ -2771,6 +3302,8 @@ pub fn warm_up() {
                 queue: SpinLock::new(VecDeque::new()),
                 refs: AtomicU32::new(1),
                 log_sink: false,
+                display_server: false,
+                dropped: AtomicU32::new(0),
                 kernel_owned: false,
             }))
         })
@@ -2806,47 +3339,101 @@ pub fn warm_up() {
     }
 }
 
-pub fn run_init_scenario(init_image: &'static [u8], child_image: &'static [u8]) -> bool {
-    let (address_space, entry, stack) = match load_user_space(init_image) {
-        Ok(loaded) => loaded,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitLoadError {
+    Missing,
+    Archive(initramfs::InitramfsError),
+    Elf(ElfError),
+    Process(i64),
+}
+
+impl fmt::Display for InitLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("no init found"),
+            Self::Archive(error) => write!(f, "malformed initramfs: {error}"),
+            Self::Elf(error) => write!(f, "invalid init ELF: {error}"),
+            Self::Process(code) => write!(f, "process setup failed: {code}"),
+        }
+    }
+}
+
+fn init_image_from_archive(bytes: &'static [u8]) -> Result<&'static [u8], InitLoadError> {
+    let archive = initramfs::parse(bytes).map_err(InitLoadError::Archive)?;
+    archive
+        .lookup("/init")
+        .map(|entry| entry.data)
+        .ok_or(InitLoadError::Missing)
+}
+
+fn start_init_image(
+    image: &'static [u8],
+    archive_bytes: &'static [u8],
+    arg: u64,
+) -> Result<SlabKey, InitLoadError> {
+    let (process_key, process) =
+        create_process_suspended(image, arg, true).map_err(InitLoadError::Process)?;
+    let slot = process_key.slot;
+    let setup = (|| -> Result<(), i64> {
+        create_log_channel(&process)?;
+        create_initramfs_handle(&process, archive_bytes)?;
+        create_display_channel(&process)?;
+        create_input_channel(&process)?;
+        Ok(())
+    })();
+    if let Err(error) = setup {
+        cleanup_process_resources(slot);
+        let removed = PROCESSES.lock().remove(slot);
+        drop(removed);
+        return Err(InitLoadError::Process(error));
+    }
+    start_created_process(slot, &process, None);
+    Ok(slot)
+}
+
+fn start_init_bytes(bytes: &'static [u8], arg: u64) -> Result<SlabKey, InitLoadError> {
+    let image = init_image_from_bytes(bytes)?;
+    start_init_image(image, bytes, arg)
+}
+
+pub fn start_init_from_boot(
+    context: &boot::BootContext,
+    arg: u64,
+) -> Result<SlabKey, InitLoadError> {
+    let bytes = boot::initramfs_bytes(context).ok_or(InitLoadError::Missing)?;
+    start_init_bytes(bytes, arg)
+}
+
+pub fn start_init_embedded(arg: u64) -> Result<SlabKey, InitLoadError> {
+    start_init_bytes(crate::user_images::INITRAMFS_IMAGE, arg)
+}
+
+pub fn init_image_from_bytes(bytes: &'static [u8]) -> Result<&'static [u8], InitLoadError> {
+    let image = init_image_from_archive(bytes)?;
+    load_init_elf(image).map_err(InitLoadError::Elf)?;
+    Ok(image)
+}
+
+pub fn load_init_elf(image: &[u8]) -> Result<(), ElfError> {
+    crate::elf::load_image(image).map(|_| ())
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+pub fn run_init_scenario(init_image: &'static [u8], _child_image: &'static [u8]) -> bool {
+    let init_key = match start_init_image(
+        init_image,
+        crate::user_images::INITRAMFS_IMAGE,
+        7,
+    ) {
+        Ok(key) => key,
         Err(_) => return false,
     };
-    let Some(space_slot) = SPACES.lock().insert(Arc::new(address_space)) else {
-        return false;
-    };
-    let Some(thread_slot) = THREADS.lock().insert(()) else {
-        let removed = SPACES.lock().remove(space_slot);
-        drop(removed);
-        return false;
-    };
-    let pid = NEXT_PID.fetch_add(1, Ordering::AcqRel);
-    let process = Arc::new(ProcessObject::new(pid, true));
-    *process.space.lock() = Some(ObjectKey::new(ObjectKind::AddressSpace, space_slot));
-    *process.thread.lock() = Some(ObjectKey::new(ObjectKind::Thread, thread_slot));
-    {
-        let mut state = process.state.lock();
-        state.saved_frame = Some(TrapFrame::user(entry, stack, 0, 0));
-    }
-    let Some(init_key) = PROCESSES.lock().insert(Arc::clone(&process)) else {
-        let _ = THREADS.lock().remove(thread_slot);
-        let removed = SPACES.lock().remove(space_slot);
-        drop(removed);
-        return false;
-    };
-    if create_log_channel(&process).is_err() {
-        cleanup_process_resources(init_key);
-        let removed = PROCESSES.lock().remove(init_key);
-        drop(removed);
-        return false;
-    }
-    if create_memory_object(&process, child_image, RIGHT_READ | RIGHT_EXECUTE).is_err() {
-        cleanup_process_resources(init_key);
-        let removed = PROCESSES.lock().remove(init_key);
-        drop(removed);
-        return false;
-    }
-    let cpu = policy::choose_new_cpu();
-    place_runnable(cpu, init_key, &process);
     let boot = cpu::current_id();
     let _ = wait_for_process_key(boot, init_key);
     let result = get_process(init_key).is_some_and(|process| {
@@ -2855,6 +3442,445 @@ pub fn run_init_scenario(init_image: &'static [u8], child_image: &'static [u8]) 
     });
     reap_pinned();
     result
+}
+
+pub fn serve_init(
+    cpu: usize,
+    init_key: SlabKey,
+    deadline: u64,
+    mut poll_key: impl FnMut() -> Option<InputKey>,
+    mut pet: impl FnMut(),
+) -> bool {
+    let frequency = Timer::frequency_hz();
+    let poll_ticks = if frequency > 0 {
+        framework::timer::duration_to_ticks(frequency, Duration::from_millis(10)).max(1)
+    } else {
+        500_000
+    };
+    let mut next_poll = framework::arch::timer_counter();
+    let mut closing = false;
+    loop {
+        let dead = get_process(init_key)
+            .is_none_or(|process| process.state.lock().state == ProcessState::Dead);
+        if dead {
+            break;
+        }
+        if let Some(next) = pop_runnable(cpu) {
+            run_process(cpu, next);
+            flush_log_pending();
+            continue;
+        }
+        cleanup_dead_processes();
+        flush_log_pending();
+        if get_process(init_key)
+            .is_none_or(|process| process.state.lock().state == ProcessState::Dead)
+        {
+            break;
+        }
+        let now = framework::arch::timer_counter();
+        if now >= next_poll {
+            if !closing {
+                if let Some(key) = poll_key() {
+                    let _ = inject_key_event(&key);
+                }
+            }
+            pet();
+            next_poll = now.saturating_add(poll_ticks);
+        }
+        if !closing && now >= deadline {
+            close_input_channel();
+            closing = true;
+        }
+        let next_deadline = if closing {
+            now.saturating_add(poll_ticks)
+        } else {
+            deadline.min(now.saturating_add(poll_ticks))
+        }
+        .min(next_poll);
+        timer::set_tick_deadline(cpu, Some(next_deadline));
+        framework::arch::enable_interrupts();
+        framework::arch::wait_for_interrupt();
+        timer::set_tick_deadline(cpu, None);
+    }
+    flush_log_pending();
+    let ok = get_process(init_key).is_some_and(|process| {
+        let state = process.state.lock();
+        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
+    });
+    reap_pinned();
+    ok
+}
+
+pub fn run_init_restart_scenario() -> bool {
+    let init_key = match start_init_embedded(1) {
+        Ok(key) => key,
+        Err(_) => return false,
+    };
+    let boot = cpu::current_id();
+    let frequency = Timer::frequency_hz();
+    let ticks = if frequency > 0 {
+        framework::timer::duration_to_ticks(frequency, Duration::from_millis(1000)).max(1)
+    } else {
+        16_000_000
+    };
+    let deadline = framework::arch::timer_counter().saturating_add(ticks);
+    let ok = serve_init(boot, init_key, deadline, || None, || {});
+    let log = framework::console::early_log();
+    ok && contains_bytes(log, b"shell: crash test")
+        && contains_bytes(log, b"init: shell restart")
+        && contains_bytes(log, b"display: owner released")
+}
+
+pub struct DisplaySelftest {
+    pub full_us: u32,
+    pub damage_us: u32,
+    pub rejected: bool,
+    pub reclaimed: bool,
+    pub pass: bool,
+}
+
+pub fn selftest_display() -> DisplaySelftest {
+    let mut result = DisplaySelftest {
+        full_us: 0,
+        damage_us: 0,
+        rejected: false,
+        reclaimed: false,
+        pass: false,
+    };
+    let Some(info) = DISPLAY
+        .lock()
+        .framebuffer
+        .as_ref()
+        .map(|framebuffer| framebuffer.info())
+    else {
+        return result;
+    };
+    let stride = info.stride as usize;
+    let height = info.height as usize;
+    let Some(size) = stride.checked_mul(height) else {
+        return result;
+    };
+    let pages = size.div_ceil(PAGE_SIZE);
+    let Some(mut span) = FrameSpan::allocate(pages) else {
+        return result;
+    };
+    if let Some(byte) = span.as_mut_slice().get_mut(0) {
+        *byte = 0x11;
+    }
+    release_display_owner(100);
+    release_display_owner(101);
+    let full_damage = DamageRect {
+        x: 0,
+        y: 0,
+        width: info.width,
+        height: info.height,
+    };
+    let full = present_source(100, span.as_slice(), full_damage);
+    let rejected = matches!(
+        present_source(101, span.as_slice(), full_damage),
+        Err(crate::ipc::display::Error::AccessDenied)
+    );
+    release_display_owner(100);
+    let small_damage = DamageRect {
+        x: 0,
+        y: 0,
+        width: info.width.min(32),
+        height: info.height.min(32),
+    };
+    let damage = present_source(101, span.as_slice(), small_damage);
+    release_display_owner(101);
+    result.rejected = rejected;
+    let full_ok = full.is_ok();
+    let damage_ok = damage.is_ok();
+    if let Ok(present) = full {
+        result.full_us = present.elapsed_us;
+    }
+    if let Ok(present) = damage {
+        result.damage_us = present.elapsed_us;
+    }
+    result.reclaimed = rejected && damage_ok;
+    result.pass = rejected && full_ok && damage_ok && result.full_us > 0 && result.damage_us > 0;
+    result
+}
+
+pub struct InputSelftest {
+    pub dropped: u32,
+    pub keys: u32,
+    pub lost_events: u32,
+    pub scope: bool,
+    pub pass: bool,
+}
+
+fn make_input_endpoint() -> Option<(SlabKey, ObjectKey)> {
+    let slot = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
+        peer: SpinLock::new(None),
+        peer_closed: AtomicBool::new(false),
+        queue: SpinLock::new(VecDeque::new()),
+        refs: AtomicU32::new(1),
+        log_sink: false,
+        display_server: false,
+        dropped: AtomicU32::new(0),
+        kernel_owned: false,
+    }))?;
+    Some((slot, ObjectKey::new(ObjectKind::Channel, slot)))
+}
+
+pub fn selftest_input_queue() -> InputSelftest {
+    let mut result = InputSelftest {
+        dropped: 0,
+        keys: 0,
+        lost_events: 0,
+        scope: false,
+        pass: false,
+    };
+    let Some((slot, endpoint_key)) = make_input_endpoint() else {
+        return result;
+    };
+    for index in 0..10u32 {
+        let event = crate::ipc::input::InputEvent::Key(crate::ipc::input::KeyEvent {
+            code: 1,
+            state: crate::ipc::input::KeyState::Pressed,
+            timestamp: u64::from(index),
+        });
+        let mut buffer = [0u8; MAX_MESSAGE_BYTES];
+        if let Ok(length) = event.encode(&mut buffer) {
+            if let Some(bytes) = buffer.get(..length) {
+                let _ = push_input_message(endpoint_key, bytes.to_vec());
+            }
+        }
+    }
+    if let Some(endpoint) = get_channel(slot) {
+        for _ in 0..32 {
+            let message = {
+                let mut queue = endpoint.queue.lock();
+                let message = queue.pop_front();
+                if message.is_some() {
+                    maybe_queue_loss(&endpoint, &mut queue);
+                }
+                message
+            };
+            let Some(message) = message else {
+                break;
+            };
+            match crate::ipc::input::InputEvent::decode(&message.bytes) {
+                Ok(crate::ipc::input::InputEvent::Key(_)) => result.keys += 1,
+                Ok(crate::ipc::input::InputEvent::Lost(lost)) => {
+                    result.lost_events += 1;
+                    result.dropped = result.dropped.saturating_add(lost.dropped);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let removed = CHANNELS.lock().remove(slot);
+    drop(removed);
+    let fake = ProcessObject::new(0, false);
+    let handle = initial_handle(0);
+    result.scope = matches!(lookup_handle(&fake, handle, 0), Err(ERR_BAD_HANDLE));
+    result.pass = result.keys == 8
+        && result.lost_events == 1
+        && result.dropped == 2
+        && result.scope;
+    result
+}
+
+pub struct InitLoaderSelftest {
+    pub missing: bool,
+    pub malformed: bool,
+    pub write_execute: bool,
+    pub pass: bool,
+}
+
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    if let Some(slot) = bytes.get_mut(offset..offset.saturating_add(2)) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    if let Some(slot) = bytes.get_mut(offset..offset.saturating_add(4)) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    if let Some(slot) = bytes.get_mut(offset..offset.saturating_add(8)) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+const TEST_ELF_MACHINE: u16 = 183;
+#[cfg(target_arch = "riscv64")]
+const TEST_ELF_MACHINE: u16 = 243;
+
+fn test_elf(write_execute: bool) -> Vec<u8> {
+    let mut elf = alloc::vec![0u8; 64 + 56];
+    if let Some(header) = elf.get_mut(..64) {
+        if let Some(ident) = header.get_mut(..7) {
+            ident.copy_from_slice(b"\x7fELF\x02\x01\x01");
+        }
+    }
+    put_u16(&mut elf, 16, 2);
+    put_u16(&mut elf, 18, TEST_ELF_MACHINE);
+    put_u32(&mut elf, 20, 1);
+    put_u64(&mut elf, 24, 0x10000);
+    put_u64(&mut elf, 32, 64);
+    put_u16(&mut elf, 52, 64);
+    put_u16(&mut elf, 54, 56);
+    put_u16(&mut elf, 56, 1);
+    put_u32(&mut elf, 64, 1);
+    put_u32(&mut elf, 64 + 4, if write_execute { 7 } else { 5 });
+    put_u64(&mut elf, 64 + 8, 0);
+    put_u64(&mut elf, 64 + 16, 0x10000);
+    put_u64(&mut elf, 64 + 24, 0x10000);
+    put_u64(&mut elf, 64 + 32, 0);
+    put_u64(&mut elf, 64 + 40, 0x1000);
+    put_u64(&mut elf, 64 + 48, 0x1000);
+    elf
+}
+
+fn append_test_cpio(out: &mut Vec<u8>, name: &str, data: &[u8], inode: u32) {
+    out.extend_from_slice(b"070701");
+    for value in [
+        inode,
+        0o100755,
+        0,
+        0,
+        1,
+        0,
+        u32::try_from(data.len()).unwrap_or(0),
+        0,
+        0,
+        0,
+        0,
+        u32::try_from(name.len().saturating_add(1)).unwrap_or(0),
+        0,
+    ] {
+        let text = format!("{value:08x}");
+        out.extend_from_slice(text.as_bytes());
+    }
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    out.extend_from_slice(data);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+}
+
+pub fn selftest_init_loader() -> InitLoaderSelftest {
+    let mut archive = Vec::new();
+    append_test_cpio(&mut archive, "shell", b"shell", 1);
+    append_test_cpio(&mut archive, "TRAILER!!!", &[], 2);
+    let missing = initramfs::parse(&archive)
+        .is_ok_and(|archive| archive.lookup("/init").is_none());
+
+    let mut truncated = archive.clone();
+    truncated.truncate(10);
+    let malformed = initramfs::parse(&truncated).is_err();
+
+    let mut bad_init = Vec::new();
+    append_test_cpio(&mut bad_init, "init", b"not an elf", 1);
+    append_test_cpio(&mut bad_init, "TRAILER!!!", &[], 2);
+    let malformed_elf = initramfs::parse(&bad_init)
+        .ok()
+        .and_then(|archive| archive.lookup("/init").map(|entry| entry.data))
+        .is_some_and(|data| matches!(elf::load_image(data), Err(ElfError::InvalidHeader)));
+
+    let wx_elf = test_elf(true);
+    let write_execute = matches!(
+        elf::load_image(&wx_elf),
+        Err(ElfError::WriteExecuteSegment)
+    );
+    InitLoaderSelftest {
+        missing,
+        malformed: malformed && malformed_elf,
+        write_execute,
+        pass: missing && malformed && malformed_elf && write_execute,
+    }
+}
+
+pub struct UnmapReport {
+    pub online: usize,
+    pub acks: u64,
+    pub shootdowns: u64,
+    pub pass: bool,
+}
+
+pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
+    let mut report = UnmapReport {
+        online: policy::online_cpus().len(),
+        acks: 0,
+        shootdowns: 0,
+        pass: false,
+    };
+    let Some(span) = FrameSpan::allocate(1) else {
+        return report;
+    };
+    let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
+        backing: SpinLock::new(MemoryBacking::Frames(span)),
+        refs: AtomicU32::new(2),
+    })) else {
+        return report;
+    };
+    let object = ObjectKey::new(ObjectKind::Memory, slot);
+    let entry = HandleEntry {
+        object,
+        rights: RIGHT_READ | RIGHT_WRITE | RIGHT_MAP,
+    };
+    let before = tlb_shootdown_stats();
+    let online = policy::online_cpus();
+    let cpu_a = online.first().copied().unwrap_or(cpu::current_id());
+    let cpu_b = online.get(1).copied().unwrap_or(cpu_a);
+    let first = create_process_from_image(child_image, alloc::vec![entry], 6, true);
+    let second = create_process_from_image(child_image, alloc::vec![entry], 7, true);
+    let inserted = usize::from(first.is_ok()) + usize::from(second.is_ok());
+    let (key_a, key_b) = match (first, second) {
+        (Ok((first, _)), Ok((second, _))) => (first.slot, second.slot),
+        (first, second) => {
+            for key in [first.ok().map(|(key, _)| key.slot), second.ok().map(|(key, _)| key.slot)]
+                .into_iter()
+                .flatten()
+            {
+                cleanup_process_resources(key);
+                let removed = PROCESSES.lock().remove(key);
+                drop(removed);
+            }
+            for _ in inserted..2 {
+                release_ref(object);
+            }
+            return report;
+        }
+    };
+    if let Some(process) = get_process(key_a) {
+        start_created_process(key_a, &process, Some(cpu_a));
+    }
+    if let Some(process) = get_process(key_b) {
+        start_created_process(key_b, &process, Some(cpu_b));
+    }
+    let boot = cpu::current_id();
+    let _ = wait_for_process_key(boot, key_a);
+    let _ = wait_for_process_key(boot, key_b);
+    let first_ok = get_process(key_a).is_some_and(|process| {
+        let state = process.state.lock();
+        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
+    });
+    let second_ok = get_process(key_b).is_some_and(|process| {
+        let state = process.state.lock();
+        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
+    });
+    reap_pinned();
+    let after = tlb_shootdown_stats();
+    report.acks = after.1;
+    report.shootdowns = after.0;
+    report.pass = first_ok
+        && second_ok
+        && after.0 > before.0
+        && after.1 == report.online as u64;
+    report
 }
 
 pub fn run_selftest_child(child_image: &'static [u8]) -> bool {

@@ -199,6 +199,20 @@ fn main() -> Result<(), io::Error> {
         String::from("None")
     };
 
+    let initramfs_hint = device_meta
+        .initramfs_address
+        .and_then(|value| usize::try_from(value).ok())
+        .or_else(|| {
+            device_meta.boot_image.as_ref().and_then(|image| {
+                image.base.and_then(|base| {
+                    image
+                        .ramdisk_offset
+                        .and_then(|offset| base.checked_add(offset))
+                        .and_then(|value| usize::try_from(value).ok())
+                })
+            })
+        });
+
     let classes: BTreeMap<String, String> = drivers
         .iter()
         .map(|driver| (driver.name.clone(), driver.class.clone()))
@@ -215,18 +229,23 @@ fn main() -> Result<(), io::Error> {
         prefer_firmware_dtb,
         &probe_pmsg,
         auto_reboot_seconds,
+        initramfs_hint,
     );
     fs::write(path, generated)?;
 
     let user_images = build_userspace(&repo_root, &out_dir, &target_arch)?;
+    let initramfs = build_initramfs(&user_images, &out_dir)?;
     let images_source = format!(
         "pub static INIT_IMAGE: &[u8] = include_bytes!(\"{}\");\n\
          pub static CHILD_IMAGE: &[u8] = include_bytes!(\"{}\");\n\
          #[allow(dead_code)]\n\
-         pub static SHELL_IMAGE: &[u8] = include_bytes!(\"{}\");\n",
+         pub static SHELL_IMAGE: &[u8] = include_bytes!(\"{}\");\n\
+         #[allow(dead_code)]\n\
+         pub static INITRAMFS_IMAGE: &[u8] = include_bytes!(\"{}\");\n",
         user_images.0.display(),
         user_images.1.display(),
-        user_images.2.display()
+        user_images.2.display(),
+        initramfs.display()
     );
     fs::write(out_dir.join("user_images.rs"), images_source)?;
 
@@ -245,6 +264,8 @@ fn build_userspace(
     let shell_source = user_dir.join("shell").join("src").join("main.rs");
     let linker_script = user_dir.join("linker.ld");
     let abi_source = repo_root.join("framework").join("src").join("user_abi.rs");
+    let font_source = repo_root.join("framework").join("src").join("font.rs");
+    let generated_idl = repo_root.join("idl").join("generated").join("spellx_ipc.rs");
     for path in [
         &runtime_source,
         &init_source,
@@ -252,6 +273,8 @@ fn build_userspace(
         &shell_source,
         &linker_script,
         &abi_source,
+        &font_source,
+        &generated_idl,
     ] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
@@ -327,6 +350,75 @@ fn build_userspace(
         &shell_elf,
     )?;
     Ok((init_elf, child_elf, shell_elf))
+}
+
+fn build_initramfs(
+    user_images: &(PathBuf, PathBuf, PathBuf),
+    out_dir: &Path,
+) -> Result<PathBuf, io::Error> {
+    let archive_path = match env::var_os("SPELLX_INITRAMFS_OUT") {
+        Some(path) => PathBuf::from(path),
+        None => out_dir.join("..").join("..").join("..").join("..").join("initramfs.cpio"),
+    };
+    println!("cargo:rerun-if-env-changed=SPELLX_INITRAMFS_OUT");
+    if let Some(parent) = archive_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut archive = Vec::new();
+    let mut inode = 1u32;
+    for (name, path) in [
+        ("init", &user_images.0),
+        ("shell", &user_images.2),
+        ("child", &user_images.1),
+    ] {
+        let data = fs::read(path)?;
+        append_newc_entry(&mut archive, name, &data, inode)?;
+        inode = inode.saturating_add(1);
+    }
+    append_newc_entry(&mut archive, "TRAILER!!!", &[], inode)?;
+    fs::write(&archive_path, &archive)?;
+    Ok(archive_path)
+}
+
+fn append_newc_entry(
+    archive: &mut Vec<u8>,
+    name: &str,
+    data: &[u8],
+    inode: u32,
+) -> Result<(), io::Error> {
+    let file_size = u32::try_from(data.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "initramfs file too large"))?;
+    let name_size = u32::try_from(name.len().saturating_add(1))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "initramfs name too large"))?;
+    archive.extend_from_slice(b"070701");
+    for value in [
+        inode,
+        0o100755,
+        0,
+        0,
+        1,
+        0,
+        file_size,
+        0,
+        0,
+        0,
+        0,
+        name_size,
+        0,
+    ] {
+        let text = format!("{value:08x}");
+        archive.extend_from_slice(text.as_bytes());
+    }
+    archive.extend_from_slice(name.as_bytes());
+    archive.push(0);
+    while !archive.len().is_multiple_of(4) {
+        archive.push(0);
+    }
+    archive.extend_from_slice(data);
+    while !archive.len().is_multiple_of(4) {
+        archive.push(0);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -833,6 +925,7 @@ fn generate_board(
     prefer_firmware_dtb: bool,
     probe_pmsg: &str,
     auto_reboot_seconds: u64,
+    initramfs_hint: Option<usize>,
 ) -> String {
     let mut drivers: Vec<String> = Vec::new();
     for driver in compatibles.values() {
@@ -873,6 +966,10 @@ fn generate_board(
         "    prefer_firmware_dtb: {prefer_firmware_dtb},\n"
     ));
     out.push_str(&format!("    probe_pmsg: {probe_pmsg},\n"));
+    match initramfs_hint {
+        Some(address) => out.push_str(&format!("    initramfs_hint: Some(0x{address:x}),\n")),
+        None => out.push_str("    initramfs_hint: None,\n"),
+    }
     out.push_str("};\n\n");
 
     for driver in unused_drivers {

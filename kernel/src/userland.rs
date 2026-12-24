@@ -1315,12 +1315,7 @@ fn wake_ring_waiters_process(process: &ProcessObject) {
         if !still_waiting {
             return;
         }
-        if let Some(frame) = state.saved_frame.as_mut() {
-            frame.set_result(available as usize, 0);
-        }
-        state.pending = None;
-        state.state = ProcessState::Runnable;
-        let cpu = state.last_cpu;
+        let cpu = make_runnable(&mut state, available as usize);
         drop(state);
         let Some(key) = find_process_key(process) else {
             return;
@@ -1426,26 +1421,22 @@ fn wake_channel_readers(channel: ObjectKey) {
 
 fn wake_event_waiters(event: ObjectKey) {
     sleep_wake_fence();
+    let Some(event_object) = get_event(event.slot) else {
+        return;
+    };
     let keys = PROCESSES.lock().keys();
     for key in keys {
         let Some(process) = get_process(key) else {
             continue;
         };
-        let waiting = {
-            let state = process.state.lock();
-            state.state == ProcessState::Blocked
-                && matches!(
-                    state.pending,
-                    Some(PendingOp::EventWait { event: pending_event })
-                        if pending_event.kind == event.kind && pending_event.slot == event.slot
-                )
-        };
+        // The lock is held from the check to the wakeup. Without it, a process that
+        // another CPU wakes in between can already wait for something else.
+        let mut state = process.state.lock();
+        let waiting = state.state == ProcessState::Blocked
+            && matches!(state.pending, Some(PendingOp::EventWait { event: own }) if own == event);
         if !waiting {
             continue;
         }
-        let Some(event_object) = get_event(event.slot) else {
-            continue;
-        };
         let claimed = event_object
             .signaled
             .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -1453,57 +1444,38 @@ fn wake_event_waiters(event: ObjectKey) {
             })
             .is_ok();
         if !claimed {
-            continue;
+            return;
         }
-        let mut state = process.state.lock();
-        if state.state != ProcessState::Blocked {
-            event_object
-                .signaled
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                    value.checked_add(1)
-                })
-                .ok();
-            continue;
-        }
-        if let Some(frame) = state.saved_frame.as_mut() {
-            frame.set_result(0, 0);
-        }
-        state.pending = None;
-        state.state = ProcessState::Runnable;
-        let cpu = state.last_cpu;
+        let cpu = make_runnable(&mut state, 0);
         drop(state);
         enqueue_on_cpu(cpu, key, &process);
     }
 }
 
+/// Ends the wait of a blocked process with this result and returns the CPU that it ran on.
+fn make_runnable(state: &mut ProcessStateData, result: usize) -> usize {
+    if let Some(frame) = state.saved_frame.as_mut() {
+        frame.set_result(result, 0);
+    }
+    state.pending = None;
+    state.state = ProcessState::Runnable;
+    state.last_cpu
+}
+
 fn wake_process_waiters(dead_key: SlabKey, exit_code: i64) {
+    let dead = ObjectKey::new(ObjectKind::Process, dead_key);
     let keys = PROCESSES.lock().keys();
     for key in keys {
         let Some(process) = get_process(key) else {
             continue;
         };
-        let waiting = {
-            let state = process.state.lock();
-            state.state == ProcessState::Blocked
-                && matches!(
-                    state.pending,
-                    Some(PendingOp::ProcessWait { target })
-                        if target.kind == ObjectKind::Process && target.slot == dead_key
-                )
-        };
+        let mut state = process.state.lock();
+        let waiting = state.state == ProcessState::Blocked
+            && matches!(state.pending, Some(PendingOp::ProcessWait { target }) if target == dead);
         if !waiting {
             continue;
         }
-        let mut state = process.state.lock();
-        if state.state != ProcessState::Blocked {
-            continue;
-        }
-        if let Some(frame) = state.saved_frame.as_mut() {
-            frame.set_result(exit_code as usize, 0);
-        }
-        state.pending = None;
-        state.state = ProcessState::Runnable;
-        let cpu = state.last_cpu;
+        let cpu = make_runnable(&mut state, exit_code as usize);
         drop(state);
         enqueue_on_cpu(cpu, key, &process);
     }

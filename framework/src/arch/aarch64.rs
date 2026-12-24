@@ -295,6 +295,50 @@ pub fn enable_pan() -> bool {
     true
 }
 
+const SCTLR_UMA: u64 = 1 << 9;
+
+/// Keeps programs away from the interrupt mask, the timers and the performance
+/// counters. The registers that decide this are undefined after a reset, and the
+/// firmware may have used them.
+pub fn close_user_registers() {
+    write_sctlr_el1(read_sctlr_el1() & !SCTLR_UMA);
+    let features: u64;
+    // SAFETY: CNTKCTL_EL1 only controls what EL0 may access, and
+    // ID_AA64DFR0_EL1 is a read-only feature register.
+    unsafe {
+        asm!(
+            "msr cntkctl_el1, xzr",
+            "mrs {}, id_aa64dfr0_el1",
+            out(reg) features,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let counters = (features >> 8) & 0xf;
+    if counters != 0 && counters != 0xf {
+        // SAFETY: the feature register reports the PMUv3 registers.
+        unsafe {
+            asm!(
+                "msr pmuserenr_el0, xzr",
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+    // SAFETY: a barrier only orders the writes above.
+    unsafe {
+        asm!("isb", options(nostack, preserves_flags));
+    }
+}
+
+/// Whether programs are still kept away from the interrupt mask and the timers.
+pub fn user_registers_closed() -> bool {
+    let timers: u64;
+    // SAFETY: CNTKCTL_EL1 is a readable control register.
+    unsafe {
+        asm!("mrs {}, cntkctl_el1", out(reg) timers, options(nomem, nostack, preserves_flags));
+    }
+    timers & 0x303 == 0 && read_sctlr_el1() & SCTLR_UMA == 0
+}
+
 pub fn write_mair_el1(value: u64) {
     // SAFETY: memory attribute configuration; caller flushes TLBs afterwards.
     unsafe {

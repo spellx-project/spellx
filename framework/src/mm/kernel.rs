@@ -628,6 +628,7 @@ fn activate_aarch64(root: usize) -> Protections {
 #[cfg(target_arch = "riscv64")]
 fn activate_riscv(root: usize, svpbmt: bool) -> Protections {
     crate::arch::riscv64::clear_sum_mxr();
+    crate::arch::riscv64::close_user_registers();
     crate::arch::without_interrupts(|| {
         let satp = (8u64 << 60) | ((root as u64) >> 12);
         crate::arch::riscv64::write_satp(satp);
@@ -656,6 +657,7 @@ fn protect_cpu() -> bool {
     // Write permission implies execute-never.
     let sctlr = crate::arch::aarch64::read_sctlr_el1() | (1 << 19);
     crate::arch::aarch64::write_sctlr_el1(sctlr);
+    crate::arch::aarch64::close_user_registers();
     crate::arch::aarch64::enable_pan()
 }
 
@@ -668,6 +670,7 @@ pub(crate) fn protect_secondary_cpu() {
     #[cfg(target_arch = "riscv64")]
     {
         crate::arch::riscv64::clear_sum_mxr();
+        crate::arch::riscv64::close_user_registers();
     }
 }
 
@@ -676,11 +679,12 @@ pub fn cpu_protections_active() -> bool {
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     {
         let wxn = crate::arch::aarch64::read_sctlr_el1() & (1 << 19) != 0;
-        wxn && (!crate::arch::aarch64::has_pan() || crate::arch::aarch64::pan_active())
+        wxn && crate::arch::aarch64::user_registers_closed()
+            && (!crate::arch::aarch64::has_pan() || crate::arch::aarch64::pan_active())
     }
     #[cfg(all(target_os = "none", target_arch = "riscv64"))]
     {
-        crate::arch::riscv64::sum_mxr_clear()
+        crate::arch::riscv64::sum_mxr_clear() && crate::arch::riscv64::user_registers_closed()
     }
     #[cfg(not(target_os = "none"))]
     {

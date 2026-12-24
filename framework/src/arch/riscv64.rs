@@ -167,13 +167,6 @@ pub fn write_stvec(value: u64) {
     }
 }
 
-pub fn write_sscratch(value: u64) {
-    // SAFETY: installing the trap stack pointer.
-    unsafe {
-        asm!("csrw sscratch, {}", in(reg) value, options(nomem, nostack, preserves_flags));
-    }
-}
-
 pub fn write_sepc(value: u64) {
     // SAFETY: writing the exception return address is part of trap setup.
     unsafe {
@@ -214,6 +207,28 @@ pub fn clear_sum_mxr() {
     unsafe {
         asm!("csrc sstatus, {}", in(reg) clear, options(nostack, preserves_flags));
     }
+}
+
+/// Keeps programs away from the cycle, time and instruction counters. The register
+/// that decides this is undefined after a reset, and the firmware may have set it.
+pub fn close_user_registers() {
+    // SAFETY: scounteren only controls what user mode may read.
+    unsafe {
+        asm!(
+            "csrw scounteren, zero",
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+/// Whether programs are still kept away from the counters.
+pub fn user_registers_closed() -> bool {
+    let counters: u64;
+    // SAFETY: scounteren is a readable control register.
+    unsafe {
+        asm!("csrr {}, scounteren", out(reg) counters, options(nomem, nostack, preserves_flags));
+    }
+    counters == 0
 }
 
 pub fn sum_mxr_clear() -> bool {

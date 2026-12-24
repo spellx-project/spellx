@@ -275,7 +275,10 @@ size 2048, kernel `0x10008000`, ramdisk `0x11000000`, tags `0x10000100`,
 `os_version 0x1a00017b`, empty name and command line); pass `--device-toml
 devices/galaxy-a30s/device.toml` to read that table directly. It accepts the
 SpellX ELF kernel and converts it to raw arm64 Image bytes through
-`tools/bootimg`, then validates the image. See
+`tools/bootimg`, then validates the image. Pass the archive that the kernel build
+wrote next to the kernel with
+`--ramdisk target/aarch64-unknown-none/debug/initramfs.cpio`; the kernel does not
+read compressed archives. See
 [`tools/bootimg/README.md`](../../tools/bootimg/README.md) for the builder and
 inspector commands. The equivalent direct `mkbootimg` invocation is:
 
@@ -292,7 +295,7 @@ mkbootimg \
   --board "" \
   --cmdline "" \
   --kernel Image \
-  --ramdisk initramfs.cpio.gz \
+  --ramdisk initramfs.cpio \
   -o boot.img
 ```
 
@@ -306,9 +309,9 @@ cargo run -p bootimg -- inspect ../reports/a30s-boot-backup.img
 
 The normal `galaxy-a30s` BOOT image includes the `console-shell` feature. It
 installs the `simple-framebuffer` text console at `0xec000000` (720x1560,
-`a8r8g8b8`, stride 2880), starts a userspace shell with a write-only log
-channel in handle 0 and a read-only key channel in handle 1, and shows the
-shell output on the framebuffer through the kernel console writer. The shell
+`a8r8g8b8`, stride 2880) and starts `/init` from the initramfs. `init` starts
+the console shell, which draws its screen through the display channel and reads
+keys from the input channel; `docs/handles.md` lists the handles. The shell
 offers `help`, `keys`, `status` and `about`; Volume Up and Volume Down move the
 selection and Power runs the selected command.
 
@@ -317,13 +320,23 @@ block at `0x11cb0000`: the GPA1 data register is at offset `0x64` and pins 5,
 6 and 7 are active-low Volume Up, Volume Down and Power. The board devicetree
 adds the pinctrl node as an embedded fallback and the live firmware devicetree
 supply the same node on the phone. The kernel reads GPA1 DAT without changing
-the pinmux, debounces each press for two 10 ms polls and injects one-byte
-`u`, `d` or `p` messages into the shell key channel. The key source has not
+the pinmux, debounces each press for two 10 ms polls and sends press and
+release events with a timestamp to the input channel. The key source has not
 been validated on physical hardware.
+
+The three CI images carry the initramfs as the ramdisk of the boot image. The
+kernel finds it through `linux,initrd-start` and `linux,initrd-end` in the
+devicetree that the bootloader passes. Whether S-Boot fills these in for this
+image has not been checked on the phone. Every image prints the answer as one line,
+`initramfs: base=0x... len=...` or `initramfs: none`, and the probe image writes
+it into its ramoops record. Without an initramfs from the bootloader the console
+image prints `console: no initramfs from firmware, using the built-in one` and
+starts the copy inside the kernel, and the selftest image reports
+`selftest: boot initramfs pass=false`.
 
 The shell runs for the board `auto_reboot_seconds` delay (10 seconds). The
 kernel arms the S3C2410 watchdog for 30 seconds before starting the shell,
-closes the key channel when the delay expires, waits for the shell to exit,
+closes the input channel when the delay expires, waits for the shell to exit,
 prints `console: shell pass=true` or `console: shell pass=false`, writes the
 marker and early boot log to the TWRP pmsg ramoops record at `0x92404000`,
 sets the Samsung recovery reason and resets through PMU `SWRESET` with a PSCI

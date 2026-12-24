@@ -160,15 +160,15 @@ jobs:
       - run: bash ci/install-apt-packages.sh dtc target/ci-apt/dtc
       - run: cargo build -p spellx-kernel --target aarch64-unknown-none --bin spellx --features galaxy-a30s --target-dir target/a30s/build/boot
       - run: cargo run -q -p bootimg -- validate-kernel target/a30s/build/boot/aarch64-unknown-none/debug/spellx
-      - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/boot/aarch64-unknown-none/debug/spellx --output target/a30s/boot.img
+      - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/boot/aarch64-unknown-none/debug/spellx --ramdisk target/a30s/build/boot/aarch64-unknown-none/debug/initramfs.cpio --output target/a30s/boot.img
       - run: cargo run -q -p bootimg -- check --require-kernel-header target/a30s/boot.img
       - run: cargo build -p spellx-kernel --target aarch64-unknown-none --bin spellx --features galaxy-a30s,selftest --target-dir target/a30s/build/selftest
       - run: cargo run -q -p bootimg -- validate-kernel target/a30s/build/selftest/aarch64-unknown-none/debug/spellx
-      - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/selftest/aarch64-unknown-none/debug/spellx --output target/a30s/boot-selftest.img
+      - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/selftest/aarch64-unknown-none/debug/spellx --ramdisk target/a30s/build/selftest/aarch64-unknown-none/debug/initramfs.cpio --output target/a30s/boot-selftest.img
       - run: cargo run -q -p bootimg -- check --require-kernel-header target/a30s/boot-selftest.img
       - run: cargo build -p spellx-kernel --target aarch64-unknown-none --bin spellx --features galaxy-a30s,a30s-probe --target-dir target/a30s/build/probe
       - run: cargo run -q -p bootimg -- validate-kernel target/a30s/build/probe/aarch64-unknown-none/debug/spellx
-      - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/probe/aarch64-unknown-none/debug/spellx --output target/a30s/boot-probe.img
+      - run: scripts/a30s-boot-image.sh --kernel target/a30s/build/probe/aarch64-unknown-none/debug/spellx --ramdisk target/a30s/build/probe/aarch64-unknown-none/debug/initramfs.cpio --output target/a30s/boot-probe.img
       - run: cargo run -q -p bootimg -- check --require-kernel-header target/a30s/boot-probe.img
       - name: Write sidecar hashes and CI markers
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

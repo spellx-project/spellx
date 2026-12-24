@@ -4137,7 +4137,14 @@ pub fn protection_checks() -> (u32, u32) {
 
 /// Loads a program whose headers were damaged one byte at a time. Every load has
 /// to fail or succeed cleanly and give its memory back.
+///
+/// Another CPU can still be freeing what an earlier test used, which changes the amount
+/// of free memory once. A leak changes it in every attempt.
 pub fn run_damaged_program_scenario(image: &'static [u8]) -> bool {
+    (0..3).any(|_| load_damaged_programs(image))
+}
+
+fn load_damaged_programs(image: &'static [u8]) -> bool {
     const HEADERS: usize = 64 + 4 * 56;
     let free = framework::mm::frame::GLOBAL.stats().free;
     let mut damaged = image.to_vec();

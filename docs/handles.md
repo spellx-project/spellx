@@ -106,15 +106,18 @@ were written are moved: the sender's handles are closed and no longer usable.
 An Event/Port object can be awaited with `event_wait` and signalled with
 `event_signal`. Waiting blocks until the event is signalled. A MemoryObject is
 created with `memory_create` and mapped into the caller address space with
-`memory_map`. Mapping requires the MAP right on the handle and a compatible
-right in the protection bitmask. Mappings never combine write and execute,
-giving W^X.
+`memory_map`. Mapping requires the MAP and READ rights on the handle, and WRITE
+makes the mapping writable. A mapping is never executable.
 
 ## Address spaces and copy-then-validate
 
 Every process has its own user page tables. User pages are mapped read-only,
-read-write, read-execute or device, never write-execute. The kernel address
-space is separate.
+read-write or read-execute, never write-execute. The kernel address space is
+separate.
+
+Every register of a process is its own, the floating-point registers and the
+thread pointer (`TPIDR_EL0` or `tp`) included. A new process starts with zero in all of
+them except the stack pointer and its argument.
 
 System call arguments are never dereferenced as user pointers directly. The
 kernel validates a requested user range against the pages of the caller's
@@ -123,10 +126,9 @@ contents. For outputs, the kernel validates the writable user pages before
 copying results back. This avoids checking a pointer and then using user memory
 that could have changed afterwards.
 
-On AArch64 the kernel runs with TTBR0 cleared because ARMv8.0 has no PAN, so
-user pages are never accessed through user virtual addresses from EL1. On RV64
-the kernel keeps `sstatus.SUM` and `sstatus.MXR` clear and copies through the
-S-mode direct map. A user fault, including a translation or permission fault
+The kernel copies through its own mapping of all memory and never uses a user
+address itself. Where the CPU can enforce this, it does: with PAN on AArch64 and with
+`sstatus.SUM` clear on RV64. A user fault, including a translation or permission fault
 on a user page, kills the faulting process, logs one line and returns control
 to the kernel. The kernel does not panic and keeps running.
 
@@ -142,14 +144,14 @@ the second return register sets it to 0.
 |---|---|---|---|---|
 | 0 | `exit` | `code`: exit status (low 8 bits) | does not return | none |
 | 1 | `channel_create` | none | first result: first endpoint handle, second result: second endpoint handle | `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
-| 2 | `channel_write` | `channel`, `buffer`, `length`, `handles`, `handle_count` | bytes accepted | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_BAD_POINTER`, `ERR_MESSAGE_TOO_LARGE`, `ERR_PEER_CLOSED`, `ERR_NO_SPACE`, `ERR_UNSUPPORTED` |
+| 2 | `channel_write` | `channel`, `buffer`, `length`, `handles`, `handle_count` | bytes accepted | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_BAD_POINTER`, `ERR_MESSAGE_TOO_LARGE`, `ERR_PEER_CLOSED`, `ERR_NO_MEMORY`, `ERR_NO_SPACE`, `ERR_UNSUPPORTED` |
 | 3 | `channel_read` | `channel`, `buffer`, `length`, `handles`, `max_handles` | first: bytes received, second: handle count | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_BAD_POINTER`, `ERR_MESSAGE_TOO_LARGE`, `ERR_PEER_CLOSED`, `ERR_NO_SPACE` |
 | 4 | `handle_duplicate` | `handle`, `rights` | new handle | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_NO_SPACE` |
 | 5 | `handle_close` | `handle` | 0 on success | `ERR_BAD_HANDLE` |
 | 6 | `handle_rights` | `handle` | current rights mask | `ERR_BAD_HANDLE` |
 | 7 | `memory_create` | `size` | MemoryObject handle | `ERR_INVALID_ARGUMENT`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
-| 8 | `memory_map` | `memory` | mapped user address | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT`, `ERR_NO_SPACE` |
-| 9 | `ring_enter` | `ring`, `min_complete` | available completion count | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT`, `ERR_NO_SPACE` |
+| 8 | `memory_map` | `memory` | mapped user address | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
+| 9 | `ring_enter` | `ring`, `min_complete` | available completion count | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
 | 10 | `event_create` | none | Event handle | `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
 | 11 | `event_wait` | `event` | 0 on success | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED` |
 | 12 | `event_signal` | `event` | 0 on success | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED` |

@@ -782,10 +782,11 @@ fn reprogram_cpu(cpu: usize) {
     // `programmed` and the hardware change together. An interrupt between the two
     // would find them disagreeing, leave an expired deadline in place and be
     // taken again at once, forever.
-    crate::arch::without_interrupts(|| reprogram_masked(cpu));
+    crate::arch::without_interrupts(|| reprogram_masked(cpu, false));
 }
 
-fn reprogram_masked(cpu: usize) {
+/// With `force` the hardware is written even if it should already be right.
+fn reprogram_masked(cpu: usize, force: bool) {
     let Some(timer) = cpu_timer(cpu) else {
         return;
     };
@@ -817,12 +818,12 @@ fn reprogram_masked(cpu: usize) {
     match earliest {
         Some(deadline) => {
             let previous = timer.programmed.swap(deadline, Ordering::AcqRel);
-            if previous != deadline {
+            if force || previous != deadline {
                 crate::arch::timer_program(deadline);
             }
         }
         None => {
-            if timer.programmed.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
+            if timer.programmed.swap(u64::MAX, Ordering::AcqRel) != u64::MAX || force {
                 crate::arch::timer_disable();
             }
         }
@@ -884,7 +885,7 @@ pub(crate) fn timer_expired(cpu: usize) {
             waker.wake();
         }
         // Deadlines set while the test owned the timer are still waiting.
-        reprogram_cpu(cpu);
+        reprogram_masked(cpu, true);
         return;
     }
     if let Some(next) = interval_next {
@@ -909,9 +910,9 @@ pub(crate) fn timer_expired(cpu: usize) {
     if let Some(hook) = hook {
         hook(cpu);
     }
-    // Keep programmed in sync so reprogram either disarms the expired timer
-    // or points it at the next future waiter or slice deadline.
-    reprogram_cpu(cpu);
+    // The interrupt is here, so the hardware is armed whatever `programmed` says.
+    // Trusting it could leave the timer asserted and this handler running forever.
+    reprogram_masked(cpu, true);
 }
 
 #[cfg(test)]

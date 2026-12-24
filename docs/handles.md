@@ -4,7 +4,9 @@
 
 This document is the reference for the SpellX native user ABI. The constants
 and ring helpers live in `framework/src/user_abi.rs`. The design decision is
-recorded in `docs/rfc/0004-handles-ipc-and-user-mode.md`.
+recorded in `docs/rfc/0004-handles-ipc-and-user-mode.md`. The messages that the
+display, input and shell channels carry are defined in `idl/` and described in
+`docs/rfc/0005-interface-definition-language.md`.
 
 ## Handle model
 
@@ -61,6 +63,7 @@ Rights bits:
 | MemoryObject | READ, WRITE, DUPLICATE, TRANSFER, MAP, EXECUTE |
 | ChannelEndpoint | READ, WRITE, DUPLICATE, TRANSFER |
 | Event/Port | WAIT, SIGNAL, DUPLICATE, TRANSFER |
+| Initramfs | READ, DUPLICATE, TRANSFER |
 
 A handle may hold a subset of its type's allowed rights. `handle_duplicate`
 with a requested mask that is not a subset fails with `ERR_ACCESS_DENIED`.
@@ -76,6 +79,7 @@ Rights are never added after creation.
 | `MAX_HANDLE_TABLE` | 64 slots per process |
 | `MAX_PROCESS_HANDLES` | 64 slots per process |
 | `MAX_INITIAL_HANDLES` | 8 initial handles on `spawn` |
+| `MAX_INITRAMFS_PATH` | 64 path bytes in `initramfs_open` |
 | `RING_HEADER_SIZE` | 64 bytes |
 | `RING_SUBMIT_CAPACITY` | 8 submission entries |
 | `RING_SUBMIT_ENTRY_SIZE` | 48 bytes |
@@ -151,6 +155,8 @@ the second return register sets it to 0.
 | 13 | `spawn` | `image`, `handles`, `handle_count`, `argument` | first result: Process handle, second result: pid | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_BAD_POINTER`, `ERR_INVALID_ARGUMENT`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
 | 14 | `process_wait` | `process` | exit code in 0..255 | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT` |
 | 15 | `yield` | none | 0 | none |
+| 16 | `memory_unmap` | `address` | 0 on success | `ERR_BAD_HANDLE`, `ERR_INVALID_ARGUMENT` |
+| 17 | `initramfs_open` | `initramfs`, `path`, `length` | MemoryObject handle | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_BAD_POINTER`, `ERR_INVALID_ARGUMENT`, `ERR_NOT_FOUND`, `ERR_UNSUPPORTED`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
 
 Details:
 
@@ -165,9 +171,19 @@ Details:
   handle's rights and of the object type's allowed rights. A zero mask is
   rejected with `ERR_ACCESS_DENIED`.
 - `memory_create` accepts sizes from 1 byte to 1 MiB and allocates zeroed
-  frames. `memory_map` maps the whole MemoryObject read-write at the next user
-  mapping address and returns that address. The mapping never has execute
-  permission.
+  frames. `memory_map` maps the whole MemoryObject at the next user mapping
+  address and returns that address. The mapping is read-write when the handle has
+  READ and WRITE and read-only when it has READ alone. It never has execute
+  permission. A MemoryObject opened from the initramfs cannot be mapped.
+- `memory_unmap` takes the address that `memory_map` returned and removes the
+  whole mapping. Before it returns, every online CPU has dropped its cached
+  translations, so no other CPU can still reach the memory through this address
+  space. If a CPU does not answer within one second, the kernel logs it and keeps
+  the frames allocated instead of reusing them. Mapping addresses are not reused
+  while the process runs.
+- `initramfs_open` looks up a file in the initramfs. A leading `/` or `./` is
+  ignored, and a path with a `..` component is not found. The returned handle has
+  READ and EXECUTE and can be passed to `spawn` as the image.
 - `ring_enter` consumes pending submissions, completes channel reads whose
   messages are available, and blocks while a submitted channel read has no
   message yet. It resumes with the number of completions currently available;
@@ -332,6 +348,22 @@ runtime wraps these in `Ring::new`, `Ring::init`, `Ring::push_read`,
 handle array address), `Ring::push_raw`, `Ring::enter` and
 `Ring::pop_completion`.
 
+## Initial handles of init
+
+The kernel starts `/init` from the initramfs with these handles:
+
+| Slot | Object | Rights | Interface |
+|---|---|---|---|
+| 0 | kernel log channel | WRITE, DUPLICATE, TRANSFER | text, or `ConsoleShell` events |
+| 1 | initramfs | READ | `initramfs_open` |
+| 2 | display channel | READ, WRITE, DUPLICATE, TRANSFER | `Display` |
+| 3 | input channel | READ, DUPLICATE, TRANSFER | `Input` |
+
+`init` starts the console shell with duplicates of the log, display and input
+handles in slots 0, 1 and 2. It waits for the shell and starts it again after a
+crash, at most three times. The display and input services run in the kernel, and
+a process without these handles can reach neither.
+
 ## Error and exit codes
 
 | Value | Name |
@@ -345,6 +377,7 @@ handle array address), `Ring::push_raw`, `Ring::enter` and
 | -7 | `ERR_NO_MEMORY` |
 | -8 | `ERR_NO_SPACE` |
 | -9 | `ERR_UNSUPPORTED` |
+| -10 | `ERR_NOT_FOUND` |
 | 0 | `EXIT_NORMAL` |
 | 254 | `EXIT_FAULT` |
 
@@ -360,5 +393,6 @@ objects and rights, channels with moved handles, events, memory objects,
 `spawn` and `process_wait`, ring submissions and completions for channel read
 and write operations including moved handles, pending out-of-order completions
 and full-ring backpressure, EL0/U-mode system call entry, separate user page tables and
-user-fault process kill with a single log line. There are no file descriptors,
-no fork, no signals, no demand paging and no device access from userspace.
+user-fault process kill with a single log line. Display and input reach a process
+only through its handles. There are no file descriptors, no fork, no signals, no
+demand paging and no direct device access from userspace.

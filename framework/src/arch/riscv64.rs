@@ -110,9 +110,11 @@ pub fn timer_program(deadline: u64) {
 
 pub fn timer_disable() {
     if sstc_detected() {
-        // SAFETY: writing all ones to stimecmp suppresses the timer interrupt.
+        // QEMU 8.2 leaves a pending timer interrupt asserted when stimecmp is
+        // set to all ones, so park the comparator at a far future deadline.
+        // SAFETY: a deadline that is never reached suppresses the interrupt.
         unsafe {
-            asm!("csrw 0x14d, {}", in(reg) u64::MAX, options(nomem, nostack, preserves_flags));
+            asm!("csrw 0x14d, {}", in(reg) u64::MAX >> 1, options(nomem, nostack, preserves_flags));
         }
     } else {
         crate::sbi::set_timer(u64::MAX);

@@ -240,6 +240,8 @@ jobs:
       - run: scripts/run-qemu-selftest.sh aarch64
       # A CPU with FEAT_PAN, which the default model does not have.
       - run: SELFTEST_CPU=cortex-a76 scripts/run-qemu-selftest.sh aarch64
+      # Optimised, so that the latency lines are worth comparing.
+      - run: SELFTEST_PROFILE=release scripts/run-qemu-selftest.sh aarch64
       - run: scripts/run-qemu-selftest-wx.sh aarch64
       - run: scripts/run-qemu-console.sh aarch64
       - run: scripts/run-qemu-a30s-topology.sh
@@ -258,5 +260,6 @@ jobs:
           key: apt-linux-qemu-riscv-${{ hashFiles('ci/apt-packages.txt') }}
       - run: bash ci/install-apt-packages.sh qemu-riscv target/ci-apt/qemu-riscv
       - run: scripts/run-qemu-selftest.sh riscv64
+      - run: SELFTEST_PROFILE=release scripts/run-qemu-selftest.sh riscv64
       - run: scripts/run-qemu-selftest-wx.sh riscv64
       - run: scripts/run-qemu-console.sh riscv64

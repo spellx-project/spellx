@@ -43,11 +43,21 @@ if ! command -v "$qemu_bin" >/dev/null 2>&1; then
     exit 1
 fi
 
-cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
-    --target "$target" --bin spellx --features "$features,selftest"
+profile="${SELFTEST_PROFILE:-dev}"
+case "$profile" in
+    dev) output="debug" ;;
+    release) output="release" ;;
+    *)
+        echo "error: unsupported profile '$profile'" >&2
+        exit 2
+        ;;
+esac
 
-kernel="$repo_root/target/$target/debug/spellx"
-initrd="$repo_root/target/$target/debug/initramfs.cpio"
+cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
+    --target "$target" --bin spellx --features "$features,selftest" --profile "$profile"
+
+kernel="$repo_root/target/$target/$output/spellx"
+initrd="$repo_root/target/$target/$output/initramfs.cpio"
 log="$repo_root/target/qemu-selftest-$arch.log"
 mkdir -p "$repo_root/target"
 if [[ "$arch" == "aarch64" ]]; then
@@ -150,6 +160,8 @@ for expected in \
     "selftest: user registers pass=true" \
     "selftest: kernel tasks finished=" \
     "selftest: dma cache maintenance pass=true" \
+    "latency: process_us=" \
+    "selftest: latency measured pass=true" \
     "selftest: malformed system calls pass=true" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \
     "selftest: memory exhaustion pass=true" \

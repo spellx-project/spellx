@@ -4115,37 +4115,48 @@ pub fn run_ping_scenario(child_image: &'static [u8]) -> bool {
     let online = policy::online_cpus();
     let cpu_a = online.first().copied().unwrap_or(cpu::current_id());
     let cpu_b = online.get(1).copied().unwrap_or(cpu_a);
+    time_ping(child_image, cpu_a, cpu_b).is_some()
+}
+
+/// Runs two programs that send each other messages and returns how long it took.
+/// Returns `None` when a program failed.
+pub fn time_ping(child_image: &'static [u8], cpu_a: usize, cpu_b: usize) -> Option<u64> {
     let owner = ProcessObject::new(0, false);
     if !matches!(
         syscall_channel_create(&owner),
         DispatchOutcome::Return(result) if result.value > 0
     ) {
-        return false;
+        return None;
     }
     let ends = owner.handles.lock().take_all();
     let mut keys = Vec::new();
+    let mut start = 0;
     for ((end, arg), target) in ends.into_iter().zip([8u64, 9]).zip([cpu_a, cpu_b]) {
         let Ok((key, _)) = create_process_from_image(child_image, alloc::vec![end], arg, true)
         else {
             release_ref(end.object);
             continue;
         };
-        if let Some(process) = get_process(key.slot) {
-            start_created_process(key.slot, &process, Some(target));
+        keys.push((key.slot, target));
+    }
+    for (key, target) in &keys {
+        if let Some(process) = get_process(*key) {
+            start = framework::arch::timer_counter();
+            start_created_process(*key, &process, Some(*target));
         }
-        keys.push(key.slot);
     }
     let boot = cpu::current_id();
     let mut pass = keys.len() == 2;
-    for key in keys {
+    for (key, _) in keys {
         let _ = wait_for_process_key(boot, key);
         pass &= get_process(key).is_some_and(|process| {
             let state = process.state.lock();
             state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
         });
     }
+    let elapsed = framework::arch::timer_counter().wrapping_sub(start);
     reap_pinned();
-    pass
+    pass.then_some(elapsed)
 }
 
 /// Runs a program that calls the kernel with bad and random arguments.
@@ -4268,18 +4279,18 @@ fn spawn_pinned_on_cpu(image: &'static [u8], arg: u64, target_cpu: usize) -> Res
     Ok(process.slot)
 }
 
-/// Runs a short program on `cpu` that gives the CPU away a few times.
-pub fn run_yielding_program(child_image: &'static [u8], cpu: usize) -> bool {
-    let Ok(key) = spawn_pinned_on_cpu(child_image, 14, cpu) else {
-        return false;
-    };
+/// Runs a program on `cpu` and returns how long it took, or `None` if it failed.
+pub fn time_program(child_image: &'static [u8], arg: u64, cpu: usize) -> Option<u64> {
+    let start = framework::arch::timer_counter();
+    let key = spawn_pinned_on_cpu(child_image, arg, cpu).ok()?;
     let _ = wait_for_process_key(cpu::current_id(), key);
+    let elapsed = framework::arch::timer_counter().wrapping_sub(start);
     let ok = get_process(key).is_some_and(|process| {
         let state = process.state.lock();
         state.exit_code == EXIT_NORMAL && !state.faulted
     });
     reap_pinned();
-    ok
+    ok.then_some(elapsed)
 }
 
 pub fn run_preempt_scenario(child_image: &'static [u8]) -> bool {

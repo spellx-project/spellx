@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Measures how long the kernel takes for what programs and drivers do most. The
+//! numbers are printed and not judged: they depend on the machine, and in QEMU they
+//! only show whether a change made something much slower.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
+
+use framework::arch::timer_counter;
+use framework::cpu;
+use framework::task::{spawn, Priority};
+use framework::timer::{duration_to_ticks, ticks_to_duration, Timer};
+
+use crate::userland;
+
+/// Calls that the measuring program makes, see `run_calls` in the child program.
+const SYSCALLS: u32 = 20_000;
+/// Messages in each direction, see `PING_ROUNDS` in the child program.
+const ROUND_TRIPS: u32 = 1_000;
+const SAMPLES: usize = 101;
+const LIMIT: Duration = Duration::from_secs(5);
+
+pub struct Report {
+    pub process: Duration,
+    pub syscall: Duration,
+    pub message_same_cpu: Duration,
+    pub message_other_cpu: Duration,
+    pub wake_idle: Spread,
+    pub wake_busy: Spread,
+    pub timer: Spread,
+    pub complete: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Spread {
+    pub median: Duration,
+    pub worst: Duration,
+}
+
+impl core::fmt::Display for Spread {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}/{}", self.median.as_nanos(), self.worst.as_nanos())
+    }
+}
+
+fn duration(ticks: u64) -> Duration {
+    ticks_to_duration(ticks, Timer::frequency_hz())
+}
+
+/// Median and worst of the samples that are not zero.
+fn spread(samples: &[AtomicU64]) -> Option<Spread> {
+    let mut values: Vec<u64> = samples
+        .iter()
+        .map(|sample| sample.load(Ordering::Acquire))
+        .collect();
+    values.sort_unstable();
+    if values.first() == Some(&0) {
+        return None;
+    }
+    Some(Spread {
+        median: duration(*values.get(values.len() / 2)?),
+        worst: duration(*values.last()?),
+    })
+}
+
+fn samples() -> Arc<Vec<AtomicU64>> {
+    Arc::new((0..SAMPLES).map(|_| AtomicU64::new(0)).collect())
+}
+
+/// Time from waking an urgent task on another CPU to its first instruction.
+fn wake_latency(target: usize, busy: bool) -> Option<Spread> {
+    let results = samples();
+    let running = Arc::new(AtomicU64::new(u64::from(busy)));
+    if busy {
+        let state = running.clone();
+        spawn(target, Priority::Normal, async move {
+            state.store(2, Ordering::Release);
+            while state.load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+            }
+        })
+        .ok()?;
+        if !userland::run_until(LIMIT, || running.load(Ordering::Acquire) == 2) {
+            return None;
+        }
+    }
+    let mut complete = true;
+    for index in 0..SAMPLES {
+        let slot = results.clone();
+        let start = timer_counter();
+        complete &= spawn(target, Priority::Urgent, async move {
+            if let Some(slot) = slot.get(index) {
+                let elapsed = timer_counter().wrapping_sub(start);
+                slot.store(elapsed.max(1), Ordering::Release);
+            }
+        })
+        .is_ok();
+        let end = start.wrapping_add(duration_to_ticks(Timer::frequency_hz(), LIMIT));
+        while results
+            .get(index)
+            .is_some_and(|slot| slot.load(Ordering::Acquire) == 0)
+        {
+            if timer_counter() > end {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+        // Long enough for the CPU to go back to sleep or to the busy task.
+        Timer::busy_wait(Duration::from_micros(200));
+    }
+    running.store(0, Ordering::Release);
+    complete.then(|| spread(&results)).flatten()
+}
+
+/// How late a task runs that sleeps for a millisecond.
+fn timer_latency(target: usize) -> Option<Spread> {
+    let results = samples();
+    let slots = results.clone();
+    let period = Duration::from_millis(1);
+    let ticks = duration_to_ticks(Timer::frequency_hz(), period);
+    spawn(target, Priority::Urgent, async move {
+        for slot in slots.iter() {
+            let start = timer_counter();
+            Timer::sleep(period).await;
+            let late = timer_counter().wrapping_sub(start).saturating_sub(ticks);
+            slot.store(late.max(1), Ordering::Release);
+        }
+    })
+    .ok()?;
+    let last = results.last()?;
+    userland::run_until(LIMIT, || last.load(Ordering::Acquire) != 0)
+        .then(|| spread(&results))
+        .flatten()
+}
+
+pub fn run(child_image: &'static [u8]) -> Report {
+    let target = cpu::count() - 1;
+    let here = cpu::current_id();
+    let process = userland::time_program(child_image, 14, here);
+    let calls = userland::time_program(child_image, 15, here);
+    let same = userland::time_ping(child_image, here, here);
+    let other = userland::time_ping(child_image, here, target);
+    let idle = wake_latency(target, false);
+    let busy = wake_latency(target, true);
+    let timer = timer_latency(target);
+    let complete = process.is_some()
+        && calls.is_some()
+        && same.is_some()
+        && other.is_some()
+        && idle.is_some()
+        && busy.is_some()
+        && timer.is_some();
+    let process = duration(process.unwrap_or(0));
+    Report {
+        process,
+        syscall: duration(calls.unwrap_or(0)).saturating_sub(process) / SYSCALLS,
+        message_same_cpu: duration(same.unwrap_or(0)) / (2 * ROUND_TRIPS),
+        message_other_cpu: duration(other.unwrap_or(0)) / (2 * ROUND_TRIPS),
+        wake_idle: idle.unwrap_or_default(),
+        wake_busy: busy.unwrap_or_default(),
+        timer: timer.unwrap_or_default(),
+        complete,
+    }
+}

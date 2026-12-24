@@ -35,6 +35,8 @@ use framework::timer::Timer;
 use serial::Serial;
 
 mod elf;
+#[cfg(feature = "selftest")]
+mod latency;
 mod tasks;
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 mod userland;
@@ -759,6 +761,22 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         kernel_tasks.program_us,
         kernel_tasks.pass
     ));
+    let latency = latency::run(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "latency: process_us={} syscall_ns={} message_ns={} message_other_cpu_ns={}\n",
+        latency.process.as_micros(),
+        latency.syscall.as_nanos(),
+        latency.message_same_cpu.as_nanos(),
+        latency.message_other_cpu.as_nanos()
+    ));
+    print_args(format_args!(
+        "latency: median/worst wake_ns={} wake_busy_ns={} timer_late_ns={}\n",
+        latency.wake_idle, latency.wake_busy, latency.timer
+    ));
+    print_args(format_args!(
+        "selftest: latency measured pass={}\n",
+        latency.complete
+    ));
     let registers = userland::run_register_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!("selftest: user registers pass={registers}\n"));
     let user_preempt_ok = userland::run_preempt_scenario(user_images::CHILD_IMAGE);
@@ -858,6 +876,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && registers
         && kernel_tasks.pass
         && dma
+        && latency.complete
         && abuse
         && exhausted
         && damaged

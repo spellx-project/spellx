@@ -214,7 +214,7 @@ mod selftest {
             return report;
         };
         let started = timer_counter();
-        let program = userland::run_yielding_program(crate::user_images::CHILD_IMAGE, target);
+        let program = userland::time_program(crate::user_images::CHILD_IMAGE, 14, target).is_some();
         let program_ended = timer_counter();
         report.program_us = microseconds(started, program_ended);
         let shared_cpu = program && busy.ended.load(Ordering::Acquire) == 0;

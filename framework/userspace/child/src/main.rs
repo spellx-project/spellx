@@ -24,8 +24,19 @@ fn main(arg: u64) -> ! {
         12 => run_abuse(),
         13 => run_exhaust(),
         14 => run_yielding(),
+        15 => run_calls(),
         _ => runtime::exit(2),
     }
+}
+
+/// Enters the kernel many times for almost nothing, so that the time of one call can
+/// be measured. `kernel/src/latency.rs` knows the number of calls.
+fn run_calls() -> ! {
+    let mut refused = 0u32;
+    for _ in 0..20_000 {
+        refused += u32::from(runtime::handle_rights(0).is_err());
+    }
+    runtime::exit(i64::from(refused != 20_000))
 }
 
 fn run_yielding() -> ! {

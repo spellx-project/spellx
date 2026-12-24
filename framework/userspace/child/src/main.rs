@@ -25,6 +25,8 @@ fn main(arg: u64) -> ! {
         13 => run_exhaust(),
         14 => run_yielding(),
         15 => run_calls(),
+        16 => run_exiting_reader(),
+        17 => run_writer_until_closed(),
         _ => runtime::exit(2),
     }
 }
@@ -507,6 +509,44 @@ fn test_ring_full() -> bool {
         None => ok = false,
     }
     ok = ok && ring.pop_completion().is_none();
+    let _ = runtime::handle_close(a);
+    let _ = runtime::handle_close(b);
+    let _ = runtime::handle_close(ring_handle);
+    ok
+}
+
+/// More reads finish than the ring has room for. Every message must still arrive.
+fn test_ring_results_wait() -> bool {
+    const READS: u64 = 20;
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        return false;
+    };
+    let Ok((a, b)) = runtime::channel_create() else {
+        let _ = runtime::handle_close(ring_handle);
+        return false;
+    };
+    let mut buffers = [0u8; READS as usize];
+    let mut ok = true;
+    for (id, buffer) in buffers.iter_mut().enumerate() {
+        ok = ok && ring.push_read(id as u64, b, core::ptr::from_mut(buffer) as u64, 1);
+        ok = ok && ring.enter(0).is_ok();
+    }
+    for value in 0..READS as u8 {
+        ok = ok && runtime::channel_write(a, &[value + 1], &[]).is_ok();
+    }
+    let mut next = 0;
+    while ok && next < READS {
+        ok = ring.enter(1).is_ok();
+        while let Some(completion) = ring.pop_completion() {
+            ok = ok && completion.id == next && completion.status == 0 && completion.length == 1;
+            next += 1;
+        }
+    }
+    for (index, buffer) in buffers.iter().enumerate() {
+        // The compiler does not know that the kernel wrote these bytes.
+        ok = ok && usize::from(core::hint::black_box(*buffer)) == index + 1;
+    }
+    ok = ok && next == READS && matches!(ring.enter(0), Ok(0));
     let _ = runtime::handle_close(a);
     let _ = runtime::handle_close(b);
     let _ = runtime::handle_close(ring_handle);
@@ -1054,6 +1094,42 @@ fn run_ping(first: bool) -> ! {
     runtime::exit(0)
 }
 
+/// Asks for messages in a buffer and exits at once, while the other program writes them.
+fn run_exiting_reader() -> ! {
+    let channel = abi::initial_handle(0);
+    let Some((_, mut ring)) = create_test_ring() else {
+        runtime::exit(1);
+    };
+    let buffer = runtime::memory_create(4096).and_then(runtime::memory_map);
+    let Ok(buffer) = buffer else {
+        runtime::exit(2);
+    };
+    let mut ok = true;
+    for id in 0..8 {
+        ok = ok && ring.push_read(id, channel, buffer + id * 256, 256);
+    }
+    ok = ok && ring.enter(0).is_ok();
+    runtime::exit(i64::from(!ok))
+}
+
+fn run_writer_until_closed() -> ! {
+    let channel = abi::initial_handle(0);
+    let message = [0x5a; abi::MAX_MESSAGE_BYTES];
+    loop {
+        let Ok(event) = runtime::event_create() else {
+            runtime::exit(1);
+        };
+        match runtime::channel_write(channel, &message, &[event]) {
+            Ok(_) => {}
+            Err(abi::ERR_NO_SPACE) => {
+                let _ = runtime::handle_close(event);
+            }
+            Err(abi::ERR_PEER_CLOSED) => runtime::exit(0),
+            Err(_) => runtime::exit(2),
+        }
+    }
+}
+
 fn run_unmap_first() -> ! {
     let memory = abi::initial_handle(0);
     let address = match runtime::memory_map(memory) {
@@ -1201,6 +1277,15 @@ fn run_selftests() -> ! {
         pass,
         b"selftest: ring full pass=true\n",
         b"selftest: ring full pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_ring_results_wait();
+    report(
+        log,
+        pass,
+        b"selftest: ring results wait for room pass=true\n",
+        b"selftest: ring results wait for room pass=false\n",
     );
     all = all && pass;
 

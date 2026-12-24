@@ -180,6 +180,7 @@ for expected in \
     "selftest: ring write read pass=true" \
     "selftest: ring out of order pass=true" \
     "selftest: ring full pass=true" \
+    "selftest: ring results wait for room pass=true" \
     "selftest: ring handle transfer pass=true" \
     "selftest: user selftests pass=true" \
     "selftest: boot initramfs pass=true" \
@@ -191,6 +192,7 @@ for expected in \
     "selftest: unmap shared online=4 shootdowns=" \
     "acks=4 pass=true" \
     "selftest: channel ping across cpus pass=true" \
+    "selftest: exit during reads pass=true" \
     "selftest: shell restart pass=true" \
     "user fault:" \
     "selftest: user fault isolation pass=true" \

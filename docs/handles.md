@@ -126,6 +126,10 @@ contents. For outputs, the kernel validates the writable user pages before
 copying results back. This avoids checking a pointer and then using user memory
 that could have changed afterwards.
 
+A copy holds the address space for its whole length. This matters when a message is
+delivered to a process on another CPU, which can unmap the buffer or exit at any time:
+the pages below a copy cannot be freed before it has ended.
+
 The kernel copies through its own mapping of all memory and never uses a user
 address itself. Where the CPU can enforce this, it does: with PAN on AArch64 and with
 `sstatus.SUM` clear on RV64. A user fault, including a translation or permission fault
@@ -197,7 +201,8 @@ Details:
 - `ring_enter` consumes pending submissions, completes channel reads whose
   messages are available, and blocks while a submitted channel read has no
   message yet. It resumes with the number of completions currently available;
-  `min_complete` is the caller's requested lower bound. The ring handle must
+  `min_complete` is the caller's requested lower bound, and a ring never holds more
+  than 8 completions, so a larger value means 8. The ring handle must
   carry `RIGHT_WRITE`, must refer to a MemoryObject backed by frames and at
   least `RING_SIZE` bytes, and must contain a valid header with `RING_MAGIC`
   and `RING_VERSION`; otherwise it fails with `ERR_INVALID_ARGUMENT`. Invalid
@@ -345,6 +350,9 @@ backpressure: a full completion ring never overwrites or drops an unconsumed
 completion. If a completion still cannot be posted after a submission has been
 taken, `ring_enter` returns `ERR_NO_SPACE`; pending reads that did not complete
 remain queued for a later retry.
+
+A pending read can also finish while the completion ring is full. The kernel then keeps
+the result and posts it on a later `ring_enter`, once the program has made room.
 
 If `min_complete` is greater than the number of available completions and the
 process still has pending submissions for the ring, `ring_enter` blocks until

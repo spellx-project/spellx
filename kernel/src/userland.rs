@@ -42,7 +42,6 @@ const MAX_INITRAMFS_PATH: usize = 64;
 const MAX_RING_PENDING: usize = 64;
 const DISPLAY_FORMAT_A8R8G8B8: u32 = 1;
 const MAX_LOG_PENDING: usize = 8192;
-const LOG_WRITE_ATTEMPTS: usize = 64;
 #[cfg(feature = "selftest-light-load")]
 const MAX_BACKGROUND_BUSY_CPUS: usize = 1;
 #[cfg(not(feature = "selftest-light-load"))]
@@ -199,6 +198,8 @@ struct HandleSlot {
 struct HandleTable {
     slots: Vec<HandleSlot>,
     free: Vec<u32>,
+    /// The process has exited. A handle that arrives later would never be closed.
+    closed: bool,
 }
 
 impl HandleTable {
@@ -206,16 +207,23 @@ impl HandleTable {
         Self {
             slots: Vec::new(),
             free: Vec::new(),
+            closed: false,
         }
     }
 
     fn free_slots(&self) -> usize {
+        if self.closed {
+            return 0;
+        }
         self.free
             .len()
             .saturating_add(MAX_HANDLE_TABLE.saturating_sub(self.slots.len()))
     }
 
     fn insert(&mut self, entry: HandleEntry) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
         if let Some(index) = self.free.pop() {
             let slot = self.slots.get_mut(index as usize)?;
             let generation = next_generation(slot.generation);
@@ -255,7 +263,8 @@ impl HandleTable {
         Some(entry)
     }
 
-    fn take_all(&mut self) -> Vec<HandleEntry> {
+    fn close(&mut self) -> Vec<HandleEntry> {
+        self.closed = true;
         let mut entries = Vec::new();
         let mut index = 0usize;
         while index < self.slots.len() {
@@ -395,11 +404,16 @@ enum PendingOp {
 
 #[derive(Clone, Copy)]
 struct RingPending {
+    /// Older operations of a process have smaller numbers.
+    sequence: u64,
     ring: ObjectKey,
     channel: ObjectKey,
     data: usize,
     len: usize,
     id: u64,
+    /// The result, while the ring has no room for it. The message is already taken from
+    /// the channel then, so the result must not be lost.
+    result: Option<Completion>,
 }
 
 struct ProcessStateData {
@@ -409,6 +423,7 @@ struct ProcessStateData {
     saved_frame: Option<TrapFrame>,
     pending: Option<PendingOp>,
     ring_pending: Vec<RingPending>,
+    ring_sequence: u64,
     queued_on: Option<usize>,
     last_cpu: usize,
     full_slices: u32,
@@ -440,6 +455,7 @@ impl ProcessObject {
                 saved_frame: None,
                 pending: None,
                 ring_pending: Vec::new(),
+                ring_sequence: 0,
                 queued_on: None,
                 last_cpu: 0,
                 full_slices: 0,
@@ -795,29 +811,34 @@ fn process_root(process: &ProcessObject) -> Option<user::UserRoot> {
     Some(root)
 }
 
-fn copy_from_process(
+/// Runs `body` while no other CPU can change or free the address space of `process`.
+fn with_space<T>(
     process: &ProcessObject,
-    pointer: usize,
-    length: usize,
-) -> Result<Vec<u8>, i64> {
-    let root = process_root(process).ok_or(ERR_BAD_HANDLE)?;
-    user::copy_from_user(root, pointer, length).map_err(|error| match error {
+    body: impl FnOnce(&user::UserSpace) -> Result<T, user::UserCopyError>,
+) -> Result<T, i64> {
+    let space_key = { *process.space.lock() }.ok_or(ERR_BAD_HANDLE)?;
+    let space = get_space(space_key.slot).ok_or(ERR_BAD_HANDLE)?;
+    let inner = space.inner.lock();
+    body(&inner.space).map_err(|error| match error {
         user::UserCopyError::TooLarge => ERR_MESSAGE_TOO_LARGE,
         _ => ERR_BAD_POINTER,
     })
 }
 
-fn validate_process_range(
+fn copy_from_process(
     process: &ProcessObject,
     pointer: usize,
     length: usize,
-    writable: bool,
-) -> Result<(), i64> {
-    let root = process_root(process).ok_or(ERR_BAD_HANDLE)?;
-    user::validate_user_range(root, pointer, length, writable).map_err(|error| match error {
-        user::UserCopyError::TooLarge => ERR_MESSAGE_TOO_LARGE,
-        _ => ERR_BAD_POINTER,
-    })
+) -> Result<Vec<u8>, i64> {
+    with_space(process, |space| space.read(pointer, length))
+}
+
+fn copy_to_process(process: &ProcessObject, pointer: usize, bytes: &[u8]) -> Result<(), i64> {
+    with_space(process, |space| space.write(pointer, bytes))
+}
+
+fn process_can_write(process: &ProcessObject, pointer: usize, length: usize) -> bool {
+    with_space(process, |space| space.check(pointer, length, true)).is_ok()
 }
 
 /// Copies the contents, so that a program cannot change them while the kernel reads
@@ -1046,6 +1067,67 @@ enum ReadOutcome {
     Error(i64),
 }
 
+/// A message that has reached the memory and the handle table of its reader.
+struct Delivered {
+    length: usize,
+    handles: [u64; MAX_MESSAGE_HANDLES],
+    handle_count: usize,
+}
+
+/// Takes the next message of `channel` for `process`, which can be running on another
+/// CPU, or even exiting. Returns `None` when there is none yet. A message that does not
+/// fit stays in the channel.
+fn deliver_message(
+    process: &ProcessObject,
+    channel: ObjectKey,
+    pointer: usize,
+    length: usize,
+    handle_capacity: usize,
+) -> Option<Result<Delivered, i64>> {
+    if !process_can_write(process, pointer, length.min(MAX_MESSAGE_BYTES)) {
+        return Some(Err(ERR_BAD_POINTER));
+    }
+    let Some(endpoint) = get_channel(channel.slot) else {
+        return Some(Err(ERR_BAD_HANDLE));
+    };
+    let mut queue = endpoint.queue.lock();
+    let Some(message) = queue.front() else {
+        let closed = endpoint.peer_closed.load(Ordering::Acquire);
+        return closed.then_some(Err(ERR_PEER_CLOSED));
+    };
+    if message.bytes.len() > length {
+        return Some(Err(ERR_MESSAGE_TOO_LARGE));
+    }
+    let room = process.handles.lock().free_slots().min(handle_capacity);
+    if message.handles.len() > room {
+        return Some(Err(ERR_NO_SPACE));
+    }
+    if let Err(error) = copy_to_process(process, pointer, &message.bytes) {
+        return Some(Err(error));
+    }
+    let message = queue.pop_front()?;
+    maybe_queue_loss(&endpoint, &mut queue);
+    drop(queue);
+    let mut delivered = Delivered {
+        length: message.bytes.len(),
+        handles: [0; MAX_MESSAGE_HANDLES],
+        handle_count: 0,
+    };
+    for entry in message.handles {
+        let handle = process.handles.lock().insert(entry);
+        let slot = delivered.handles.get_mut(delivered.handle_count);
+        match (handle, slot) {
+            (Some(handle), Some(slot)) => {
+                *slot = handle;
+                delivered.handle_count += 1;
+            }
+            // The process has exited, or filled its table since.
+            _ => release_ref(entry.object),
+        }
+    }
+    Some(Ok(delivered))
+}
+
 fn channel_read_internal(
     process: &ProcessObject,
     channel: ObjectKey,
@@ -1054,242 +1136,100 @@ fn channel_read_internal(
     handles_ptr: usize,
     handle_capacity: usize,
 ) -> ReadOutcome {
-    if data_len > MAX_MESSAGE_BYTES {
-        let check = MAX_MESSAGE_BYTES;
-        if validate_process_range(process, data_ptr, check, true).is_err() {
-            return ReadOutcome::Error(ERR_BAD_POINTER);
-        }
-    } else if validate_process_range(process, data_ptr, data_len, true).is_err() {
+    let handle_capacity = handle_capacity.min(MAX_MESSAGE_HANDLES);
+    if !process_can_write(process, handles_ptr, handle_capacity * 8) {
         return ReadOutcome::Error(ERR_BAD_POINTER);
     }
-    let copy_handles = handle_capacity.min(MAX_MESSAGE_HANDLES);
-    if validate_process_range(process, handles_ptr, copy_handles.saturating_mul(8), true).is_err() {
-        return ReadOutcome::Error(ERR_BAD_POINTER);
-    }
-    let Some(endpoint) = get_channel(channel.slot) else {
-        return ReadOutcome::Error(ERR_BAD_HANDLE);
+    let delivered = match deliver_message(process, channel, data_ptr, data_len, handle_capacity) {
+        Some(Ok(delivered)) => delivered,
+        Some(Err(error)) => return ReadOutcome::Error(error),
+        None => return ReadOutcome::Blocked,
     };
-    let root = match process_root(process) {
-        Some(root) => root,
-        None => return ReadOutcome::Error(ERR_BAD_HANDLE),
-    };
-    let mut queue = endpoint.queue.lock();
-    let Some(message) = queue.front().cloned() else {
-        let closed = endpoint.peer_closed.load(Ordering::Acquire);
-        return if closed {
-            ReadOutcome::Error(ERR_PEER_CLOSED)
-        } else {
-            ReadOutcome::Blocked
-        };
-    };
-    if message.bytes.len() > data_len {
-        return ReadOutcome::Error(ERR_MESSAGE_TOO_LARGE);
-    }
-    if message.handles.len() > handle_capacity {
-        return ReadOutcome::Error(ERR_NO_SPACE);
-    }
-    if user::copy_to_user(root, data_ptr, &message.bytes).is_err() {
-        return ReadOutcome::Error(ERR_BAD_POINTER);
-    }
-    let free_slots = process.handles.lock().free_slots();
-    if free_slots < message.handles.len() {
-        return ReadOutcome::Error(ERR_NO_SPACE);
-    }
-    let Some(message) = queue.pop_front() else {
-        return ReadOutcome::Error(ERR_BAD_HANDLE);
-    };
-    maybe_queue_loss(&endpoint, &mut queue);
-    let mut handle_ids = [0u64; MAX_MESSAGE_HANDLES];
-    let mut handle_count = 0usize;
-    {
-        let mut handles = process.handles.lock();
-        for entry in message.handles {
-            let Some(handle) = handles.insert(entry) else {
-                break;
-            };
-            if let Some(slot) = handle_ids.get_mut(handle_count) {
-                *slot = handle;
-                handle_count += 1;
+    let handles = delivered.handles.get(..delivered.handle_count);
+    let handles = handles.unwrap_or(&[]);
+    if copy_to_process(process, handles_ptr, &encode_handles(handles)).is_err() {
+        for handle in handles {
+            let removed = process.handles.lock().remove(*handle);
+            if let Some(entry) = removed {
+                release_ref(entry.object);
             }
         }
-    }
-    if handle_count > 0 {
-        let encoded = encode_handles(handle_ids.get(..handle_count).unwrap_or(&[]));
-        if user::copy_to_user(root, handles_ptr, &encoded).is_err() {
-            let mut handles = process.handles.lock();
-            for handle in handle_ids.iter().take(handle_count) {
-                if let Some(entry) = handles.remove(*handle) {
-                    release_ref(entry.object);
-                }
-            }
-            return ReadOutcome::Error(ERR_BAD_POINTER);
-        }
+        return ReadOutcome::Error(ERR_BAD_POINTER);
     }
     ReadOutcome::Complete(SyscallReturn::pair(
-        message.bytes.len() as i64,
-        handle_count as u64,
+        delivered.length as i64,
+        delivered.handle_count as u64,
     ))
 }
 
 fn ring_read_once(
     process: &ProcessObject,
-    ring: ObjectKey,
     channel: ObjectKey,
-    data_ptr: usize,
-    data_len: usize,
+    pointer: usize,
+    length: usize,
     id: u64,
 ) -> Option<Completion> {
-    if data_len > MAX_MESSAGE_BYTES {
-        if validate_process_range(process, data_ptr, MAX_MESSAGE_BYTES, true).is_err() {
-            return Some(Completion {
-                id,
-                status: ERR_BAD_POINTER,
-                ..Completion::EMPTY
-            });
-        }
-    } else if validate_process_range(process, data_ptr, data_len, true).is_err() {
-        return Some(Completion {
+    let delivered = deliver_message(process, channel, pointer, length, MAX_MESSAGE_HANDLES)?;
+    Some(match delivered {
+        Ok(delivered) => Completion {
             id,
-            status: ERR_BAD_POINTER,
-            ..Completion::EMPTY
-        });
-    }
-    let Some(endpoint) = get_channel(channel.slot) else {
-        return Some(Completion {
+            status: 0,
+            length: delivered.length as u64,
+            handle_count: delivered.handle_count as u32,
+            reserved: 0,
+            handles: delivered.handles,
+        },
+        Err(status) => Completion {
             id,
-            status: ERR_BAD_HANDLE,
+            status,
             ..Completion::EMPTY
-        });
-    };
-    let root = match process_root(process) {
-        Some(root) => root,
-        None => {
-            return Some(Completion {
-                id,
-                status: ERR_BAD_HANDLE,
-                ..Completion::EMPTY
-            })
-        }
-    };
-    let mut queue = endpoint.queue.lock();
-    let Some(message) = queue.front().cloned() else {
-        let closed = endpoint.peer_closed.load(Ordering::Acquire);
-        return if closed {
-            Some(Completion {
-                id,
-                status: ERR_PEER_CLOSED,
-                ..Completion::EMPTY
-            })
-        } else {
-            None
-        };
-    };
-    if message.bytes.len() > data_len {
-        return Some(Completion {
-            id,
-            status: ERR_MESSAGE_TOO_LARGE,
-            ..Completion::EMPTY
-        });
-    }
-    let free_slots = process.handles.lock().free_slots();
-    if free_slots < message.handles.len() {
-        return Some(Completion {
-            id,
-            status: ERR_NO_SPACE,
-            ..Completion::EMPTY
-        });
-    }
-    if user::copy_to_user(root, data_ptr, &message.bytes).is_err() {
-        return Some(Completion {
-            id,
-            status: ERR_BAD_POINTER,
-            ..Completion::EMPTY
-        });
-    }
-    let Some(message) = queue.pop_front() else {
-        return Some(Completion {
-            id,
-            status: ERR_BAD_HANDLE,
-            ..Completion::EMPTY
-        });
-    };
-    maybe_queue_loss(&endpoint, &mut queue);
-    let mut handle_ids = [0u64; MAX_MESSAGE_HANDLES];
-    let mut handle_count = 0usize;
-    {
-        let mut handles = process.handles.lock();
-        for entry in message.handles {
-            let Some(handle) = handles.insert(entry) else {
-                break;
-            };
-            if let Some(slot) = handle_ids.get_mut(handle_count) {
-                *slot = handle;
-                handle_count += 1;
-            }
-        }
-    }
-    let _ = ring;
-    Some(Completion {
-        id,
-        status: 0,
-        length: message.bytes.len() as u64,
-        handle_count: handle_count as u32,
-        reserved: 0,
-        handles: handle_ids,
+        },
     })
 }
 
-fn push_ring_completion(ring: ObjectKey, completion: Completion) -> bool {
-    ring_push(ring, completion)
-}
-
-fn complete_pending_ring_ops(process: &ProcessObject, channel: Option<ObjectKey>) {
+/// Completes the waiting ring operations of `process` that `wanted` selects, as far as
+/// that is possible now.
+fn complete_ring_operations(process: &ProcessObject, wanted: impl Fn(&RingPending) -> bool) {
+    let mut last = 0;
     loop {
-        let pending = {
+        // The operation leaves the list while it is worked on, so that no other CPU
+        // completes it too.
+        let mut pending = {
             let mut state = process.state.lock();
-            let Some(index) = state.ring_pending.iter().position(|op| {
-                channel.is_none_or(|target| {
-                    op.channel.kind == target.kind && op.channel.slot == target.slot
-                })
-            }) else {
+            let candidates = state.ring_pending.iter().enumerate();
+            let next = candidates
+                .filter(|(_, pending)| pending.sequence > last && wanted(pending))
+                .min_by_key(|(_, pending)| pending.sequence);
+            let Some((index, _)) = next else {
                 break;
             };
-            state.ring_pending.remove(index)
+            state.ring_pending.swap_remove(index)
         };
-        let outcome = ring_read_once(
-            process,
-            pending.ring,
-            pending.channel,
-            pending.data,
-            pending.len,
-            pending.id,
-        );
-        let Some(completion) = outcome else {
-            process.state.lock().ring_pending.push(pending);
-            if channel_ready(pending.channel) {
+        if pending.result.is_none() {
+            pending.result = ring_read_once(
+                process,
+                pending.channel,
+                pending.data,
+                pending.len,
+                pending.id,
+            );
+        }
+        let waits = pending.result.is_none();
+        if let Some(result) = pending.result {
+            if ring_push(pending.ring, result) {
                 continue;
             }
-            break;
-        };
-        let mut pushed = false;
-        for _ in 0..LOG_WRITE_ATTEMPTS {
-            if push_ring_completion(pending.ring, completion) {
-                pushed = true;
-                break;
-            }
-            let state = process.state.lock();
-            if state.state == ProcessState::Dead {
-                break;
-            }
-            drop(state);
-            core::hint::spin_loop();
         }
-        if !pushed {
+        {
             let mut state = process.state.lock();
-            if state.state != ProcessState::Dead {
-                state.ring_pending.push(pending);
+            if state.state == ProcessState::Dead {
+                return;
             }
-            break;
+            state.ring_pending.push(pending);
+        }
+        // A message that arrived in between found nobody who waits for it.
+        if !waits || !channel_ready(pending.channel) {
+            last = pending.sequence;
         }
     }
     wake_ring_waiters_process(process);
@@ -1415,7 +1355,7 @@ fn wake_channel_readers(channel: ObjectKey) {
             continue;
         };
         finish_channel_read(key, &process, channel);
-        complete_pending_ring_ops(&process, Some(channel));
+        complete_ring_operations(&process, |pending| pending.channel == channel);
     }
 }
 
@@ -1592,7 +1532,7 @@ fn cleanup_process_resources(key: SlabKey) {
     release_unmapped();
     let entries = {
         let mut handles = process.handles.lock();
-        handles.take_all()
+        handles.close()
     };
     for entry in entries {
         release_ref(entry.object);
@@ -2335,25 +2275,14 @@ fn syscall_event_wait(
     DispatchOutcome::Block
 }
 
-fn retry_ring_pending_for_ring(ring: ObjectKey) {
+/// Goes on with the operations of a ring after its program may have made room in it. The
+/// ring can be shared, so they can belong to several processes.
+fn retry_ring_operations(ring: ObjectKey) {
     let keys = PROCESSES.lock().keys();
     for key in keys {
-        let Some(process) = get_process(key) else {
-            continue;
-        };
-        complete_pending_ring_ops(&process, None);
-        let _ = ring;
-    }
-    wake_ring_waiters_all();
-}
-
-fn wake_ring_waiters_all() {
-    let keys = PROCESSES.lock().keys();
-    for key in keys {
-        let Some(process) = get_process(key) else {
-            continue;
-        };
-        wake_ring_waiters_process(&process);
+        if let Some(process) = get_process(key) {
+            complete_ring_operations(&process, |pending| pending.ring == ring);
+        }
     }
 }
 
@@ -2363,7 +2292,8 @@ fn syscall_ring_enter(
     args: [usize; 6],
 ) -> DispatchOutcome {
     let ring_handle = args[0] as u64;
-    let min_complete = args[1] as u64;
+    // No more results than this fit into a ring at once.
+    let min_complete = (args[1] as u64).min(RING_COMPLETE_CAPACITY as u64);
     let ring = match lookup_handle(process, ring_handle, RIGHT_WRITE) {
         Ok(entry) => entry.object,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
@@ -2371,7 +2301,7 @@ fn syscall_ring_enter(
     if ring.kind != ObjectKind::Memory || !ring_valid(ring) {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
     }
-    retry_ring_pending_for_ring(ring);
+    retry_ring_operations(ring);
     // One pass over the ring, so that a program on another CPU that keeps
     // submitting cannot hold this one in the kernel.
     for _ in 0..RING_SUBMIT_CAPACITY {
@@ -2409,7 +2339,7 @@ fn syscall_ring_enter(
                 let bytes = match copy_from_process(process, submission.buffer as usize, length) {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        if !push_ring_completion(
+                        if !ring_push(
                             ring,
                             Completion {
                                 id: submission.id,
@@ -2456,7 +2386,7 @@ fn syscall_ring_enter(
                     }
                 }
             };
-            if !push_ring_completion(ring, completion) {
+            if !ring_push(ring, completion) {
                 return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
             }
             continue;
@@ -2467,7 +2397,7 @@ fn syscall_ring_enter(
                 status: ERR_UNSUPPORTED,
                 ..Completion::EMPTY
             };
-            if !push_ring_completion(ring, completion) {
+            if !ring_push(ring, completion) {
                 return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
             }
             continue;
@@ -2476,7 +2406,7 @@ fn syscall_ring_enter(
         let channel = match lookup_handle(process, channel_handle, RIGHT_READ) {
             Ok(entry) if entry.object.kind == ObjectKind::Channel => entry.object,
             Ok(_) => {
-                let _ = push_ring_completion(
+                let _ = ring_push(
                     ring,
                     Completion {
                         id: submission.id,
@@ -2487,7 +2417,7 @@ fn syscall_ring_enter(
                 continue;
             }
             Err(error) => {
-                let _ = push_ring_completion(
+                let _ = ring_push(
                     ring,
                     Completion {
                         id: submission.id,
@@ -2500,9 +2430,9 @@ fn syscall_ring_enter(
         };
         let buffer = usize::try_from(submission.buffer).unwrap_or(usize::MAX);
         let buffer_len = usize::try_from(submission.length).unwrap_or(usize::MAX);
-        match ring_read_once(process, ring, channel, buffer, buffer_len, submission.id) {
+        match ring_read_once(process, channel, buffer, buffer_len, submission.id) {
             Some(completion) => {
-                if !push_ring_completion(ring, completion) {
+                if !ring_push(ring, completion) {
                     return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
                 }
             }
@@ -2515,21 +2445,25 @@ fn syscall_ring_enter(
                         status: ERR_NO_SPACE,
                         ..Completion::EMPTY
                     };
-                    if !push_ring_completion(ring, completion) {
+                    if !ring_push(ring, completion) {
                         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
                     }
                     continue;
                 }
+                state.ring_sequence += 1;
+                let sequence = state.ring_sequence;
                 state.ring_pending.push(RingPending {
+                    sequence,
                     ring,
                     channel,
                     data: buffer,
                     len: buffer_len,
                     id: submission.id,
+                    result: None,
                 });
                 drop(state);
                 if channel_ready(channel) {
-                    complete_pending_ring_ops(process, Some(channel));
+                    complete_ring_operations(process, |pending| pending.channel == channel);
                 }
             }
         }
@@ -2540,7 +2474,7 @@ fn syscall_ring_enter(
         .lock()
         .ring_pending
         .iter()
-        .any(|pending| pending.ring.kind == ring.kind && pending.ring.slot == ring.slot);
+        .any(|pending| pending.ring == ring);
     if min_complete > u64::from(available) && has_pending {
         let mut state = process.state.lock();
         state.pending = Some(PendingOp::RingWait { ring, min_complete });
@@ -4092,6 +4026,29 @@ pub fn run_ping_scenario(child_image: &'static [u8]) -> bool {
 /// Runs two programs that send each other messages and returns how long it took.
 /// Returns `None` when a program failed.
 pub fn time_ping(child_image: &'static [u8], cpu_a: usize, cpu_b: usize) -> Option<u64> {
+    time_pair(child_image, [(8, cpu_a), (9, cpu_b)])
+}
+
+/// Runs a program that exits while another one on a second CPU keeps answering its ring
+/// reads with messages that carry handles. No handle may stay behind.
+pub fn run_exit_during_reads_scenario(child_image: &'static [u8]) -> bool {
+    let events = EVENTS.lock().len();
+    let boot = cpu::current_id();
+    let other = cpu::count() - 1;
+    let passed = (0..100).all(|round| {
+        let cpus = if round % 2 == 0 {
+            [boot, other]
+        } else {
+            [other, boot]
+        };
+        time_pair(child_image, [(16, cpus[0]), (17, cpus[1])]).is_some()
+    });
+    passed && EVENTS.lock().len() == events
+}
+
+/// Runs the child program twice, with these arguments and on these CPUs. Each of the two
+/// gets one end of a channel. Returns how long it took, or `None` when one failed.
+fn time_pair(child_image: &'static [u8], programs: [(u64, usize); 2]) -> Option<u64> {
     let owner = ProcessObject::new(0, false);
     if !matches!(
         syscall_channel_create(&owner),
@@ -4099,10 +4056,10 @@ pub fn time_ping(child_image: &'static [u8], cpu_a: usize, cpu_b: usize) -> Opti
     ) {
         return None;
     }
-    let ends = owner.handles.lock().take_all();
+    let ends = owner.handles.lock().close();
     let mut keys = Vec::new();
     let mut start = 0;
-    for ((end, arg), target) in ends.into_iter().zip([8u64, 9]).zip([cpu_a, cpu_b]) {
+    for (end, (arg, target)) in ends.into_iter().zip(programs) {
         let Ok((key, _)) = create_process_from_image(child_image, alloc::vec![end], arg, true)
         else {
             release_ref(end.object);

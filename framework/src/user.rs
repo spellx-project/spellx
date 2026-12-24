@@ -195,6 +195,119 @@ impl UserSpace {
             .unmap_range(va, len)
             .map_err(UserError::PageTable)
     }
+
+    // The copies borrow the space, and changing it or freeing its tables needs it as a
+    // whole. So the pages below them cannot go away in the middle of a copy, not even
+    // when the program exits on another CPU.
+
+    /// Copies `len` bytes at `va` out of the memory of the program.
+    pub fn read(&self, va: usize, len: usize) -> Result<Vec<u8>, UserCopyError> {
+        if len > MAX_USER_COPY {
+            return Err(UserCopyError::TooLarge);
+        }
+        let mut output = alloc::vec![0u8; len];
+        let mut done = 0;
+        self.pages(va, len, |physical, mapping, take| {
+            if !mapping.readable() {
+                return Err(UserCopyError::BadPointer);
+            }
+            let target = output
+                .get_mut(done..done + take)
+                .ok_or(UserCopyError::Overflow)?;
+            // SAFETY: the range belongs to a mapped user page, which stays mapped while
+            // the space is borrowed, and the direct map reaches it.
+            let source =
+                unsafe { SharedBytes::from_raw(frame::GLOBAL.virtual_address(physical), take) };
+            source.read(0, target);
+            done += take;
+            Ok(())
+        })?;
+        Ok(output)
+    }
+
+    /// Copies `data` into the memory of the program. Nothing is written when a part of
+    /// the target is not writable.
+    pub fn write(&self, va: usize, data: &[u8]) -> Result<(), UserCopyError> {
+        self.check(va, data.len(), true)?;
+        let mut done = 0;
+        self.pages(va, data.len(), |physical, _, take| {
+            let source = data
+                .get(done..done + take)
+                .ok_or(UserCopyError::BadPointer)?;
+            let target = frame::GLOBAL.virtual_address(physical);
+            for (index, byte) in source.iter().enumerate() {
+                // SAFETY: the check above found the page writable for the program, it
+                // stays mapped while the space is borrowed, and the direct map reaches
+                // it. A volatile write tolerates a program that uses the same memory on
+                // another CPU.
+                unsafe { core::ptr::write_volatile((target + index) as *mut u8, *byte) };
+            }
+            done += take;
+            Ok(())
+        })
+    }
+
+    /// Whether the program can read, or also write, these bytes.
+    pub fn check(&self, va: usize, len: usize, writable: bool) -> Result<(), UserCopyError> {
+        if len > MAX_USER_COPY {
+            return Err(UserCopyError::TooLarge);
+        }
+        self.pages(va, len, |_, mapping, _| {
+            if writable && !mapping.writable() {
+                Err(UserCopyError::NotWritable)
+            } else if !mapping.readable() {
+                Err(UserCopyError::BadPointer)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Calls `body` for every page of a range with the physical address and the number
+    /// of its bytes that belong to the range.
+    fn pages(
+        &self,
+        va: usize,
+        len: usize,
+        mut body: impl FnMut(usize, Mapping, usize) -> Result<(), UserCopyError>,
+    ) -> Result<(), UserCopyError> {
+        let end = va.checked_add(len).ok_or(UserCopyError::Overflow)?;
+        let mut cursor = va;
+        while cursor < end {
+            let (physical, mapping) = self.walk(cursor).ok_or(UserCopyError::BadPointer)?;
+            if !mapping.is_user() {
+                return Err(UserCopyError::BadPointer);
+            }
+            let take = (end - cursor).min(PAGE_SIZE - cursor % PAGE_SIZE);
+            body(physical, mapping, take)?;
+            cursor += take;
+        }
+        Ok(())
+    }
+
+    fn walk(&self, va: usize) -> Option<(usize, Mapping)> {
+        let mut table = self.table.root();
+        let mut level = Platform::ROOT_LEVEL;
+        loop {
+            let index = Platform::index(va, level)?;
+            if index >= Platform::ENTRY_COUNT {
+                return None;
+            }
+            let entry_address = table.checked_add(index.saturating_mul(8))?;
+            let entry = read_physical_u64(entry_address)?;
+            if level == Platform::LEAF_LEVEL {
+                let mapping = Platform::decode_mapping(entry)?;
+                let base = Platform::leaf_address(entry)?;
+                let offset = va & (PAGE_SIZE - 1);
+                return Some((base.checked_add(offset)?, mapping));
+            }
+            if entry == 0 {
+                return None;
+            }
+            table = Platform::table_address(entry)?;
+            level = Platform::child_level(level)?;
+        }
+    }
 }
 
 /// Invalidates user translations on the current CPU without changing the
@@ -214,137 +327,6 @@ fn read_physical_u64(address: usize) -> Option<u64> {
     // SAFETY: the coordinator only reads page-table entries at physical
     // addresses derived from validated page-table roots.
     Some(unsafe { core::ptr::read_volatile(virt as *const u64) })
-}
-
-fn walk_user(root: UserRoot, va: usize) -> Option<(usize, Mapping)> {
-    let mut table = root.table;
-    let mut level = Platform::ROOT_LEVEL;
-    loop {
-        let index = Platform::index(va, level)?;
-        if index >= Platform::ENTRY_COUNT {
-            return None;
-        }
-        let entry_address = table.checked_add(index.saturating_mul(8))?;
-        let entry = read_physical_u64(entry_address)?;
-        if level == Platform::LEAF_LEVEL {
-            let mapping = Platform::decode_mapping(entry)?;
-            let base = Platform::leaf_address(entry)?;
-            let offset = va & (PAGE_SIZE - 1);
-            return Some((base.checked_add(offset)?, mapping));
-        }
-        if entry == 0 {
-            return None;
-        }
-        table = Platform::table_address(entry)?;
-        level = Platform::child_level(level)?;
-    }
-}
-
-pub fn copy_from_user(root: UserRoot, va: usize, len: usize) -> Result<Vec<u8>, UserCopyError> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    if len > MAX_USER_COPY {
-        return Err(UserCopyError::TooLarge);
-    }
-    let end = va.checked_add(len).ok_or(UserCopyError::Overflow)?;
-    let mut output = alloc::vec![0u8; len];
-    let mut cursor = va;
-    while cursor < end {
-        let (physical, mapping) = walk_user(root, cursor).ok_or(UserCopyError::BadPointer)?;
-        if !mapping.is_user() || !mapping.readable() {
-            return Err(UserCopyError::BadPointer);
-        }
-        let page_offset = cursor & (PAGE_SIZE - 1);
-        let available = PAGE_SIZE - page_offset;
-        let take = (end - cursor).min(available);
-        let virt = frame::GLOBAL.virtual_address(physical);
-        let offset = cursor - va;
-        let target = output
-            .get_mut(offset..offset + take)
-            .ok_or(UserCopyError::Overflow)?;
-        // SAFETY: the physical range belongs to a validated user page and is
-        // reachable through the kernel direct map.
-        let source = unsafe { SharedBytes::from_raw(virt, take) };
-        source.read(0, target);
-        cursor = cursor.checked_add(take).ok_or(UserCopyError::Overflow)?;
-    }
-    Ok(output)
-}
-
-pub fn copy_to_user(root: UserRoot, va: usize, data: &[u8]) -> Result<(), UserCopyError> {
-    if data.is_empty() {
-        return Ok(());
-    }
-    if data.len() > MAX_USER_COPY {
-        return Err(UserCopyError::TooLarge);
-    }
-    let end = va.checked_add(data.len()).ok_or(UserCopyError::Overflow)?;
-    let mut cursor = va;
-    while cursor < end {
-        let (_, mapping) = walk_user(root, cursor).ok_or(UserCopyError::BadPointer)?;
-        if !mapping.is_user() || !mapping.writable() {
-            return Err(UserCopyError::NotWritable);
-        }
-        let page_offset = cursor & (PAGE_SIZE - 1);
-        let available = PAGE_SIZE - page_offset;
-        let take = (end - cursor).min(available);
-        cursor = cursor.checked_add(take).ok_or(UserCopyError::Overflow)?;
-    }
-
-    let mut offset = 0usize;
-    let mut cursor = va;
-    while offset < data.len() {
-        let (physical, _) = walk_user(root, cursor).ok_or(UserCopyError::BadPointer)?;
-        let page_offset = cursor & (PAGE_SIZE - 1);
-        let available = PAGE_SIZE - page_offset;
-        let remaining = data.len() - offset;
-        let take = remaining.min(available);
-        let source = data
-            .get(offset..offset.saturating_add(take))
-            .ok_or(UserCopyError::BadPointer)?;
-        let virt = frame::GLOBAL.virtual_address(physical);
-        for (index, byte) in source.iter().enumerate() {
-            // SAFETY: the destination was validated as writable user memory and is
-            // reachable through the kernel direct map. A volatile write tolerates
-            // a program that uses the same memory on another CPU.
-            unsafe { core::ptr::write_volatile((virt + index) as *mut u8, *byte) };
-        }
-        offset = offset.saturating_add(take);
-        cursor = cursor.checked_add(take).ok_or(UserCopyError::Overflow)?;
-    }
-    Ok(())
-}
-
-pub fn validate_user_range(
-    root: UserRoot,
-    va: usize,
-    len: usize,
-    writable: bool,
-) -> Result<(), UserCopyError> {
-    if len == 0 {
-        return Ok(());
-    }
-    if len > MAX_USER_COPY {
-        return Err(UserCopyError::TooLarge);
-    }
-    let end = va.checked_add(len).ok_or(UserCopyError::Overflow)?;
-    let mut cursor = va;
-    while cursor < end {
-        let (_, mapping) = walk_user(root, cursor).ok_or(UserCopyError::BadPointer)?;
-        if !mapping.is_user() || !mapping.readable() || (writable && !mapping.writable()) {
-            return Err(if writable {
-                UserCopyError::NotWritable
-            } else {
-                UserCopyError::BadPointer
-            });
-        }
-        let page_offset = cursor & (PAGE_SIZE - 1);
-        let available = PAGE_SIZE - page_offset;
-        let take = (end - cursor).min(available);
-        cursor = cursor.checked_add(take).ok_or(UserCopyError::Overflow)?;
-    }
-    Ok(())
 }
 
 extern "C" {

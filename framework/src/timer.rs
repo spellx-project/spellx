@@ -12,7 +12,7 @@ use crate::cpu::{self, MAX_CPUS};
 use crate::fdt::Fdt;
 use crate::spin::IrqSpinLock;
 
-const MAX_TIMER_WAITERS: usize = 8;
+const MAX_TIMER_WAITERS: usize = 32;
 const INVALID_IRQ: u32 = u32::MAX;
 // Pass tolerance: an interval may be within one quarter of the programmed
 // period. A tick is counted as late when it exceeds the period by more than
@@ -717,6 +717,10 @@ impl Future for Sleep {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.slot.is_none() {
+            // The task may have been created on another CPU than the one it runs on.
+            self.cpu = cpu::current_id();
+        }
         let cpu = self.cpu;
         if counter() >= self.deadline {
             release_slot(cpu, self.slot.take());
@@ -787,7 +791,13 @@ fn reprogram_cpu(cpu: usize) {
     // `programmed` and the hardware change together. An interrupt between the two
     // would find them disagreeing, leave an expired deadline in place and be
     // taken again at once, forever.
-    crate::arch::without_interrupts(|| reprogram_masked(cpu, false));
+    // Each CPU can only program its own timer. One that keeps a deadline too many
+    // takes an interrupt that finds nothing to do.
+    crate::arch::without_interrupts(|| {
+        if cpu == cpu::current_id() {
+            reprogram_masked(cpu, false);
+        }
+    });
 }
 
 fn earliest_deadline(timer: &CpuTimer, now: u64) -> Option<u64> {
@@ -909,10 +919,10 @@ pub(crate) fn timer_expired(cpu: usize) {
     }
     if now >= timer.tick_deadline.load(Ordering::Acquire) {
         timer.tick_deadline.store(u64::MAX, Ordering::Release);
-    }
-    let hook = *TICK_HOOK.lock();
-    if let Some(hook) = hook {
-        hook(cpu);
+        let hook = *TICK_HOOK.lock();
+        if let Some(hook) = hook {
+            hook(cpu);
+        }
     }
     // The interrupt is here, so the hardware is armed whatever `programmed` says.
     // Trusting it could leave the timer asserted and this handler running forever.

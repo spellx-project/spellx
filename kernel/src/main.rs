@@ -322,7 +322,18 @@ fn run_console_shell(context: &framework::BootContext) -> bool {
             None
         }
     };
-    let init = match userland::start_init_from_boot(context, 0) {
+    let init = userland::start_init_from_boot(context, 0);
+    // It is not known yet whether the phone's bootloader reports the ramdisk of
+    // the boot image, and a boot without a shell would only cost a flash cycle.
+    #[cfg(feature = "galaxy-a30s")]
+    let init = init.or_else(|error| {
+        if !matches!(error, userland::InitLoadError::Missing) {
+            return Err(error);
+        }
+        framework::console::write(b"console: no initramfs from firmware, using the built-in one\n");
+        userland::start_init_embedded(0)
+    });
+    let init = match init {
         Ok(key) => key,
         Err(error) => {
             if matches!(error, userland::InitLoadError::Missing) {
@@ -954,6 +965,13 @@ fn kmain(context: framework::BootContext) -> ! {
         Err(error) => print_args(format_args!("psci: {error}\n")),
     }
     print_platform(&memory);
+    match context.initramfs {
+        Some(region) => print_args(format_args!(
+            "initramfs: base=0x{:x} len={}\n",
+            region.base, region.len
+        )),
+        None => print_args(format_args!("initramfs: none\n")),
+    }
     print_args(format_args!(
         "cpu: count={} boot={} clusters={} capacity_property={}\n",
         cpu_report.count, cpu_report.boot, cpu_report.clusters, cpu_report.with_capacity_property

@@ -11,7 +11,7 @@ use core::fmt;
 
 use block::BlockError;
 
-use crate::crc32::Crc32;
+use crate::crc32::{Crc32, IEEE};
 use crate::Range;
 
 const SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -183,7 +183,7 @@ impl Header {
             return None;
         }
         // The checksum covers the header with its own field set to zero.
-        let crc = Crc32::new()
+        let crc = Crc32::new(&IEEE)
             .update(header.get(..HEADER_CRC)?)
             .update(&[0; 4])
             .update(header.get(HEADER_CRC + 4..)?)
@@ -214,7 +214,7 @@ impl Header {
     /// worthless: nobody can tell which of the entries is wrong.
     fn partitions(&self, disk: &Range, table: &[u8]) -> Option<Vec<Partition>> {
         let table = table.get(..usize::try_from(self.table_bytes).ok()?)?;
-        if Crc32::new().update(table).finish() != self.table_crc {
+        if Crc32::new(&IEEE).update(table).finish() != self.table_crc {
             return None;
         }
         let mut partitions = Vec::new();

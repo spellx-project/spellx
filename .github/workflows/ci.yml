@@ -105,6 +105,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly-2026-12-19 --profile minimal --component rust-src --component llvm-tools --component rustfmt --component clippy --target aarch64-unknown-none --target riscv64gc-unknown-none-elf
+      - name: Restore apt package cache
+        uses: actions/cache@v4
+        with:
+          path: target/ci-apt/erofs
+          key: apt-linux-erofs-${{ hashFiles('ci/apt-packages.txt') }}
+      - run: bash ci/install-apt-packages.sh erofs target/ci-apt/erofs
       # The kernel binary targets bare metal; only host-testable crates have tests.
       - run: cargo test --workspace --exclude spellx-kernel
 

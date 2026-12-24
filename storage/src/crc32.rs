@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-/// The reversed form of the polynomial 0x04c11db7, which GPT and most file formats use.
-const POLYNOMIAL: u32 = 0xedb8_8320;
+/// The polynomial of the partition table and of most file formats.
+pub(crate) static IEEE: Table = table(0xedb8_8320);
+/// The polynomial of EROFS and of newer formats.
+pub(crate) static CASTAGNOLI: Table = table(0x82f6_3b78);
 
-const TABLE: [u32; 256] = table();
+pub(crate) type Table = [u32; 256];
 
 #[allow(clippy::indexing_slicing)] // Evaluated while compiling.
-const fn table() -> [u32; 256] {
+/// Takes the reversed form of the polynomial.
+const fn table(polynomial: u32) -> Table {
     let mut table = [0u32; 256];
     let mut index = 0;
     while index < table.len() {
@@ -16,7 +19,7 @@ const fn table() -> [u32; 256] {
             value = if value & 1 == 0 {
                 value >> 1
             } else {
-                value >> 1 ^ POLYNOMIAL
+                value >> 1 ^ polynomial
             };
             bit += 1;
         }
@@ -27,36 +30,47 @@ const fn table() -> [u32; 256] {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Crc32(u32);
+pub(crate) struct Crc32 {
+    table: &'static Table,
+    value: u32,
+}
 
 impl Crc32 {
-    pub(crate) fn new() -> Self {
-        Self(u32::MAX)
+    pub(crate) fn new(table: &'static Table) -> Self {
+        Self {
+            table,
+            value: u32::MAX,
+        }
     }
 
     pub(crate) fn update(self, bytes: &[u8]) -> Self {
-        Self(bytes.iter().fold(self.0, |value, byte| {
+        let value = bytes.iter().fold(self.value, |value, byte| {
             let index = usize::from(value as u8 ^ byte);
-            value >> 8 ^ TABLE.get(index).copied().unwrap_or(0)
-        }))
+            value >> 8 ^ self.table.get(index).copied().unwrap_or(0)
+        });
+        Self { value, ..self }
     }
 
     pub(crate) fn finish(self) -> u32 {
-        !self.0
+        !self.value
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Crc32;
+    use super::{Crc32, CASTAGNOLI, IEEE};
 
     #[test]
-    fn the_check_value_of_the_algorithm_matches() {
-        assert_eq!(Crc32::new().update(b"123456789").finish(), 0xcbf4_3926);
+    fn the_check_values_of_the_algorithms_match() {
+        assert_eq!(Crc32::new(&IEEE).update(b"123456789").finish(), 0xcbf4_3926);
         assert_eq!(
-            Crc32::new().update(b"1234").update(b"56789").finish(),
+            Crc32::new(&IEEE).update(b"1234").update(b"56789").finish(),
             0xcbf4_3926
         );
-        assert_eq!(Crc32::new().finish(), 0);
+        assert_eq!(Crc32::new(&IEEE).finish(), 0);
+        assert_eq!(
+            Crc32::new(&CASTAGNOLI).update(b"123456789").finish(),
+            0xe306_9283
+        );
     }
 }

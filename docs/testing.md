@@ -15,6 +15,9 @@ cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target a
 cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target riscv64gc-unknown-none-elf --features spellx-kernel/qemu-virt-riscv64
 ```
 
+The tests of the file system make their images with `mkfs.erofs` from `erofs-utils`. Without
+it, they pass without a check.
+
 Four scripts check rules that the compiler does not know:
 
 | Script | Rule |

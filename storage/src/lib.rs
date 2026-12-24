@@ -11,6 +11,7 @@
 extern crate alloc;
 
 mod crc32;
+pub mod erofs;
 pub mod gpt;
 mod range;
 

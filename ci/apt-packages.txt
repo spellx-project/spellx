@@ -6,3 +6,4 @@
 dtc device-tree-compiler
 qemu-arm device-tree-compiler fdisk qemu-system-arm
 qemu-riscv device-tree-compiler fdisk qemu-system-riscv|qemu-system-misc
+erofs erofs-utils

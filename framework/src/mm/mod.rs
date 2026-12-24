@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+pub(crate) mod asid;
 pub mod frame;
 pub mod heap;
 #[cfg(target_os = "none")]

@@ -227,6 +227,44 @@ pub fn publish_writes() {
     }
 }
 
+/// The value of satp for Sv39 with this table and tag.
+pub fn tagged_root(table: usize, tag: u16) -> usize {
+    8 << 60 | usize::from(tag) << 44 | table >> 12
+}
+
+/// Drops the translations with this tag on this hart, and the instructions that it has
+/// fetched, because another hart may have written the program.
+pub fn flush_tag(tag: u16) {
+    // SAFETY: dropping translations and instructions is always safe.
+    unsafe {
+        asm!(
+            "sfence.vma zero, {}",
+            "fence.i",
+            in(reg) usize::from(tag),
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// How many tags this hart has: it keeps only the bits that it supports. The caller has
+/// masked interrupts and flushes afterwards.
+pub fn count_tags(root: usize) -> usize {
+    let kept: usize;
+    // SAFETY: the table stays the same, so the code goes on running from it.
+    unsafe {
+        asm!(
+            "csrw satp, {all}",
+            "csrr {kept}, satp",
+            "csrw satp, {none}",
+            all = in(reg) tagged_root(root, u16::MAX),
+            none = in(reg) tagged_root(root, 0),
+            kept = out(reg) kept,
+            options(nostack, preserves_flags)
+        );
+    }
+    (kept >> 44 & 0xffff) + 1
+}
+
 pub fn flush_user_tlb() {
     flush_tlb();
 }

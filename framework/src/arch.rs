@@ -110,6 +110,48 @@ pub fn disable_interrupts() -> usize {
     }
 }
 
+/// Makes new page-table entries usable on this CPU.
+pub fn publish_mappings() {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    platform::publish_mappings();
+}
+
+/// Drops the translations with this tag on this CPU, see `mm::asid`.
+pub fn flush_tag(tag: u16) {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    platform::flush_tag(tag);
+    #[cfg(not(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    )))]
+    let _ = tag;
+}
+
+/// The value of the register that makes this table active with this tag.
+pub fn tagged_root(table: usize, tag: u16) -> usize {
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        platform::tagged_root(table, tag)
+    }
+    #[cfg(not(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    )))]
+    {
+        let _ = tag;
+        table
+    }
+}
+
 /// Invalidates user translations on this CPU without clearing the root.
 pub fn flush_user_tlb() {
     #[cfg(all(

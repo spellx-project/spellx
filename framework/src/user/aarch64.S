@@ -4,7 +4,7 @@
 .balign 4
 .global spellx_enter_user
 
-// x0 is the user page-table root, or 0 to keep the current page tables and run a
+// x0 is the user page-table root with its tag, or 0 to keep the current page tables and run a
 // kernel thread. x1 is the TrapFrame in kernel memory.
 // Saves the kernel callee-saved state, copies the frame onto the per-CPU
 // exception stack, and returns to EL0. spellx_return_to_kernel restores this
@@ -30,9 +30,6 @@ spellx_enter_user:
 
     cbz x0, 2f
     msr ttbr0_el1, x0
-    dsb ish
-    tlbi vmalle1
-    dsb ish
     isb
 2:
     mrs x3, tpidr_el1

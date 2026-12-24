@@ -124,6 +124,12 @@ The direct map is readable and writable but never executable. Device registers a
 mapped only in the device window: as `Device-nGnRE` on AArch64, and with the I/O
 type of Svpbmt on RISC-V when the CPU has it. The kernel base is not randomised.
 
+Every program has page tables of its own. The CPU tags its cached translations with the
+program they belong to, so a switch between programs needs no flush. A tag that was used
+before is flushed on each CPU before a program runs there with it. Programs beyond the 255
+tags, and programs on a CPU without tags, share one that is flushed at every switch. When a
+program unmaps memory, all CPUs flush before the memory is used again.
+
 ### Protection
 
 - No mapping is writable and executable. `Mapping` has no such variant, so it cannot

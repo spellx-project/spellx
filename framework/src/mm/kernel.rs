@@ -685,8 +685,8 @@ fn activate_riscv(root: usize, svpbmt: bool) -> Protections {
     crate::arch::riscv64::clear_sum_mxr();
     crate::arch::riscv64::close_user_registers();
     crate::arch::without_interrupts(|| {
-        let satp = (8u64 << 60) | ((root as u64) >> 12);
-        crate::arch::riscv64::write_satp(satp);
+        crate::arch::riscv64::write_satp(crate::arch::tagged_root(root, 0) as u64);
+        super::asid::set_count(crate::arch::riscv64::count_tags(root));
         crate::arch::riscv64::flush_tlb();
         frame::GLOBAL.set_direct_map_base(DIRECT_MAP_BASE);
         MMU_ACTIVE.store(true, Ordering::Release);

@@ -405,16 +405,21 @@ pub fn write_ttbr0_el1(value: u64) {
     }
 }
 
-/// Clears the user translation root while the kernel keeps running in TTBR1.
+/// A table without entries.
+#[repr(C, align(4096))]
+struct EmptyTable([u64; 512]);
+
+static EMPTY_TABLE: EmptyTable = EmptyTable([0; 512]);
+
+/// Puts a table without entries in the place of the one of the program. Translations of
+/// the program can stay, because they carry another tag than this table.
 pub fn clear_user_page_tables() {
-    // SAFETY: clearing TTBR0 removes only user mappings; the kernel and
-    // exception stacks live in TTBR1. The following barriers and TLBI make
-    // the cleared root effective before returning to the kernel.
+    let address = core::ptr::addr_of!(EMPTY_TABLE) as usize;
+    let empty = crate::mm::kernel::virtual_to_physical(address).unwrap_or(0) as u64;
+    // SAFETY: changing TTBR0 removes only user mappings; the kernel and exception
+    // stacks live in TTBR1.
     unsafe {
-        asm!("msr ttbr0_el1, xzr", options(nostack, preserves_flags));
-        asm!("dsb ish", options(nostack, preserves_flags));
-        asm!("tlbi vmalle1", options(nostack, preserves_flags));
-        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("msr ttbr0_el1, {}", in(reg) empty, options(nostack, preserves_flags));
         asm!("isb", options(nostack, preserves_flags));
     }
 }
@@ -440,6 +445,27 @@ pub fn publish_writes() {
     // SAFETY: a barrier has no other effect.
     unsafe {
         asm!("dsb ishst", options(nostack, preserves_flags));
+    }
+}
+
+/// The value of TTBR0 for this table. The tag is in the top 16 bits.
+pub fn tagged_root(table: usize, tag: u16) -> usize {
+    table | usize::from(tag) << 48
+}
+
+/// Drops the translations with this tag on this CPU.
+pub fn flush_tag(tag: u16) {
+    // SAFETY: dropping translations is always safe. The first barrier completes earlier
+    // changes to the tables, and the last ones make the flush effective.
+    unsafe {
+        asm!(
+            "dsb nshst",
+            "tlbi aside1, {}",
+            "dsb nsh",
+            "isb",
+            in(reg) u64::from(tag) << 48,
+            options(nostack, preserves_flags)
+        );
     }
 }
 

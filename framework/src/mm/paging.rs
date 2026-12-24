@@ -154,6 +154,8 @@ impl AArch64 {
     const VALID: u64 = 0b11;
     const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
     const AF: u64 = 1 << 10;
+    /// The translation belongs to the active tag and not to all of them.
+    const NOT_GLOBAL: u64 = 1 << 11;
     const UXN: u64 = 1 << 54;
     const PXN: u64 = 1 << 53;
 
@@ -203,6 +205,9 @@ impl PageTableArch for AArch64 {
             | (pxn << 53);
         if uxn {
             entry |= Self::UXN;
+        }
+        if mapping.is_user() {
+            entry |= Self::NOT_GLOBAL;
         }
         entry
     }

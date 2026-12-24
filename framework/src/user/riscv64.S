@@ -4,7 +4,7 @@
 .balign 4
 .global spellx_enter_user
 
-// a0 is the user page-table root, or 0 to keep the current page tables and run a
+// a0 is the value of satp for the user page tables, or 0 to keep the current page tables and run a
 // kernel thread. a1 is the TrapFrame in kernel memory.
 // Saves the kernel callee-saved state, copies the frame onto the per-CPU
 // exception stack, and returns to U-mode. spellx_return_to_kernel restores
@@ -31,15 +31,7 @@ spellx_enter_user:
     sd sp, 8(tp)
 
     beqz a0, 2f
-    srli t0, a0, 12
-    li t1, 8
-    slli t1, t1, 60
-    or t0, t0, t1
-    csrw satp, t0
-    sfence.vma zero, zero
-    // The program may have been written by another hart, and fence.i acts only
-    // on this one.
-    fence.i
+    csrw satp, a0
 2:
     ld t0, 0(tp)
     addi t0, t0, -544

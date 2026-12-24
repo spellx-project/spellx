@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::mm::asid;
 use crate::mm::frame::{self, FrameSpan, SharedBytes};
 use crate::mm::paging::{
     Mapping, PageTable, PageTableArch, PageTableError, TableStorage, PAGE_SIZE,
@@ -114,10 +115,14 @@ impl Drop for UserStorage {
 /// The page-table root of a [`UserSpace`]. Only a live space hands one out, so
 /// kernel code cannot make up an address to walk or to run from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UserRoot(usize);
+pub struct UserRoot {
+    table: usize,
+    tag: u16,
+}
 
 pub struct UserSpace {
     table: PageTable<Platform, UserStorage>,
+    tag: asid::Tag,
 }
 
 impl UserSpace {
@@ -145,11 +150,17 @@ impl UserSpace {
                 index += 1;
             }
         }
-        Ok(Self { table })
+        Ok(Self {
+            table,
+            tag: asid::Tag::new(),
+        })
     }
 
     pub fn root(&self) -> UserRoot {
-        UserRoot(self.table.root())
+        UserRoot {
+            table: self.table.root(),
+            tag: self.tag.value(),
+        }
     }
 
     /// Maps all of `span`. The caller keeps the span alive until the mapping is
@@ -169,7 +180,14 @@ impl UserSpace {
         }
         self.table
             .map_range(va, span.base(), span.len(), mapping)
-            .map_err(UserError::PageTable)
+            .map_err(UserError::PageTable)?;
+        // The program may go on right after this without another entry.
+        crate::arch::publish_mappings();
+        // A RISC-V CPU can remember that a page was missing, and the program may have
+        // run on others before.
+        #[cfg(target_arch = "riscv64")]
+        self.tag.expire();
+        Ok(())
     }
 
     pub fn unmap_range(&mut self, va: usize, len: usize) -> Result<(), UserError> {
@@ -199,7 +217,7 @@ fn read_physical_u64(address: usize) -> Option<u64> {
 }
 
 fn walk_user(root: UserRoot, va: usize) -> Option<(usize, Mapping)> {
-    let mut table = root.0;
+    let mut table = root.table;
     let mut level = Platform::ROOT_LEVEL;
     loop {
         let index = Platform::index(va, level)?;
@@ -335,9 +353,15 @@ extern "C" {
 }
 
 pub fn enter_user(root: UserRoot, frame: &TrapFrame) -> usize {
+    let _ = crate::arch::disable_interrupts();
+    if asid::needs_flush(root.tag, crate::cpu::current_id()) {
+        // The tag is not active yet, so nothing can come back before the switch.
+        crate::arch::flush_tag(root.tag);
+    }
+    let table = crate::arch::tagged_root(root.table, root.tag);
     // SAFETY: the caller supplies a live user page-table root and a valid trap
     // frame; the assembly routine restores only kernel context on return.
-    let result = unsafe { spellx_enter_user(root.0, frame as *const TrapFrame) };
+    let result = unsafe { spellx_enter_user(table, frame as *const TrapFrame) };
     crate::arch::enable_interrupts();
     result
 }
@@ -350,10 +374,10 @@ pub fn switch_to_kernel_page_tables() {
     #[cfg(target_arch = "riscv64")]
     {
         if let Some(root) = crate::mm::kernel::kernel_root_physical() {
-            let satp = (8u64 << 60) | ((root as u64) >> 12);
-            crate::arch::riscv64::write_satp(satp);
+            // Tag 0 holds no translation that the kernel would use by mistake: pages of
+            // programs are closed to it.
+            crate::arch::riscv64::write_satp(crate::arch::tagged_root(root, 0) as u64);
             crate::arch::riscv64::clear_sum_mxr();
-            crate::arch::riscv64::flush_tlb();
         }
     }
 }

@@ -10,6 +10,7 @@ use crate::boot::BootContext;
 use crate::fdt::Fdt;
 use crate::mm::frame::{self, FrameError, FrameStats, FRAME_SIZE};
 use crate::mm::paging::{self, Mapping, PageTable, PageTableArch, PageTableError, TableStorage};
+use crate::spin::SpinLock;
 
 #[cfg(target_arch = "aarch64")]
 pub const DIRECT_MAP_BASE: usize = 0xffff_8000_8000_0000;
@@ -20,6 +21,14 @@ pub const DEVICE_MAP_BASE: usize = 0xffff_8010_0000_0000;
 pub const DIRECT_MAP_BASE: usize = 0xffff_ffc1_0000_0000;
 #[cfg(target_arch = "riscv64")]
 pub const DEVICE_MAP_BASE: usize = 0xffff_ffc2_0000_0000;
+
+#[cfg(target_arch = "aarch64")]
+const STACK_MAP_BASE: usize = 0xffff_9000_0000_0000;
+#[cfg(target_arch = "riscv64")]
+const STACK_MAP_BASE: usize = 0xffff_ffe0_0000_0000;
+
+/// Pages already handed out from the stack window, guard pages included.
+static STACK_PAGES: SpinLock<usize> = SpinLock::new(0);
 
 const MAX_RESERVED: usize = 64;
 const MAX_DEVICE_REGIONS: usize = 256;
@@ -520,6 +529,34 @@ fn map_device_window<A: PageTableArch, S: TableStorage>(
     // and falls back to normal non-executable read-write pages otherwise.
     table.map_range(va, start, end - start, Mapping::Device)?;
     Ok(())
+}
+
+/// Maps a kernel stack of `size` bytes and returns its top. The page below it stays
+/// unmapped, so an overflow faults instead of overwriting other memory. Stacks are
+/// zeroed and never freed.
+pub(crate) fn map_stack(size: usize) -> Option<usize> {
+    let root = kernel_root_physical()?;
+    let pages = size.div_ceil(FRAME_SIZE);
+    let mut used = STACK_PAGES.lock();
+    let base = STACK_MAP_BASE.checked_add(used.checked_add(1)?.checked_mul(FRAME_SIZE)?)?;
+    let frames = frame::GLOBAL.allocate_contiguous(pages)?;
+    let physical = frames.base_addr();
+    #[cfg(target_arch = "aarch64")]
+    PageTable::<paging::AArch64, _>::from_root(KernelStorage, root)
+        .map_range(base, physical, pages * FRAME_SIZE, Mapping::ReadWrite)
+        .ok()?;
+    // Svpbmt only changes how device memory is mapped.
+    #[cfg(target_arch = "riscv64")]
+    PageTable::<paging::RiscV<false>, _>::from_root(KernelStorage, root)
+        .map_range(base, physical, pages * FRAME_SIZE, Mapping::ReadWrite)
+        .ok()?;
+    let _ = frames.leak();
+    *used += pages + 1;
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::aarch64::publish_mappings();
+    #[cfg(target_arch = "riscv64")]
+    crate::arch::riscv64::publish_mappings();
+    base.checked_add(pages * FRAME_SIZE)
 }
 
 fn sort_regions(regions: &mut [(usize, usize)]) {

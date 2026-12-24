@@ -423,6 +423,15 @@ impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
         })
     }
 
+    /// The page table with an existing root, for adding to it.
+    pub fn from_root(storage: S, root: usize) -> Self {
+        Self {
+            storage,
+            root,
+            marker: PhantomData,
+        }
+    }
+
     pub fn root(&self) -> usize {
         self.root
     }

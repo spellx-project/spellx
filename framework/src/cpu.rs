@@ -88,7 +88,7 @@ impl core::fmt::Display for CpuError {
             Self::InvalidDevicetree => "invalid devicetree",
             Self::NoCpus => "no CPU nodes in devicetree",
             Self::TooManyCpus => "too many CPUs in devicetree",
-            Self::MissingStackSpace => "missing secondary CPU stack storage",
+            Self::MissingStackSpace => "no memory for the stacks of another CPU",
         })
     }
 }
@@ -111,6 +111,7 @@ pub struct PerCpu {
     exception_stack_top: AtomicUsize,
     kernel_context_sp: AtomicUsize,
     trap_scratch: AtomicUsize,
+    kernel_stack_top: AtomicUsize,
     id: AtomicUsize,
     hardware_id: AtomicUsize,
     cluster: AtomicU32,
@@ -126,6 +127,7 @@ impl PerCpu {
             exception_stack_top: AtomicUsize::new(0),
             kernel_context_sp: AtomicUsize::new(0),
             trap_scratch: AtomicUsize::new(0),
+            kernel_stack_top: AtomicUsize::new(0),
             id: AtomicUsize::new(0),
             hardware_id: AtomicUsize::new(usize::MAX),
             cluster: AtomicU32::new(0),
@@ -150,34 +152,6 @@ static IPI_WAKE_COUNT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX
 #[unsafe(no_mangle)]
 static SPELLX_BOOT_HART_ID: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-#[cfg(target_os = "none")]
-#[repr(C, align(16))]
-struct CpuStack([u8; SECONDARY_KERNEL_STACK_SIZE]);
-
-#[cfg(target_os = "none")]
-impl CpuStack {
-    const fn new() -> Self {
-        Self([0; SECONDARY_KERNEL_STACK_SIZE])
-    }
-}
-
-#[cfg(target_os = "none")]
-#[repr(C, align(16))]
-struct ExceptionStack([u8; SECONDARY_EXCEPTION_STACK_SIZE]);
-
-#[cfg(target_os = "none")]
-impl ExceptionStack {
-    const fn new() -> Self {
-        Self([0; SECONDARY_EXCEPTION_STACK_SIZE])
-    }
-}
-
-#[cfg(target_os = "none")]
-static mut SECONDARY_KERNEL_STACKS: [CpuStack; MAX_CPUS] = [const { CpuStack::new() }; MAX_CPUS];
-#[cfg(target_os = "none")]
-static mut SECONDARY_EXCEPTION_STACKS: [ExceptionStack; MAX_CPUS] =
-    [const { ExceptionStack::new() }; MAX_CPUS];
-
 #[cfg(all(
     target_os = "none",
     any(target_arch = "aarch64", target_arch = "riscv64")
@@ -190,65 +164,19 @@ unsafe extern "C" {
 /// exception stack. Both start zeroed, so the lowest non-zero word is the peak.
 #[cfg(target_os = "none")]
 pub fn secondary_stack_peaks() -> (usize, usize) {
-    fn peak(top: usize, size: usize) -> usize {
-        let mut address = top - size;
-        while address < top {
-            // SAFETY: the range is one stack inside a static array, and a
-            // volatile read tolerates another CPU writing to it.
-            if unsafe { core::ptr::read_volatile(address as *const u64) } != 0 {
-                break;
-            }
-            address += core::mem::size_of::<u64>();
-        }
-        top - address
-    }
     let mut kernel = 0;
     let mut exception = 0;
-    for id in 0..MAX_CPUS {
-        if let Some(top) = secondary_kernel_stack_top(id) {
-            kernel = kernel.max(peak(top, SECONDARY_KERNEL_STACK_SIZE));
-        }
-        if let Some(top) = secondary_exception_stack_top(id) {
-            exception = exception.max(peak(top, SECONDARY_EXCEPTION_STACK_SIZE));
-        }
+    for id in 1..count() {
+        kernel = kernel.max(crate::stack::peak_below(
+            kernel_stack_top(id),
+            SECONDARY_KERNEL_STACK_SIZE,
+        ));
+        exception = exception.max(crate::stack::peak_below(
+            exception_stack_top(id),
+            SECONDARY_EXCEPTION_STACK_SIZE,
+        ));
     }
     (kernel, exception)
-}
-
-fn secondary_kernel_stack_top(id: usize) -> Option<usize> {
-    if id >= MAX_CPUS {
-        return None;
-    }
-    #[cfg(target_os = "none")]
-    {
-        // SAFETY: the static array is owned by the framework and only used as
-        // stack storage for the corresponding secondary CPU.
-        let base = core::ptr::addr_of!(SECONDARY_KERNEL_STACKS) as *const CpuStack;
-        Some(base.wrapping_add(id) as usize + SECONDARY_KERNEL_STACK_SIZE)
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let _ = id;
-        Some(0)
-    }
-}
-
-fn secondary_exception_stack_top(id: usize) -> Option<usize> {
-    if id >= MAX_CPUS {
-        return None;
-    }
-    #[cfg(target_os = "none")]
-    {
-        // SAFETY: the static array is owned by the framework and only used as
-        // exception stack storage for the corresponding secondary CPU.
-        let base = core::ptr::addr_of!(SECONDARY_EXCEPTION_STACKS) as *const ExceptionStack;
-        Some(base.wrapping_add(id) as usize + SECONDARY_EXCEPTION_STACK_SIZE)
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let _ = id;
-        Some(0)
-    }
 }
 
 fn boot_exception_stack_top() -> usize {
@@ -389,30 +317,22 @@ pub fn exception_stack_top(id: usize) -> usize {
 }
 
 pub fn kernel_stack_top(id: usize) -> usize {
-    if id == 0 {
-        #[cfg(all(
-            target_os = "none",
-            any(target_arch = "aarch64", target_arch = "riscv64")
-        ))]
-        unsafe extern "C" {
-            static __stack_top: u8;
-        }
-        #[cfg(all(
-            target_os = "none",
-            any(target_arch = "aarch64", target_arch = "riscv64")
-        ))]
-        {
-            return core::ptr::addr_of!(__stack_top) as usize;
-        }
-        #[cfg(not(all(
-            target_os = "none",
-            any(target_arch = "aarch64", target_arch = "riscv64")
-        )))]
-        {
-            return 0;
-        }
-    }
-    secondary_kernel_stack_top(id).unwrap_or(0)
+    entry(id)
+        .map(|cpu| cpu.kernel_stack_top.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// Whether the page below each stack of a started CPU is unmapped.
+#[cfg(target_os = "none")]
+pub fn stacks_guarded() -> bool {
+    use crate::mm::{virtual_page_mapped, FRAME_SIZE};
+    let guarded = |top: usize, size: usize| {
+        virtual_page_mapped(top - size) && !virtual_page_mapped(top - size - FRAME_SIZE)
+    };
+    (1..count()).all(|id| {
+        guarded(kernel_stack_top(id), SECONDARY_KERNEL_STACK_SIZE)
+            && guarded(exception_stack_top(id), SECONDARY_EXCEPTION_STACK_SIZE)
+    })
 }
 
 pub fn set_exception_stack_top(id: usize, value: usize) {
@@ -711,23 +631,13 @@ pub fn init(dtb: &[u8]) -> Result<CpuReport, CpuError> {
     }
     CPU_COUNT.store(nodes.len(), Ordering::Release);
     BOOT_CPU.store(0, Ordering::Release);
-    let boot_top = boot_exception_stack_top();
-    if let Some(cpu) = entry(0) {
-        if boot_top != 0 {
-            cpu.exception_stack_top.store(boot_top, Ordering::Release);
-        } else {
-            let top = secondary_exception_stack_top(0).ok_or(CpuError::MissingStackSpace)?;
-            cpu.exception_stack_top.store(top, Ordering::Release);
-        }
-    }
-    for index in 1..nodes.len() {
-        let top = secondary_exception_stack_top(index).ok_or(CpuError::MissingStackSpace)?;
-        if let Some(cpu) = entry(index) {
-            cpu.exception_stack_top.store(top, Ordering::Release);
-        }
-        if secondary_kernel_stack_top(index).is_none() {
-            return Err(CpuError::MissingStackSpace);
-        }
+    #[cfg(target_os = "none")]
+    for cpu in PER_CPU.iter().take(nodes.len()).skip(1) {
+        let map = |size| crate::mm::kernel::map_stack(size).ok_or(CpuError::MissingStackSpace);
+        cpu.kernel_stack_top
+            .store(map(SECONDARY_KERNEL_STACK_SIZE)?, Ordering::Release);
+        cpu.exception_stack_top
+            .store(map(SECONDARY_EXCEPTION_STACK_SIZE)?, Ordering::Release);
     }
     bind_current(0);
     Ok(CpuReport {

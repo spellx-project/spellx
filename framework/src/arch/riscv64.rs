@@ -182,6 +182,12 @@ pub fn write_satp(value: u64) {
 }
 
 /// Orders earlier writes before any later memory access or device write.
+/// Makes new page-table entries usable on this hart. A hart may have cached that
+/// they were invalid.
+pub fn publish_mappings() {
+    flush_tlb();
+}
+
 pub fn publish_writes() {
     // SAFETY: a barrier has no other effect.
     unsafe {

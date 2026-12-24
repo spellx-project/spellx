@@ -87,6 +87,21 @@ pub fn paint() {
     }
 }
 
+/// Bytes used below `top` of a stack that was zeroed when it was mapped.
+#[cfg(target_os = "none")]
+pub(crate) fn peak_below(top: usize, size: usize) -> usize {
+    let mut address = top - size;
+    while address < top {
+        // SAFETY: the range is one mapped kernel stack, and a volatile read
+        // tolerates another CPU writing to it.
+        if unsafe { core::ptr::read_volatile(address as *const u64) } != 0 {
+            break;
+        }
+        address += core::mem::size_of::<u64>();
+    }
+    top - address
+}
+
 /// Returns the high-water mark in bytes from stack base to the lowest touched
 /// word, including frames active when `paint` ran.
 pub fn peak_used() -> usize {

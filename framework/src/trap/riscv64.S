@@ -4,16 +4,23 @@
 .balign 4
 .global spellx_vectors
 
+// sscratch always holds the per-CPU pointer. The tp of a program is its own, so
+// the kernel never uses the value that was in tp when a trap arrived. A trap taken
+// on the exception stack starts again at its top: only a kernel fault does that,
+// and it is reported and never returns.
 spellx_vectors:
-    csrrw sp, sscratch, sp
+    csrrw tp, sscratch, tp
+    sd sp, 16(tp)
+    ld sp, 0(tp)
     addi sp, sp, -544
     sd t0, 40(sp)
-    csrr t0, sscratch
+    ld t0, 16(tp)
     sd t0, 16(sp)
     sd t0, 256(sp)
+    csrrw t0, sscratch, tp
+    sd t0, 32(sp)
     sd ra, 8(sp)
     sd gp, 24(sp)
-    sd tp, 32(sp)
     sd t1, 48(sp)
     sd t2, 56(sp)
     sd s0, 64(sp)
@@ -85,7 +92,9 @@ spellx_vectors:
     mv a0, sp
     call spellx_exception_entry
 
-restore_frame:
+// Loads every register from the frame at sp and returns from the trap.
+.global spellx_restore_frame
+spellx_restore_frame:
     ld t0, 264(sp)
     csrw sepc, t0
     ld t0, 272(sp)
@@ -129,7 +138,6 @@ restore_frame:
 1:
     ld ra, 8(sp)
     ld gp, 24(sp)
-    // tp stays the kernel per-CPU pointer and is not restored from the frame.
     ld t1, 48(sp)
     ld t2, 56(sp)
     ld s0, 64(sp)
@@ -156,30 +164,14 @@ restore_frame:
     ld t4, 232(sp)
     ld t5, 240(sp)
     ld t6, 248(sp)
-    ld t0, 256(sp)
-    csrw sscratch, t0
-    ld t0, 0(tp)
-    mv sp, t0
-    csrrw sp, sscratch, sp
-    ld t0, 0(tp)
-    addi t0, t0, -544
-    ld t0, 40(t0)
+    ld t0, 40(sp)
+    ld tp, 32(sp)
+    ld sp, 256(sp)
     sret
 
 .global spellx_install_vectors
 spellx_install_vectors:
     lla t0, spellx_vectors
+    csrw sscratch, tp
     csrw stvec, t0
-    ld t0, 0(tp)
-    csrw sscratch, t0
-    fence.i
-    ret
-
-.global spellx_install_vectors_early
-spellx_install_vectors_early:
-    lla t0, spellx_vectors
-    csrw stvec, t0
-    lla t0, __exception_stack_top
-    csrw sscratch, t0
-    fence.i
     ret

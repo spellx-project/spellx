@@ -440,6 +440,7 @@ pub fn start(
         }
     };
     checkpoint(b"\ncheckpoint: entry\n");
+    crate::cpu::bind_boot_cpu();
     crate::trap::init();
     checkpoint(b"\ncheckpoint: trap\n");
     let (mut dtb, mut dtb_bytes) =

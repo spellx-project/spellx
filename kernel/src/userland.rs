@@ -4189,7 +4189,7 @@ pub fn run_preempt_scenario(child_image: &'static [u8]) -> bool {
 
 /// Two processes on one CPU that keep different values in every floating-point
 /// register while they enter the kernel and preempt each other.
-pub fn run_vector_scenario(child_image: &'static [u8]) -> bool {
+pub fn run_register_scenario(child_image: &'static [u8]) -> bool {
     run_sharing_pair(child_image, 10, 11)
 }
 

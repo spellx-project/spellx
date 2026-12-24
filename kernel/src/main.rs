@@ -736,10 +736,8 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     ));
     let damaged = userland::run_damaged_program_scenario(user_images::INIT_IMAGE);
     print_args(format_args!("selftest: damaged programs pass={damaged}\n"));
-    let vectors = userland::run_vector_scenario(user_images::CHILD_IMAGE);
-    print_args(format_args!(
-        "selftest: user vector registers pass={vectors}\n"
-    ));
+    let registers = userland::run_register_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!("selftest: user registers pass={registers}\n"));
     let user_preempt_ok = userland::run_preempt_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: user preemption pass={user_preempt_ok}\n"
@@ -830,7 +828,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && restart
         && user_fault_ok
         && user_preempt_ok
-        && vectors
+        && registers
         && abuse
         && exhausted
         && damaged
@@ -882,7 +880,6 @@ fn kmain(context: framework::BootContext) -> ! {
             arch::halt();
         }
     };
-    framework::trap::init();
 
     #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]
     let mut watchdog_timeout: Option<u32> = None;

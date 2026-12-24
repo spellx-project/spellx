@@ -53,6 +53,8 @@ spellx_vectors:
     mrs x2, fpsr
     str x1, [sp, #784]
     str x2, [sp, #792]
+    mrs x1, tpidr_el0
+    str x1, [sp, #800]
 .endm
 
 .macro save_kernel_frame kind
@@ -65,7 +67,7 @@ spellx_vectors:
     ldr x1, [x0, #16]
     ldr x0, [x0, #0]
     mov sp, x0
-    sub sp, sp, #800
+    sub sp, sp, #816
     stp x1, x2, [sp, #8]
     stp x3, x4, [sp, #24]
     stp x5, x6, [sp, #40]
@@ -94,12 +96,12 @@ spellx_vectors:
     mov x0, sp
     mov x1, #\kind
     bl spellx_exception_entry
-    b restore_frame
+    b spellx_restore_frame
 .endm
 
 .macro save_lower_frame kind
     msr daifset, #0xf
-    sub sp, sp, #800
+    sub sp, sp, #816
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -126,7 +128,7 @@ spellx_vectors:
     mov x0, sp
     mov x1, #\kind
     bl spellx_exception_entry
-    b restore_frame
+    b spellx_restore_frame
 .endm
 
 kernel_entry_sync:
@@ -143,7 +145,9 @@ lower_entry_irq:
 lower_entry_error:
     save_lower_frame 5
 
-restore_frame:
+// Loads every register from the frame at sp and returns from the exception.
+.global spellx_restore_frame
+spellx_restore_frame:
     ldp q0, q1, [sp, #272]
     ldp q2, q3, [sp, #304]
     ldp q4, q5, [sp, #336]
@@ -164,6 +168,8 @@ restore_frame:
     ldr x2, [sp, #792]
     msr fpcr, x1
     msr fpsr, x2
+    ldr x1, [sp, #800]
+    msr tpidr_el0, x1
     ldr x1, [sp, #264]
     msr spsr_el1, x1
     ldr x1, [sp, #256]
@@ -212,7 +218,7 @@ restore_user_frame:
     ldp x28, x29, [sp, #224]
     ldr x30, [sp, #240]
     ldp x0, x1, [sp, #0]
-    add sp, sp, #800
+    add sp, sp, #816
     eret
 
 .global spellx_install_vectors

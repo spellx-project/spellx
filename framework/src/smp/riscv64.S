@@ -23,8 +23,7 @@ spellx_secondary_entry:
 .global spellx_secondary_resume
 .type spellx_secondary_resume, @function
 spellx_secondary_resume:
-    ld t0, 0(tp)
-    csrw sscratch, t0
+    csrw sscratch, tp
     call spellx_secondary_main
 1:
     wfi

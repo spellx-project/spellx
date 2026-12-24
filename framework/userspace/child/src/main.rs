@@ -19,8 +19,8 @@ fn main(arg: u64) -> ! {
         7 => run_unmap_second(),
         8 => run_ping(true),
         9 => run_ping(false),
-        10 => run_vector_check(0x5555_0000_1111_2222),
-        11 => run_vector_check(0xaaaa_3333_0000_4444),
+        10 => run_register_check(0x5555_0000_1111_2222),
+        11 => run_register_check(0xaaaa_3333_0000_4444),
         12 => run_abuse(),
         13 => run_exhaust(),
         _ => runtime::exit(2),
@@ -725,12 +725,14 @@ fn test_memory_unmap() -> bool {
     ok
 }
 
-// Fills every floating-point register with `seed + index`, enters the kernel,
-// spins long enough to be preempted, and counts the registers that changed.
+// Fills every floating-point register with `seed + index` and the thread pointer
+// with `seed`, enters the kernel, spins long enough to be preempted, and counts the
+// registers that changed. The seed is no valid address, so a kernel that trusts the
+// thread pointer of a program faults here.
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".global vector_round",
-    "vector_round:",
+    ".global register_round",
+    "register_round:",
     "stp d8, d9, [sp, #-64]!",
     "stp d10, d11, [sp, #16]",
     "stp d12, d13, [sp, #32]",
@@ -741,11 +743,16 @@ core::arch::global_asm!(
     "add x11, x9, #\\n",
     "dup v\\n\\().2d, x11",
     ".endr",
+    "mrs x14, tpidr_el0",
+    "msr tpidr_el0, x9",
     "mov x8, {yield_number}",
     "svc #0",
     "2: subs x10, x10, #1",
     "b.ne 2b",
-    "mov x0, #0",
+    "mrs x12, tpidr_el0",
+    "msr tpidr_el0, x14",
+    "cmp x12, x9",
+    "cset x0, ne",
     ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
     "add x11, x9, #\\n",
     "umov x12, v\\n\\().d[0]",
@@ -764,8 +771,8 @@ core::arch::global_asm!(
 );
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
-    ".global vector_round",
-    "vector_round:",
+    ".global register_round",
+    "register_round:",
     "addi sp, sp, -96",
     ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11",
     "fsd fs\\n, (\\n * 8)(sp)",
@@ -776,11 +783,15 @@ core::arch::global_asm!(
     "addi t2, t0, \\n",
     "fmv.d.x f\\n, t2",
     ".endr",
+    "mv t4, tp",
+    "mv tp, t0",
     "li a7, {yield_number}",
     "ecall",
     "2: addi t1, t1, -1",
     "bnez t1, 2b",
-    "li a0, 0",
+    "xor a0, tp, t0",
+    "mv tp, t4",
+    "snez a0, a0",
     ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
     "addi t2, t0, \\n",
     "fmv.x.d t3, f\\n",
@@ -797,15 +808,15 @@ core::arch::global_asm!(
 );
 
 extern "C" {
-    fn vector_round(seed: u64, spins: u64) -> u64;
+    fn register_round(seed: u64, spins: u64) -> u64;
 }
 
-fn run_vector_check(seed: u64) -> ! {
+fn run_register_check(seed: u64) -> ! {
     let mut round = 0u32;
     while round < 3 {
         // SAFETY: the routine follows the C calling convention and touches only
         // registers and its own stack frame.
-        if unsafe { vector_round(seed, 30_000_000) } != 0 {
+        if unsafe { register_round(seed, 30_000_000) } != 0 {
             runtime::exit(1);
         }
         round += 1;

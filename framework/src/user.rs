@@ -355,8 +355,6 @@ pub fn switch_to_kernel_page_tables() {
             crate::arch::riscv64::clear_sum_mxr();
             crate::arch::riscv64::flush_tlb();
         }
-        let top = crate::cpu::exception_stack_top(crate::cpu::current_id());
-        crate::arch::riscv64::write_sscratch(top as u64);
     }
 }
 

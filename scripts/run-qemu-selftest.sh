@@ -146,7 +146,7 @@ for expected in \
     "selftest: shell restart pass=true" \
     "user fault:" \
     "selftest: user fault isolation pass=true" \
-    "selftest: user vector registers pass=true" \
+    "selftest: user registers pass=true" \
     "selftest: malformed system calls pass=true" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \
     "selftest: memory exhaustion pass=true" \

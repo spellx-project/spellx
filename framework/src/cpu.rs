@@ -330,6 +330,13 @@ pub fn current_id() -> usize {
     }
 }
 
+/// Gives the boot CPU the record and the exception stack that a trap needs, before
+/// the devicetree has been read.
+pub(crate) fn bind_boot_cpu() {
+    set_exception_stack_top(0, boot_exception_stack_top());
+    bind_current(0);
+}
+
 pub fn bind_current(id: usize) {
     let Some(pointer) = per_cpu_pointer(id) else {
         return;
@@ -348,8 +355,8 @@ pub fn bind_current(id: usize) {
     }
     #[cfg(all(target_os = "none", target_arch = "riscv64"))]
     {
-        // SAFETY: tp is reserved for the kernel per-CPU pointer while user
-        // programs do not use thread-local storage.
+        // SAFETY: tp is the kernel per-CPU pointer while the kernel runs; the
+        // trap entry saves the value of a program and loads this one.
         unsafe {
             core::arch::asm!(
                 "mv tp, {}",

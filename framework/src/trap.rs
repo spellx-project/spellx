@@ -29,13 +29,18 @@ pub struct TrapFrame {
     simd: [[u64; 2]; 32],
     fpcr: usize,
     fpsr: usize,
+    /// TPIDR_EL0, which a program may use for its own purposes.
+    thread_pointer: usize,
+    /// Keeps the size a multiple of 16, as the stack pointer has to be.
+    padding: usize,
 }
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 const _: () = {
     assert!(core::mem::offset_of!(TrapFrame, simd) == 272);
     assert!(core::mem::offset_of!(TrapFrame, fpcr) == 784);
-    assert!(core::mem::size_of::<TrapFrame>() == 800);
+    assert!(core::mem::offset_of!(TrapFrame, thread_pointer) == 800);
+    assert!(core::mem::size_of::<TrapFrame>() == 816);
 };
 
 /// The registers a trap saves. The entry and return code in `trap/riscv64.S` and
@@ -83,6 +88,8 @@ impl TrapFrame {
                 simd: [[0; 2]; 32],
                 fpcr: 0,
                 fpsr: 0,
+                thread_pointer: 0,
+                padding: 0,
             }
         }
         #[cfg(target_arch = "riscv64")]
@@ -286,42 +293,28 @@ impl fmt::Write for FaultBuffer {
     }
 }
 
+/// Installs the trap vectors on the current CPU, which must be bound to its
+/// per-CPU record.
 pub fn init() {
-    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
     {
-        // SAFETY: the assembly routine only installs the vector table address
-        // in VBAR_EL1 and executes an ISB.
+        // SAFETY: the routine writes only the vector base and, on RISC-V, the
+        // per-CPU pointer that the vectors start from.
         unsafe {
             spellx_install_vectors();
         }
     }
-    #[cfg(all(target_os = "none", target_arch = "riscv64"))]
-    {
-        if crate::cpu::count() == 0 {
-            // SAFETY: before CPU init the boot exception stack is the only
-            // stack available and is installed directly into sscratch.
-            unsafe {
-                spellx_install_vectors_early();
-            }
-        } else {
-            // SAFETY: after CPU init tp points at the current per-CPU record;
-            // the routine installs stvec and that CPU's exception stack.
-            unsafe {
-                spellx_install_vectors();
-            }
-        }
-    }
 }
 
-#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 extern "C" {
     fn spellx_install_vectors();
-}
-
-#[cfg(all(target_os = "none", target_arch = "riscv64"))]
-extern "C" {
-    fn spellx_install_vectors();
-    fn spellx_install_vectors_early();
 }
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]

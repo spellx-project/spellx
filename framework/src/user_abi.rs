@@ -55,6 +55,8 @@ pub const EXIT_FAULT: i64 = 254;
 pub const USER_STACK_TOP: usize = 0x0010_0000;
 pub const USER_STACK_PAGES: usize = 16;
 pub const USER_MMAP_BASE: usize = 0x1000_0000;
+/// End of the addresses that `memory_map` hands out, which both architectures have.
+pub const USER_MMAP_END: usize = 1 << 38;
 
 pub const HANDLE_GENERATION_SHIFT: u32 = 32;
 

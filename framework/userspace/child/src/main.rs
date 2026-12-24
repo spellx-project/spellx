@@ -733,6 +733,33 @@ fn test_memory_unmap() -> bool {
     ok
 }
 
+/// Maps three areas and replaces the middle one many times. Its address has to be
+/// used again, and the page behind each area has to stay free.
+fn test_memory_reuse() -> bool {
+    const LEN: u64 = 8192;
+    let Ok(handle) = runtime::memory_create(LEN as usize) else {
+        return false;
+    };
+    let mut addresses = [0u64; 3];
+    for address in &mut addresses {
+        let Ok(mapped) = runtime::memory_map(handle) else {
+            return false;
+        };
+        *address = mapped;
+    }
+    let [first, middle, last] = addresses;
+    let mut ok = middle >= first + LEN + 4096 && last >= middle + LEN + 4096;
+    for round in 0..200u64 {
+        ok &= runtime::memory_unmap(middle).is_ok() && runtime::memory_map(handle) == Ok(middle);
+        runtime::write_u64(middle, 0, round);
+        ok &= runtime::read_u64(last, 0) == round;
+    }
+    for address in addresses {
+        ok &= runtime::memory_unmap(address).is_ok();
+    }
+    ok && runtime::handle_close(handle).is_ok()
+}
+
 // Fills every floating-point register with `seed + index` and the thread pointer
 // with `seed`, enters the kernel, spins long enough to be preempted, and counts the
 // registers that changed. The seed is no valid address, so a kernel that trusts the
@@ -934,9 +961,16 @@ fn run_abuse() -> ! {
         Ok(pair) => pair,
         Err(_) => runtime::exit(1),
     };
-    if !abuse_rings(&mut random, b) {
+    // The rings leave reads behind that wait for a message, so they get a channel of
+    // their own.
+    let Ok((ring_a, ring_b)) = runtime::channel_create() else {
+        runtime::exit(1);
+    };
+    if !abuse_rings(&mut random, ring_b) {
         runtime::exit(2);
     }
+    let _ = runtime::handle_close(ring_a);
+    let _ = runtime::handle_close(ring_b);
     let Ok(memory) = runtime::memory_create(4096) else {
         runtime::exit(3);
     };
@@ -958,6 +992,10 @@ fn run_abuse() -> ! {
         }
         if number == 9 {
             args[1] = 0;
+        }
+        // The area below has to stay mapped, or the read could wait for ever.
+        if number == abi::SYSCALL_MEMORY_UNMAP && args[0] == address {
+            args[0] += 4096;
         }
         let (first, second) =
             runtime::syscall_raw(number, args[0], args[1], args[2], args[3], args[4], args[5]);
@@ -1188,6 +1226,15 @@ fn run_selftests() -> ! {
         pass,
         b"selftest: memory unmap tlb pass=true\n",
         b"selftest: memory unmap tlb pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_memory_reuse();
+    report(
+        log,
+        pass,
+        b"selftest: mapping address reuse pass=true\n",
+        b"selftest: mapping address reuse pass=false\n",
     );
     all = all && pass;
 

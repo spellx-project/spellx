@@ -330,8 +330,27 @@ struct MappedMemory {
 struct AddressSpaceInner {
     space: UserSpace,
     _owned: Vec<FrameSpan>,
+    /// Sorted by address.
     mapped_memories: Vec<MappedMemory>,
-    next_map_va: usize,
+}
+
+impl AddressSpaceInner {
+    /// Finds the lowest free range for `len` bytes and the position of a mapping there
+    /// in `mapped_memories`. A page stays free behind every mapping, so that running
+    /// over its end faults.
+    fn find_range(&self, len: usize) -> Option<(usize, usize)> {
+        let mut start = USER_MMAP_BASE;
+        for (position, mapping) in self.mapped_memories.iter().enumerate() {
+            if start.checked_add(len)?.checked_add(PAGE_SIZE)? <= mapping.va {
+                return Some((start, position));
+            }
+            start = mapping
+                .va
+                .checked_add(mapping.len)?
+                .checked_add(PAGE_SIZE)?;
+        }
+        (start.checked_add(len)? <= USER_MMAP_END).then_some((start, self.mapped_memories.len()))
+    }
 }
 
 struct AddressSpaceObject {
@@ -2160,16 +2179,10 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
     };
     let va = {
         let mut inner = space.inner.lock();
-        let Some(va) = inner
-            .next_map_va
-            .checked_add(PAGE_SIZE - 1)
-            .map(|value| value & !(PAGE_SIZE - 1))
-        else {
+        let len = span.len();
+        let Some((va, position)) = inner.find_range(len) else {
             return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
         };
-        if va == 0 {
-            return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
-        }
         if let Err(error) = inner.space.map_span(va, span, mapping) {
             let code = match error {
                 framework::user::UserError::PageTable(_) => ERR_NO_SPACE,
@@ -2177,16 +2190,12 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
             };
             return DispatchOutcome::Return(SyscallReturn::error(code));
         }
-        let len = span.len();
-        let Some(next) = va.checked_add(len) else {
-            return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
-        };
-        inner.next_map_va = next;
-        inner.mapped_memories.push(MappedMemory {
+        let record = MappedMemory {
             object: memory,
             va,
             len,
-        });
+        };
+        inner.mapped_memories.insert(position, record);
         va
     };
     add_ref(memory);
@@ -2624,7 +2633,6 @@ fn load_user_space(image: &[u8]) -> Result<(AddressSpaceObject, usize, usize), i
                 space: loaded.space,
                 _owned: loaded.frames,
                 mapped_memories: Vec::new(),
-                next_map_va: USER_MMAP_BASE,
             }),
         },
         loaded.entry,
@@ -3498,7 +3506,6 @@ pub fn warm_up() {
                     space,
                     _owned: Vec::new(),
                     mapped_memories: Vec::new(),
-                    next_map_va: USER_MMAP_BASE,
                 }),
             }))
         })

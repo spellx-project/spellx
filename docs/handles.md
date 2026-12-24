@@ -177,16 +177,18 @@ Details:
   `channel_write`, `event_create`, `memory_map`, `ring_enter` and
   `initramfs_open`. Calls that read, wait or close keep working.
 - `memory_create` accepts sizes from 1 byte to 16 MiB and allocates zeroed
-  frames. `memory_map` maps the whole MemoryObject at the next user mapping
-  address and returns that address. The mapping is read-write when the handle has
+  frames. `memory_map` maps the whole MemoryObject at the lowest free address and
+  returns it. The page behind every mapping stays free, so running over its end
+  faults. The mapping is read-write when the handle has
   READ and WRITE and read-only when it has READ alone. It never has execute
   permission. A MemoryObject opened from the initramfs cannot be mapped.
 - `memory_unmap` takes the address that `memory_map` returned and removes the
   whole mapping. Before it returns, every online CPU has dropped its cached
   translations, so no other CPU can still reach the memory through this address
   space. If a CPU does not answer within one second, the call returns
-  and the kernel keeps the memory allocated until that CPU has answered. Mapping
-  addresses are not reused while the process runs.
+  and the kernel keeps the memory allocated until that CPU has answered.
+  The address can then be used by the next mapping. A channel read that still
+  waits on a ring would write there, so finish it before unmapping its buffer.
 - `initramfs_open` looks up a file in the initramfs. A leading `/` or `./` is
   ignored, and a path with a `..` component is not found. The returned handle has
   READ and EXECUTE and can be passed to `spawn` as the image.

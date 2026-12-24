@@ -140,6 +140,7 @@ for expected in \
     "selftest: display full_us=" \
     "rejected=true reclaimed=true pass=true" \
     "selftest: input queue delivered=8 lost=1 dropped=2 scope=true pass=true" \
+    "selftest: mapping address reuse pass=true" \
     "selftest: unmap shared online=4 shootdowns=" \
     "acks=4 pass=true" \
     "selftest: channel ping across cpus pass=true" \

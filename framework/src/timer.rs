@@ -294,8 +294,13 @@ impl Timer {
 
     pub fn sleep(duration: Duration) -> Sleep {
         let ticks = duration_to_ticks(frequency(), duration).max(1);
+        Self::sleep_until(counter().saturating_add(ticks))
+    }
+
+    /// Sleeps until the counter has reached this value.
+    pub fn sleep_until(deadline: u64) -> Sleep {
         Sleep {
-            deadline: counter().saturating_add(ticks),
+            deadline,
             slot: None,
             cpu: cpu::current_id(),
         }

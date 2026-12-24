@@ -10,7 +10,7 @@ use core::time::Duration;
 
 use crate::cpu::{self, MAX_CPUS};
 use crate::fdt::Fdt;
-use crate::spin::SpinLock;
+use crate::spin::IrqSpinLock;
 
 const MAX_TIMER_WAITERS: usize = 8;
 const INVALID_IRQ: u32 = u32::MAX;
@@ -24,12 +24,12 @@ const LATE_TOLERANCE_DIVISOR: u64 = 20;
 static TIMER_IRQ: AtomicU32 = AtomicU32::new(INVALID_IRQ);
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
-static TICK_HOOK: SpinLock<Option<fn(usize)>> = SpinLock::new(None);
+static TICK_HOOK: IrqSpinLock<Option<fn(usize)>> = IrqSpinLock::new(None);
 
 struct Waiter {
     active: AtomicBool,
     deadline: AtomicU64,
-    waker: SpinLock<Option<Waker>>,
+    waker: IrqSpinLock<Option<Waker>>,
 }
 
 impl Waiter {
@@ -37,7 +37,7 @@ impl Waiter {
         Self {
             active: AtomicBool::new(false),
             deadline: AtomicU64::new(0),
-            waker: SpinLock::new(None),
+            waker: IrqSpinLock::new(None),
         }
     }
 }
@@ -47,7 +47,7 @@ struct CpuTimer {
     interrupt_count: AtomicU64,
     tick_deadline: AtomicU64,
     waiters: [Waiter; MAX_TIMER_WAITERS],
-    interval: SpinLock<IntervalState>,
+    interval: IrqSpinLock<IntervalState>,
 }
 
 impl CpuTimer {
@@ -57,7 +57,7 @@ impl CpuTimer {
             interrupt_count: AtomicU64::new(0),
             tick_deadline: AtomicU64::new(u64::MAX),
             waiters: [const { Waiter::new() }; MAX_TIMER_WAITERS],
-            interval: SpinLock::new(IntervalState::new()),
+            interval: IrqSpinLock::new(IntervalState::new()),
         }
     }
 }

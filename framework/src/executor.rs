@@ -5,7 +5,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use crate::spin::SpinLock;
+use crate::spin::IrqSpinLock;
 
 const RUN_QUEUE_CAPACITY: usize = 64;
 
@@ -28,13 +28,13 @@ impl RunQueueState {
 }
 
 pub struct RunQueue {
-    state: SpinLock<RunQueueState>,
+    state: IrqSpinLock<RunQueueState>,
 }
 
 impl RunQueue {
     pub const fn new() -> Self {
         Self {
-            state: SpinLock::new(RunQueueState::new()),
+            state: IrqSpinLock::new(RunQueueState::new()),
         }
     }
 

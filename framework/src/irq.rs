@@ -11,29 +11,29 @@ use core::task::{Context, Poll, Waker};
 pub use class_irq::ControllerInfo;
 use class_irq::{InterruptSpecifier, IrqController, IrqError};
 
-use crate::spin::SpinLock;
+use crate::spin::{IrqSpinLock, SpinLock};
 
 const MAX_IRQ_SLOTS: usize = 1024;
 const MAX_CLAIMS_PER_TRAP: usize = 64;
 
 struct ControllerHolder(Box<dyn IrqController>);
 
-// SAFETY: the kernel is single-hart. All controller access is serialised by
-// the SpinLock and callers mask interrupts while the lock is held.
+// SAFETY: all controller access is serialised by the SpinLock, and callers mask
+// interrupts while the lock is held.
 unsafe impl Send for ControllerHolder {}
 
 static CONTROLLER: SpinLock<Option<ControllerHolder>> = SpinLock::new(None);
 
 struct IrqSlot {
     pending: AtomicBool,
-    waker: SpinLock<Option<Waker>>,
+    waker: IrqSpinLock<Option<Waker>>,
 }
 
 impl IrqSlot {
     const fn new() -> Self {
         Self {
             pending: AtomicBool::new(false),
-            waker: SpinLock::new(None),
+            waker: IrqSpinLock::new(None),
         }
     }
 }

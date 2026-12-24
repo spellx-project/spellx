@@ -10,7 +10,7 @@ use crate::log::Buffer;
 use crate::mmio::{MmioError, Register32, Register8};
 use crate::probe::{self, DriverEntry, ProbeOrder};
 use crate::resources::{DriverError, Resources};
-use crate::spin::SpinLock;
+use crate::spin::{IrqSpinLock, SpinLock};
 use crate::testing::{fake_irq, fake_mmio};
 
 struct DtbBuilder {
@@ -410,6 +410,13 @@ fn spin_lock_guards_mutation_and_try_lock_reports_contention() {
     }
     let guard = lock.try_lock().expect("released lock");
     assert_eq!(*guard, 9);
+}
+
+#[test]
+fn irq_spin_lock_releases_the_lock_when_the_guard_drops() {
+    let lock = IrqSpinLock::new(7u32);
+    *lock.lock() += 2;
+    assert_eq!(*lock.lock(), 9);
 }
 
 struct DummyDriver {

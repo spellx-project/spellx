@@ -5,7 +5,7 @@
 use core::fmt;
 
 use crate::cpu;
-use crate::spin::SpinLock;
+use crate::spin::IrqSpinLock;
 
 pub const IPI_NUMBER: u32 = 0;
 
@@ -26,7 +26,7 @@ impl fmt::Display for IpiError {
     }
 }
 
-static HANDLER: SpinLock<Option<fn()>> = SpinLock::new(None);
+static HANDLER: IrqSpinLock<Option<fn()>> = IrqSpinLock::new(None);
 
 pub fn set_handler(handler: fn()) {
     *HANDLER.lock() = Some(handler);

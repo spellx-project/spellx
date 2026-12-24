@@ -185,7 +185,8 @@ Details:
   whole mapping. Before it returns, every online CPU has dropped its cached
   translations, so no other CPU can still reach the memory through this address
   space. If a CPU does not answer within one second, the call returns
-  and the kernel keeps the memory allocated until that CPU has answered.
+  and the kernel keeps the memory allocated until that CPU has answered. Mapping
+  addresses are not reused while the process runs.
 - `initramfs_open` looks up a file in the initramfs. A leading `/` or `./` is
   ignored, and a path with a `..` component is not found. The returned handle has
   READ and EXECUTE and can be passed to `spawn` as the image.

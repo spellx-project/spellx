@@ -72,12 +72,20 @@ fn samples() -> Arc<Vec<AtomicU64>> {
 
 /// Time from waking an urgent task on another CPU to its first instruction.
 fn wake_latency(target: usize, busy: bool) -> Option<Spread> {
-    let results = samples();
     let running = Arc::new(AtomicU64::new(u64::from(busy)));
+    let spread = measure_wakes(target, busy, &running);
+    // The busy task has to end also when the measurement failed.
+    running.store(0, Ordering::Release);
+    spread
+}
+
+fn measure_wakes(target: usize, busy: bool, running: &Arc<AtomicU64>) -> Option<Spread> {
+    let results = samples();
     if busy {
         let state = running.clone();
         spawn(target, Priority::Normal, async move {
-            state.store(2, Ordering::Release);
+            // Zero when the measurement has given up before this task ran.
+            let _ = state.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
             while state.load(Ordering::Acquire) != 0 {
                 core::hint::spin_loop();
             }
@@ -111,7 +119,6 @@ fn wake_latency(target: usize, busy: bool) -> Option<Spread> {
         // Long enough for the CPU to go back to sleep or to the busy task.
         Timer::busy_wait(Duration::from_micros(200));
     }
-    running.store(0, Ordering::Release);
     complete.then(|| spread(&results)).flatten()
 }
 

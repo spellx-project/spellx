@@ -1610,9 +1610,13 @@ fn flush_log_pending() {
         if bytes.is_empty() {
             break;
         }
-        let saved = framework::arch::disable_interrupts();
-        framework::console::write(&bytes);
-        framework::arch::restore_interrupts(saved);
+        // One line at a time: scrolling a framebuffer console takes long enough
+        // to keep other CPUs waiting for this one to answer an interrupt.
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let saved = framework::arch::disable_interrupts();
+            framework::console::write(line);
+            framework::arch::restore_interrupts(saved);
+        }
     }
 }
 

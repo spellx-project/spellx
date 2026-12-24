@@ -707,9 +707,8 @@ fn run_unmap_first() -> ! {
         Ok(address) => address,
         Err(_) => runtime::exit(1),
     };
+    // The other process may have signalled already, so leave its words alone.
     runtime::write_u64(address, 0, MEMORY_MAGIC);
-    runtime::write_u64(address, 8, 0);
-    runtime::write_u64(address, 16, 0);
     let mut spins = 0u32;
     while runtime::read_u64(address, 8) == 0 && spins < 2_000_000 {
         let _ = runtime::yield_now();

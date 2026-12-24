@@ -1480,8 +1480,18 @@ fn handle_ipi() {
     slot.store(sequence, Ordering::Release);
 }
 
-fn shootdown_user_tlb() {
-    let guard = TLB_LOCK.lock();
+/// Flushes user translations on every CPU. Returns false when a CPU did not
+/// answer, in which case the caller must keep the unmapped frames.
+fn shootdown_user_tlb() -> bool {
+    // Another CPU may hold the lock while it waits for this one, and
+    // interrupts are masked here, so answer its request while waiting.
+    let guard = loop {
+        if let Some(guard) = TLB_LOCK.try_lock() {
+            break guard;
+        }
+        handle_ipi();
+        core::hint::spin_loop();
+    };
     let sequence = TLB_SHOOTDOWN_SEQ
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
@@ -1499,47 +1509,27 @@ fn shootdown_user_tlb() {
     }
     let frequency = Timer::frequency_hz();
     let timeout = if frequency > 0 {
-        framework::timer::duration_to_ticks(frequency, Duration::from_millis(100)).max(1)
+        framework::timer::duration_to_ticks(frequency, Duration::from_secs(1)).max(1)
     } else {
         50_000_000
     };
     let start = framework::arch::timer_counter();
-    let mut acked = 1u64;
-    loop {
-        let mut pending = false;
-        for id in &online {
-            if *id == current {
-                continue;
-            }
-            let ack = TLB_SHOOTDOWN_ACK
-                .get(*id)
-                .map(|slot| slot.load(Ordering::Acquire))
-                .unwrap_or(0);
-            if ack != sequence {
-                pending = true;
-            }
-        }
-        if !pending {
-            acked = 0;
-            for id in &online {
-                let ack = TLB_SHOOTDOWN_ACK
-                    .get(*id)
-                    .map(|slot| slot.load(Ordering::Acquire))
-                    .unwrap_or(0);
-                if ack == sequence {
-                    acked = acked.saturating_add(1);
-                }
-            }
-            break;
-        }
-        if framework::arch::timer_counter().wrapping_sub(start) >= timeout {
-            break;
-        }
+    let acknowledged = || {
+        online
+            .iter()
+            .filter_map(|id| TLB_SHOOTDOWN_ACK.get(*id))
+            .filter(|slot| slot.load(Ordering::Acquire) == sequence)
+            .count()
+    };
+    let mut acked = acknowledged();
+    while acked < online.len() && framework::arch::timer_counter().wrapping_sub(start) < timeout {
         core::hint::spin_loop();
+        acked = acknowledged();
     }
     TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::AcqRel);
-    TLB_SHOOTDOWN_LAST_ACKS.store(acked, Ordering::Release);
+    TLB_SHOOTDOWN_LAST_ACKS.store(acked as u64, Ordering::Release);
     drop(guard);
+    acked == online.len()
 }
 
 pub fn tlb_shootdown_stats() -> (u64, u64) {
@@ -1813,6 +1803,9 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
     };
     if target != cpu {
         MIGRATION_COUNT.fetch_add(1, Ordering::AcqRel);
+        // The target may run the process to its end and free these tables
+        // before this CPU has left the trap.
+        framework::user::switch_to_kernel_page_tables();
     }
     enqueue_on_cpu(target, key, &process);
 }
@@ -2173,8 +2166,11 @@ fn syscall_memory_unmap(process: &ProcessObject, args: [usize; 6]) -> DispatchOu
             inner.mapped_memories.remove(position);
         }
     }
-    shootdown_user_tlb();
-    release_ref(record.object);
+    if shootdown_user_tlb() {
+        release_ref(record.object);
+    } else {
+        framework::console::write(b"memory: a CPU kept stale translations, frames not reused\n");
+    }
     DispatchOutcome::Return(SyscallReturn::ok(0))
 }
 

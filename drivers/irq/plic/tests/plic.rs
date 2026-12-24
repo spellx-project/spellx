@@ -179,3 +179,28 @@ fn eoi_completes_source_and_validates_range() -> Result<(), TestError> {
     assert_eq!(plic.eoi(1024), Err(IrqError::InvalidNumber));
     Ok(())
 }
+
+#[test]
+fn a_disabled_source_is_enabled_while_its_claim_completes() -> Result<(), TestError> {
+    use std::sync::{Arc, Mutex};
+
+    let (mut plic, fake) = probe()?;
+    plic.enable(5)?;
+    plic.enable(6)?;
+    plic.disable(5)?;
+    let enabled_at_completion = Arc::new(Mutex::new(None));
+    let (seen, registers) = (enabled_at_completion.clone(), fake.clone());
+    fake.on_write(move |offset, _| {
+        if offset == CLAIM {
+            *seen.lock().unwrap_or_else(|error| error.into_inner()) =
+                registers.read_u32(CONTEXT1_ENABLE);
+        }
+    });
+    plic.eoi(5)?;
+    let seen = *enabled_at_completion
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(seen, Some(1 << 5 | 1 << 6));
+    assert_eq!(fake.read_u32(CONTEXT1_ENABLE), Some(1 << 6));
+    Ok(())
+}

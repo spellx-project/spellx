@@ -160,7 +160,20 @@ impl IrqController for Plic {
     fn eoi(&mut self, number: u32) -> Result<(), IrqError> {
         let number = Self::valid_source(number)?;
         let offset = self.claim_offset()?;
+        // The PLIC ignores the completion of a source that is disabled, and the source
+        // would then never interrupt again. The kernel disables a source before it
+        // completes the claim, so enable it for this one write.
+        let (enable, mask) = self.enable_word(number)?;
+        let enabled = self.mmio.read32(enable).map_err(mmio_error)?;
+        if enabled & mask == 0 {
+            self.mmio
+                .write32(enable, enabled | mask)
+                .map_err(mmio_error)?;
+        }
         self.mmio.write32(offset, number).map_err(mmio_error)?;
+        if enabled & mask == 0 {
+            self.mmio.write32(enable, enabled).map_err(mmio_error)?;
+        }
         Ok(())
     }
 }

@@ -57,7 +57,9 @@ region is too short, then clears that context's threshold.
   values above 1023 return `IrqError::InvalidNumber`, and valid sources are
   returned as `Ok(Some(source))`.
 - `eoi` validates the source range and writes the source number back to the
-  claim/complete register.
+  claim/complete register. The PLIC ignores this write for a disabled source, and
+  the kernel disables a source before it completes the claim, so the source is
+  enabled for the time of the write.
 
 MMIO failures are mapped to `IrqError::Device`.
 

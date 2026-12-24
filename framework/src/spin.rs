@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +30,10 @@ impl<T> SpinLock<T> {
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                return SpinLockGuard { lock: self };
+                return SpinLockGuard {
+                    lock: self,
+                    _not_send: PhantomData,
+                };
             }
             while self.locked.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
@@ -41,13 +45,21 @@ impl<T> SpinLock<T> {
         self.locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()
-            .map(|_| SpinLockGuard { lock: self })
+            .map(|_| SpinLockGuard {
+                lock: self,
+                _not_send: PhantomData,
+            })
     }
 }
 
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    // The holder is one CPU, so the guard must stay where it was made.
+    _not_send: PhantomData<*const ()>,
 }
+
+// SAFETY: a shared guard only hands out `&T`.
+unsafe impl<T: Sync> Sync for SpinLockGuard<'_, T> {}
 
 impl<T> Deref for SpinLockGuard<'_, T> {
     type Target = T;

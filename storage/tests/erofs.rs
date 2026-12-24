@@ -119,6 +119,30 @@ fn open(bytes: Vec<u8>) -> Result<Erofs, FsError> {
     now(Erofs::open(disk(bytes, 512).0))
 }
 
+/// What `dump.erofs` says about a file, for the message of a failed test.
+fn describe(folder: &Path, name: &OsStr) -> String {
+    let path = Path::new("/").join(name);
+    let output = Command::new("dump.erofs")
+        .arg("-e")
+        .arg("--path")
+        .arg(path)
+        .arg(folder.join("image"))
+        .output();
+    output.map_or_else(
+        |error| error.to_string(),
+        |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// The start of a node and what follows it, for the same purpose.
+fn raw_node(folder: &Path, number: u64) -> String {
+    let bytes = fs::read(folder.join("image")).unwrap();
+    let first = u32::from_le_bytes(bytes[1064..1068].try_into().unwrap());
+    let start = (u64::from(first) * 4096 + number * 32) as usize;
+    let end = bytes.len().min(start + 160);
+    format!("{:02x?}", bytes.get(start..end))
+}
+
 fn list(image: &Erofs, directory: &Node) -> Result<BTreeMap<Vec<u8>, (u64, Kind)>, FsError> {
     let mut names = BTreeMap::new();
     let mut block = 0;
@@ -143,8 +167,15 @@ fn compare(image: &Erofs, directory: &Node, original: &Path) -> usize {
         let (number, kind) = names
             .remove(name)
             .unwrap_or_else(|| panic!("{} is missing", path.display()));
-        let node = now(image.lookup(directory, name))
-            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let node = now(image.lookup(directory, name)).unwrap_or_else(|error| {
+            let folder = original.parent().unwrap();
+            panic!(
+                "{}: {error}\n{}\n{}",
+                path.display(),
+                describe(folder, name),
+                raw_node(folder, number)
+            )
+        });
         assert_eq!((node.number, node.kind), (number, kind));
         let metadata = fs::symlink_metadata(&path).unwrap();
         assert_eq!(u32::from(node.permissions), metadata.mode() & 0o7777);

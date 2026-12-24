@@ -151,6 +151,9 @@ impl UserSpace {
         if !mapping.is_user() || (mapping.writable() && mapping.executable()) {
             return Err(UserError::NotUserMapping);
         }
+        if mapping.executable() {
+            crate::arch::sync_instruction_cache(frame::GLOBAL.virtual_address(pa), PAGE_SIZE);
+        }
         self.table
             .map_page(va, pa, mapping)
             .map_err(UserError::PageTable)
@@ -165,6 +168,9 @@ impl UserSpace {
     ) -> Result<(), UserError> {
         if !mapping.is_user() || (mapping.writable() && mapping.executable()) {
             return Err(UserError::NotUserMapping);
+        }
+        if mapping.executable() {
+            crate::arch::sync_instruction_cache(frame::GLOBAL.virtual_address(pa), len);
         }
         self.table
             .map_range(va, pa, len, mapping)

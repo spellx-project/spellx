@@ -35,6 +35,9 @@ spellx_enter_user:
     or t0, t0, t1
     csrw satp, t0
     sfence.vma zero, zero
+    // The program may have been written by another hart, and fence.i acts only
+    // on this one.
+    fence.i
 
     ld t0, 0(tp)
     csrw sscratch, t0

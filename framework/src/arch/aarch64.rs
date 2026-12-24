@@ -134,6 +134,40 @@ pub fn flush_data_cache(address: usize, len: usize) {
     }
 }
 
+/// Makes code that was just written to `address` visible to instruction fetches
+/// on every CPU. The instruction caches do not see dirty data cache lines, and
+/// they may still hold the previous contents of a reused frame.
+pub fn sync_instruction_cache(address: usize, len: usize) {
+    let ctr: u64;
+    // SAFETY: CTR_EL0 is a readable cache-type register.
+    unsafe {
+        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+    }
+    let line_size = 4usize << ((ctr >> 16) & 0xf);
+    let end = address.saturating_add(len);
+    let mut current = address & !(line_size - 1);
+    while current < end {
+        // SAFETY: DC CVAU writes back one line of mapped kernel memory without
+        // changing its contents.
+        unsafe {
+            asm!("dc cvau, {}", in(reg) current, options(nostack, preserves_flags));
+        }
+        current = current.saturating_add(line_size);
+    }
+    // The program runs at another virtual address than the one written here, so
+    // invalidating by address is not enough for a virtually indexed cache.
+    // SAFETY: cache maintenance and barriers have no other effect.
+    unsafe {
+        asm!(
+            "dsb ish",
+            "ic ialluis",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 pub fn read_esr_el1() -> u64 {
     let value: u64;
     // SAFETY: ESR_EL1 is a readable exception syndrome register.

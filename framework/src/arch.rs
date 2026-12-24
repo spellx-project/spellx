@@ -257,6 +257,19 @@ pub fn publish_writes() {
     }
 }
 
+/// Makes freshly written code visible to instruction fetches. On RISC-V each hart
+/// runs `fence.i` when it enters user mode instead.
+pub fn sync_instruction_cache(address: usize, len: usize) {
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        platform::sync_instruction_cache(address, len);
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+    {
+        let _ = (address, len);
+    }
+}
+
 /// Cleans data cache lines for a mapped virtual range. No-op off bare metal
 /// and on architectures where firmware handles cache coherency.
 pub fn flush_data_cache(address: usize, len: usize) {

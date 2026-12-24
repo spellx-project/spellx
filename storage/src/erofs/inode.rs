@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+use super::clusters::Clusters;
 use super::{u16_at, u32_at, u64_at, Erofs, FsError};
 
 /// Nodes are numbered by their position in units of this size.
@@ -9,7 +10,9 @@ const EXTENDED_SIZE: usize = 64;
 
 const FORMAT_EXTENDED: u16 = 1;
 const LAYOUT_PLAIN: u16 = 0;
+const LAYOUT_COMPRESSED: u16 = 1;
 const LAYOUT_INLINE: u16 = 2;
+const LAYOUT_COMPRESSED_PACKED: u16 = 3;
 const LAYOUT_CHUNKS: u16 = 4;
 
 /// Header of the extended attributes, and size of an entry of their list.
@@ -46,6 +49,18 @@ pub(super) enum Layout {
         chunk_bits: u32,
         indexed: bool,
     },
+    /// In compressed extents.
+    Compressed(Clusters),
+}
+
+/// What the fixed part of a node says about its contents.
+enum Contents {
+    Known(Layout),
+    /// A header at this position says more.
+    Compressed {
+        end: u64,
+        packed: bool,
+    },
 }
 
 /// A file, a directory or something else with a number of its own.
@@ -78,7 +93,15 @@ impl Node {
                 .read_image(position + COMPACT_SIZE as u64, extension)
                 .await?;
         }
-        Self::parse(image, number, position, &raw, extended).ok_or(FsError::Corrupt)?
+        let (node, contents) =
+            Self::parse(image, number, position, &raw, extended).ok_or(FsError::Corrupt)??;
+        let layout = match contents {
+            Contents::Known(layout) => layout,
+            Contents::Compressed { end, packed } => {
+                Layout::Compressed(Clusters::read(image, end, packed).await?)
+            }
+        };
+        Ok(Self { layout, ..node })
     }
 
     /// `None` means that a field is impossible.
@@ -88,7 +111,7 @@ impl Node {
         position: u64,
         raw: &[u8],
         extended: bool,
-    ) -> Option<Result<Self, FsError>> {
+    ) -> Option<Result<(Self, Contents), FsError>> {
         let mode = u16_at(raw, 4)?;
         let (size, header, user, group) = if extended {
             (
@@ -118,19 +141,21 @@ impl Node {
         let end = position.checked_add(header + attributes)?;
         let place = u32_at(raw, 16)?;
         let block_size = image.block_size();
-        let layout = match u16_at(raw, 0)? >> 1 & 7 {
-            LAYOUT_PLAIN => Layout::Plain {
+        let contents = match u16_at(raw, 0)? >> 1 & 7 {
+            LAYOUT_PLAIN => Contents::Known(Layout::Plain {
                 start: u64::from(place),
-            },
+            }),
+            LAYOUT_COMPRESSED => Contents::Compressed { end, packed: false },
+            LAYOUT_COMPRESSED_PACKED => Contents::Compressed { end, packed: true },
             LAYOUT_INLINE => {
                 // The tail lies in the same block as the end of the node.
                 if end % block_size + size % block_size > block_size {
                     return None;
                 }
-                Layout::Inline {
+                Contents::Known(Layout::Inline {
                     start: u64::from(place),
                     tail: end,
-                }
+                })
             }
             LAYOUT_CHUNKS => {
                 let format = place as u16;
@@ -139,22 +164,24 @@ impl Node {
                 }
                 let indexed = format & CHUNK_INDEXED != 0;
                 let chunk_bits = block_size.trailing_zeros() + u32::from(format & CHUNK_BITS);
-                Layout::Chunks {
+                Contents::Known(Layout::Chunks {
                     table: end.checked_next_multiple_of(if indexed { 8 } else { 4 })?,
                     chunk_bits,
                     indexed,
-                }
+                })
             }
             _ => return Some(Err(FsError::Unsupported)),
         };
-        Some(Ok(Self {
+        let node = Self {
             number,
             kind,
             size: if kind == Kind::Other { 0 } else { size },
             permissions: mode & 0o7777,
             user,
             group,
-            layout,
-        }))
+            // `read` fills in the real one.
+            layout: Layout::Plain { start: 0 },
+        };
+        Some(Ok((node, contents)))
     }
 }

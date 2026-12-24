@@ -13,6 +13,7 @@ extern crate alloc;
 mod crc32;
 pub mod erofs;
 pub mod gpt;
+pub mod lz4;
 mod range;
 
 pub use range::Range;

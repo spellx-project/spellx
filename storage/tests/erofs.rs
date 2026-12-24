@@ -143,7 +143,8 @@ fn compare(image: &Erofs, directory: &Node, original: &Path) -> usize {
         let (number, kind) = names
             .remove(name)
             .unwrap_or_else(|| panic!("{} is missing", path.display()));
-        let node = now(image.lookup(directory, name)).unwrap();
+        let node = now(image.lookup(directory, name))
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         assert_eq!((node.number, node.kind), (number, kind));
         let metadata = fs::symlink_metadata(&path).unwrap();
         assert_eq!(u32::from(node.permissions), metadata.mode() & 0o7777);
@@ -168,24 +169,14 @@ fn compare(image: &Erofs, directory: &Node, original: &Path) -> usize {
     compared
 }
 
-#[test]
-fn every_way_to_store_a_file_is_read_back() {
-    let folder = Folder::new("erofs-layouts");
-    for options in [
-        &[][..],
-        &["-Eforce-inode-extended"],
-        &["-Eforce-inode-compact", "-T0"],
-        &["-Enoinline_data"],
-        &["-b512"],
-        &["-b1024", "-Eforce-inode-extended"],
-        &["--chunksize=4096"],
-        &["--chunksize=65536", "-Eforce-chunk-indexes"],
-        &["--chunksize=4096", "-Ededupe"],
-    ] {
+fn compare_images(name: &str, variants: &[&[&str]]) {
+    let folder = Folder::new(name);
+    for options in variants {
         let Some(bytes) = image(&folder, options) else {
             return;
         };
         let image = open(bytes).unwrap_or_else(|error| panic!("{options:?}: {error}"));
+        println!("image made with {options:?}");
         let root = now(image.root()).unwrap();
         let compared = compare(&image, &root, &folder.0.join("tree"));
         assert!(compared > 1500, "{options:?}: only {compared}");
@@ -193,12 +184,71 @@ fn every_way_to_store_a_file_is_read_back() {
 }
 
 #[test]
+fn files_without_compression_are_read_back() {
+    compare_images(
+        "erofs-plain",
+        &[
+            &[],
+            &["-Eforce-inode-extended"],
+            &["-Eforce-inode-compact", "-T0"],
+            &["-Enoinline_data"],
+            &["-b512"],
+            &["-b1024", "-Eforce-inode-extended"],
+        ],
+    );
+}
+
+#[test]
+fn files_in_chunks_are_read_back() {
+    compare_images(
+        "erofs-chunks",
+        &[
+            &["--chunksize=4096"],
+            &["--chunksize=65536", "-Eforce-chunk-indexes"],
+            &["--chunksize=4096", "-Ededupe"],
+        ],
+    );
+}
+
+// Blocks smaller than 4096 bytes are missing here, because mkfs.erofs 1.7.1 makes
+// compressed images with them that its own fsck.erofs refuses.
+#[test]
+fn compressed_files_are_read_back() {
+    compare_images(
+        "erofs-lz4",
+        &[
+            &["-zlz4"],
+            &["-zlz4hc,12"],
+            &["-zlz4", "-Elegacy-compress"],
+            &["-zlz4hc", "-Ededupe"],
+        ],
+    );
+}
+
+#[test]
+fn compressed_extents_of_many_blocks_are_read_back() {
+    compare_images(
+        "erofs-lz4-large",
+        &[
+            &["-zlz4hc", "-C16384"],
+            &["-zlz4hc", "-C65536", "-Eforce-inode-extended"],
+            &["-zlz4hc", "-C1048576"],
+            &["-zlz4hc", "-C65536", "-Elegacy-compress"],
+        ],
+    );
+}
+
+#[test]
 fn paths_and_pieces_of_files_are_found() {
     let folder = Folder::new("erofs-paths");
-    let Some(bytes) = image(&folder, &[]) else {
-        return;
-    };
-    let image = open(bytes).unwrap();
+    for options in [&[][..], &["-zlz4"], &["-zlz4hc", "-C65536"]] {
+        if let Some(bytes) = image(&folder, options) {
+            find_pieces(&folder, &open(bytes).unwrap());
+        }
+    }
+}
+
+fn find_pieces(folder: &Folder, image: &Erofs) {
     let file = now(image.find("/a/b//c/d/e/имя".as_bytes())).unwrap();
     assert_eq!(now(image.read_all(&file, 100)).unwrap(), b"deep");
     assert_eq!(now(image.read_all(&file, 3)), Err(FsError::OutOfMemory));
@@ -213,17 +263,26 @@ fn paths_and_pieces_of_files_are_found() {
         assert_eq!(now(image.find(path)), Err(error));
     }
 
-    let expected = fs::read(folder.0.join("tree/random-70000")).unwrap();
-    let file = now(image.find(b"random-70000")).unwrap();
-    for (offset, len) in [(0, 1), (4095, 2), (65_530, 10), (69_990, 100), (69_999, 1)] {
-        let mut part = vec![0u8; len];
-        let count = now(image.read(&file, offset as u64, &mut part)).unwrap();
-        let end = (offset + len).min(expected.len());
-        assert_eq!(part[..count], expected[offset..end]);
+    for name in ["random-70000", "text-70000"] {
+        let expected = fs::read(folder.0.join("tree").join(name)).unwrap();
+        let file = now(image.find(name.as_bytes())).unwrap();
+        for (offset, len) in [
+            (0, 1),
+            (4095, 2),
+            (30_001, 9000),
+            (65_530, 10),
+            (69_990, 100),
+            (69_999, 1),
+        ] {
+            let mut part = vec![0u8; len];
+            let count = now(image.read(&file, offset as u64, &mut part)).unwrap();
+            let end = (offset + len).min(expected.len());
+            assert_eq!(part[..count], expected[offset..end]);
+        }
+        let mut part = [7u8; 4];
+        assert_eq!(now(image.read(&file, 70_000, &mut part)), Ok(0));
+        assert_eq!(now(image.read(&file, u64::MAX, &mut part)), Ok(0));
     }
-    let mut part = [7u8; 4];
-    assert_eq!(now(image.read(&file, 70_000, &mut part)), Ok(0));
-    assert_eq!(now(image.read(&file, u64::MAX, &mut part)), Ok(0));
 }
 
 #[test]
@@ -272,36 +331,52 @@ fn wander(image: &Erofs, directory: &Node, budget: &mut usize) {
     }
 }
 
-#[test]
-fn damage_in_an_image_is_survived() {
-    let folder = Folder::new("erofs-damage");
-    let mut random = Random(0x1234_5678_9abc_def1);
-    for options in [
-        &["-b512"][..],
-        &["--chunksize=4096", "-Eforce-chunk-indexes"],
-    ] {
-        let Some(intact) = image(&folder, options) else {
-            return;
-        };
-        for _ in 0..25 {
-            let mut damaged = intact.clone();
-            // Without the checksum, damage in the superblock gets further.
-            damaged[1024 + 8] &= !1;
-            for _ in 0..1 + random.next() % 40 {
-                // Most of the structures are close to the start.
-                let area = if random.next().is_multiple_of(2) {
-                    damaged.len()
-                } else {
-                    damaged.len().min(40_000)
-                };
-                let at = 1024 + 12 + random.next() as usize % (area - 1036);
-                damaged[at] = random.next() as u8;
-            }
-            if let Ok(image) = open(damaged) {
-                if let Ok(root) = now(image.root()) {
-                    wander(&image, &root, &mut 300);
-                }
+fn damage(name: &str, options: &[&str], seed: u64) {
+    let folder = Folder::new(name);
+    let mut random = Random(seed);
+    let Some(intact) = image(&folder, options) else {
+        return;
+    };
+    for _ in 0..40 {
+        let mut damaged = intact.clone();
+        // Without the checksum, damage in the superblock gets further.
+        damaged[1024 + 8] &= !1;
+        for _ in 0..1 + random.next() % 40 {
+            // Most of the structures are close to the start.
+            let area = if random.next().is_multiple_of(2) {
+                damaged.len()
+            } else {
+                damaged.len().min(40_000)
+            };
+            let at = 1024 + 12 + random.next() as usize % (area - 1036);
+            damaged[at] = random.next() as u8;
+        }
+        if let Ok(image) = open(damaged) {
+            if let Ok(root) = now(image.root()) {
+                wander(&image, &root, &mut 300);
             }
         }
     }
+}
+
+#[test]
+fn damage_without_compression_is_survived() {
+    damage("erofs-damage", &["-b512"], 1);
+}
+
+#[test]
+fn damage_in_chunks_is_survived() {
+    let options = ["--chunksize=4096", "-Eforce-chunk-indexes"];
+    damage("erofs-damage-chunks", &options, 2);
+}
+
+#[test]
+fn damage_in_compressed_files_is_survived() {
+    damage("erofs-damage-lz4", &["-zlz4hc", "-C16384"], 3);
+}
+
+#[test]
+fn damage_in_large_indexes_is_survived() {
+    let options = ["-zlz4", "-Elegacy-compress"];
+    damage("erofs-damage-legacy", &options, 4);
 }

@@ -2,10 +2,11 @@
 
 //! EROFS, a read-only file system.
 //!
-//! The format comes from the documentation of its on-disk layout. An image without
-//! compression is supported. Everything in it is input from outside, so each offset is
-//! computed with checks and each read stays inside the image.
+//! The format comes from the documentation of its on-disk layout. Files can be stored as
+//! they are or compressed with LZ4. Everything in an image is input from outside, so each
+//! offset is computed with checks and each read stays inside the image.
 
+mod clusters;
 mod directory;
 mod inode;
 mod superblock;
@@ -15,7 +16,8 @@ use core::fmt;
 
 use block::BlockError;
 
-use crate::Range;
+use crate::{lz4, Range};
+use clusters::Cache;
 pub use directory::Entry;
 use inode::Layout;
 pub use inode::{Kind, Node};
@@ -23,6 +25,8 @@ use superblock::Superblock;
 
 /// Names are at most this long, as everywhere else.
 pub const MAX_NAME: usize = 255;
+/// mkfs makes compressed extents of up to 1 MiB.
+const MAX_COMPRESSED: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsError {
@@ -63,9 +67,20 @@ impl From<BlockError> for FsError {
 
 /// Where a piece of a file is.
 struct Extent {
-    /// `None` for a hole, which reads as zeros.
-    position: Option<u64>,
+    source: Source,
     len: u64,
+}
+
+enum Source {
+    /// Reads as zeros.
+    Hole,
+    Stored(u64),
+    Compressed {
+        position: u64,
+        stored_len: u64,
+        /// Decompressed bytes in front of the piece.
+        skip: u64,
+    },
 }
 
 /// An image that has passed its checks. A copy costs little.
@@ -134,8 +149,9 @@ impl Erofs {
             .unwrap_or(usize::MAX)
             .min(output.len());
         let mut done = 0;
+        let mut cache = Cache::default();
         while let Some(rest) = output.get_mut(done..len).filter(|rest| !rest.is_empty()) {
-            let extent = self.extent(node, offset + done as u64).await?;
+            let extent = self.extent(node, &mut cache, offset + done as u64).await?;
             let count = usize::try_from(extent.len)
                 .unwrap_or(usize::MAX)
                 .min(rest.len());
@@ -144,9 +160,14 @@ impl Erofs {
                 .get_mut(..count)
                 .filter(|part| !part.is_empty())
                 .ok_or(FsError::Corrupt)?;
-            match extent.position {
-                Some(position) => self.read_image(position, part).await?,
-                None => part.fill(0),
+            match extent.source {
+                Source::Hole => part.fill(0),
+                Source::Stored(position) => self.read_image(position, part).await?,
+                Source::Compressed {
+                    position,
+                    stored_len,
+                    skip,
+                } => self.decompress(position, stored_len, skip, part).await?,
             }
             done += count;
         }
@@ -159,11 +180,7 @@ impl Erofs {
             .ok()
             .filter(|len| *len <= limit)
             .ok_or(FsError::OutOfMemory)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(len)
-            .map_err(|_| FsError::OutOfMemory)?;
-        bytes.resize(len, 0);
+        let mut bytes = zeroed(len)?;
         self.read(node, 0, &mut bytes).await?;
         Ok(bytes)
     }
@@ -178,12 +195,12 @@ impl Erofs {
     }
 
     /// Finds the piece of a file that starts at `offset`, which is inside the file.
-    async fn extent(&self, node: &Node, offset: u64) -> Result<Extent, FsError> {
+    async fn extent(&self, node: &Node, cache: &mut Cache, offset: u64) -> Result<Extent, FsError> {
         let rest = node.size.checked_sub(offset).ok_or(FsError::Corrupt)?;
         let at = |start: u64| start.checked_add(offset).ok_or(FsError::Corrupt);
         match node.layout {
             Layout::Plain { start } => Ok(Extent {
-                position: Some(at(self.block(start)?)?),
+                source: Source::Stored(at(self.block(start)?)?),
                 len: rest,
             }),
             Layout::Inline { start, tail } => {
@@ -191,12 +208,14 @@ impl Erofs {
                 let full = node.size - node.size % self.block_size();
                 if offset < full {
                     Ok(Extent {
-                        position: Some(at(self.block(start)?)?),
+                        source: Source::Stored(at(self.block(start)?)?),
                         len: full - offset,
                     })
                 } else {
                     Ok(Extent {
-                        position: tail.checked_add(offset - full),
+                        source: Source::Stored(
+                            tail.checked_add(offset - full).ok_or(FsError::Corrupt)?,
+                        ),
                         len: rest,
                     })
                 }
@@ -209,18 +228,67 @@ impl Erofs {
                 let within = offset & ((1 << chunk_bits) - 1);
                 let start = self.chunk(table, offset >> chunk_bits, indexed).await?;
                 Ok(Extent {
-                    position: match start {
-                        Some(start) => Some(
+                    source: match start {
+                        Some(start) => Source::Stored(
                             self.block(start)?
                                 .checked_add(within)
                                 .ok_or(FsError::Corrupt)?,
                         ),
-                        None => None,
+                        None => Source::Hole,
                     },
                     len: ((1 << chunk_bits) - within).min(rest),
                 })
             }
+            Layout::Compressed(clusters) => {
+                let extent = clusters.extent(self, cache, node.size, offset).await?;
+                let skip = offset - extent.start;
+                Ok(Extent {
+                    source: if extent.compressed {
+                        Source::Compressed {
+                            position: extent.position,
+                            stored_len: extent.stored_len,
+                            skip,
+                        }
+                    } else {
+                        Source::Stored(extent.position.checked_add(skip).ok_or(FsError::Corrupt)?)
+                    },
+                    len: extent.end.checked_sub(offset).ok_or(FsError::Corrupt)?,
+                })
+            }
         }
+    }
+
+    /// Decompresses an extent and stores the part behind the first `skip` bytes.
+    async fn decompress(
+        &self,
+        position: u64,
+        stored_len: u64,
+        skip: u64,
+        output: &mut [u8],
+    ) -> Result<(), FsError> {
+        let stored_len = usize::try_from(stored_len)
+            .ok()
+            .filter(|len| *len <= MAX_COMPRESSED)
+            .ok_or(FsError::Unsupported)?;
+        let mut stored = zeroed(stored_len)?;
+        self.read_image(position, &mut stored).await?;
+        let start = if self.superblock.padded {
+            stored
+                .iter()
+                .position(|byte| *byte != 0)
+                .ok_or(FsError::Corrupt)?
+        } else {
+            0
+        };
+        let stored = stored.get(start..).ok_or(FsError::Corrupt)?;
+        let skip = skip as usize;
+        if skip == 0 {
+            return lz4::decompress(stored, output).map_err(|_| FsError::Corrupt);
+        }
+        let mut all = zeroed(skip + output.len())?;
+        lz4::decompress(stored, &mut all).map_err(|_| FsError::Corrupt)?;
+        output.copy_from_slice(all.get(skip..).ok_or(FsError::Corrupt)?);
+        Ok(())
     }
 
     /// The first block of a chunk, or `None` for a hole.
@@ -259,6 +327,15 @@ impl Erofs {
             .ok_or(FsError::Corrupt)?;
         Ok(self.range.read_bytes(position, output).await?)
     }
+}
+
+fn zeroed(len: usize) -> Result<Vec<u8>, FsError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| FsError::OutOfMemory)?;
+    bytes.resize(len, 0);
+    Ok(bytes)
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {

@@ -13,11 +13,19 @@ const MAGIC: u32 = 0xe0f5_e1e2;
 
 const COMPAT_CHECKSUM: u32 = 1 << 0;
 
-/// Compressed data is stored at the end of its blocks. It means nothing without
-/// compressed files, and mkfs sets it anyway.
+/// Compressed data is stored at the end of its blocks, with zeros in front.
 const INCOMPAT_PADDING: u32 = 1 << 0;
+/// Settings of the algorithms follow the superblock, and extents can take many blocks.
+const INCOMPAT_SETTINGS: u32 = 1 << 1;
 const INCOMPAT_CHUNKS: u32 = 1 << 2;
-const SUPPORTED: u32 = INCOMPAT_PADDING | INCOMPAT_CHUNKS;
+/// Several devices or a second algorithm. A node tells which algorithms it uses, and the
+/// number of devices has a field of its own.
+const INCOMPAT_SECOND: u32 = 1 << 3;
+/// Extents that several files share, or files whose end is in a common one. A node tells
+/// when it needs the second.
+const INCOMPAT_SHARED: u32 = 1 << 5;
+const SUPPORTED: u32 =
+    INCOMPAT_PADDING | INCOMPAT_SETTINGS | INCOMPAT_CHUNKS | INCOMPAT_SECOND | INCOMPAT_SHARED;
 
 #[derive(Clone)]
 pub(super) struct Superblock {
@@ -28,6 +36,8 @@ pub(super) struct Superblock {
     pub(super) nodes: u64,
     /// The number of the root directory.
     pub(super) root: u64,
+    /// Compressed data ends with its last block and not where it likes.
+    pub(super) padded: bool,
 }
 
 impl Superblock {
@@ -103,6 +113,7 @@ impl Superblock {
             len,
             nodes,
             root: u64::from(u16_at(raw, 14)?),
+            padded: u32_at(raw, 80)? & INCOMPAT_PADDING != 0,
         }))
     }
 }

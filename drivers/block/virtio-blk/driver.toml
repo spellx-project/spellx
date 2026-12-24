@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+name = "virtio-blk"
+class = "block"
+resources = ["mmio", "irq", "dma"]
+status = "supported"
+
+[[match]]
+bus = "virtio"
+device = 2
+
+[[sources]]
+document = "Virtual I/O Device (VIRTIO) Version 1.2"
+section = "4.2 Virtio Over MMIO, 5.2 Block Device"

@@ -70,6 +70,8 @@ pub enum Match {
         product: u32,
         class: u32,
     },
+    /// The device number of the virtio specification.
+    Virtio(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

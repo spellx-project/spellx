@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[package]
+name = "virtio-blk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+block = { path = "../../../class/block" }
+framework = { path = "../../../framework" }
+virtio = { path = "../../../bus/virtio" }
+
+[dev-dependencies]
+framework = { path = "../../../framework", features = ["test-support"] }
+virtio = { path = "../../../bus/virtio", features = ["test-support"] }
+
+[lints]
+workspace = true

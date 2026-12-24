@@ -11,8 +11,10 @@ use crate::validate::{
 use crate::{DriverMetadata, Match, Quirk, QuirkSelector, SchemaError, Source};
 
 const TOP_LEVEL_KEYS: [&str; 4] = ["name", "class", "resources", "status"];
-const MATCH_KEYS: [&str; 5] = ["compatible", "bus", "vendor", "product", "class"];
-const BUS_KEYS: [&str; 4] = ["bus", "vendor", "product", "class"];
+const MATCH_KEYS: [&str; 6] = ["compatible", "bus", "vendor", "product", "class", "device"];
+const BUS_KEYS: [&str; 5] = ["bus", "vendor", "product", "class", "device"];
+const VIRTIO_KEYS: [&str; 2] = ["bus", "device"];
+const DISCOVERED_KEYS: [&str; 4] = ["bus", "vendor", "product", "class"];
 const SOURCE_KEYS: [&str; 2] = ["document", "section"];
 const QUIRK_KEYS: [&str; 5] = ["name", "documentation", "test", "ids", "family"];
 
@@ -116,18 +118,40 @@ fn parse_match(entry: &Table) -> Result<Match, SchemaError> {
     }
 
     if has_bus_keys {
-        for key in BUS_KEYS {
-            if !entry.values.contains_key(key) {
+        let bus = match entry.values.get("bus") {
+            Some(_) => require_string(entry, "bus", "match")?,
+            None => return Err(SchemaError::at("match: bus match requires `bus`")),
+        };
+        let keys: &[&str] = match bus.as_str() {
+            "virtio" => &VIRTIO_KEYS,
+            "usb" | "pci" => &DISCOVERED_KEYS,
+            _ => {
                 return Err(SchemaError::at(format!(
-                    "match: bus match requires `{key}`"
+                    "match: unsupported bus `{bus}`, expected `usb`, `pci` or `virtio`"
+                )))
+            }
+        };
+        for key in BUS_KEYS {
+            let expected = keys.contains(&key);
+            if expected != entry.values.contains_key(key) {
+                let verb = if expected {
+                    "requires"
+                } else {
+                    "does not take"
+                };
+                return Err(SchemaError::at(format!(
+                    "match: `{bus}` match {verb} `{key}`"
                 )));
             }
         }
-        let bus = require_string(entry, "bus", "match")?;
-        if bus != "usb" && bus != "pci" {
-            return Err(SchemaError::at(format!(
-                "match: unsupported bus `{bus}`, expected `usb` or `pci`"
-            )));
+        if bus == "virtio" {
+            let device = require_integer(entry, "device", "match")?;
+            return match u32::try_from(device) {
+                Ok(device) if device != 0 => Ok(Match::Virtio(device)),
+                _ => Err(SchemaError::at(
+                    "match: `device` must be a virtio device number",
+                )),
+            };
         }
         let vendor = require_integer(entry, "vendor", "match")?;
         if vendor > 0xffff {

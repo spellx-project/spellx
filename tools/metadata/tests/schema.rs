@@ -149,6 +149,33 @@ class = 0xffffff"#,
 }
 
 #[test]
+fn virtio_match_names_the_device() {
+    let source = driver_with_match("bus = \"virtio\"\ndevice = 2");
+    let driver = parse_driver(&source).unwrap_or_else(|error| gap_error(error));
+    assert_eq!(driver.matches, vec![Match::Virtio(2)]);
+
+    for (entry, error) in [
+        ("bus = \"virtio\"", "requires `device`"),
+        ("bus = \"virtio\"\ndevice = 0", "virtio device number"),
+        (
+            "bus = \"virtio\"\ndevice = 0x100000000",
+            "virtio device number",
+        ),
+        (
+            "bus = \"virtio\"\ndevice = 2\nvendor = 1",
+            "does not take `vendor`",
+        ),
+        ("device = 2", "requires `bus`"),
+        (
+            "bus = \"pci\"\nvendor = 1\nproduct = 2\nclass = 3\ndevice = 4",
+            "does not take `device`",
+        ),
+    ] {
+        assert_error(parse_driver(&driver_with_match(entry)), error);
+    }
+}
+
+#[test]
 fn mixed_compatible_and_bus_match_is_rejected() {
     let source = driver_with_match(
         r#"compatible = "arm,pl011"

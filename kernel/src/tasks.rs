@@ -16,7 +16,8 @@ use framework::thread::{self, KernelThread, Stop};
 #[cfg(feature = "selftest")]
 pub use selftest::run as selftest;
 
-const STACK_SIZE: usize = 32 * 1024;
+/// Reading a compressed file takes about 20 KiB in a build with little optimisation.
+pub const STACK_SIZE: usize = 64 * 1024;
 
 struct Worker {
     thread: SpinLock<Option<KernelThread>>,
@@ -55,6 +56,14 @@ pub fn init_cpu() -> bool {
     }
     thread::set_preempt_hook(must_stop);
     complete
+}
+
+/// The most bytes that a thread has used of its stack.
+#[cfg(feature = "selftest")]
+pub fn stack_peak() -> usize {
+    let workers = WORKERS.iter().flatten();
+    let peaks = workers.filter_map(|worker| Some(worker.thread.lock().as_ref()?.stack_peak()));
+    peaks.max().unwrap_or(0)
 }
 
 extern "C" fn run_urgent(_: usize) -> ! {

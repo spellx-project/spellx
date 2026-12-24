@@ -4238,7 +4238,7 @@ pub fn run_damaged_program_scenario(image: &'static [u8]) -> bool {
         && framework::mm::frame::GLOBAL.stats().free == free
 }
 
-pub fn run_selftest_child(child_image: &'static [u8]) -> bool {
+pub fn run_selftest_child(child_image: &[u8]) -> bool {
     let child_slot = match spawn_kernel_process(child_image, 2, true) {
         Ok(slot) => slot,
         Err(_) => return false,

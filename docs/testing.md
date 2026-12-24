@@ -29,7 +29,8 @@ Four scripts check rules that the compiler does not know:
 
 ## In QEMU
 
-You need `qemu-system-aarch64`, `qemu-system-riscv64`, `dtc` and `sfdisk`. Each script builds the
+You need `qemu-system-aarch64`, `qemu-system-riscv64`, `dtc`, `sfdisk` and
+`mkfs.erofs`. Each script builds the
 kernel, starts it, checks what it prints and returns an error if a line is missing.
 
 | Script | What it shows |
@@ -64,7 +65,8 @@ SELFTEST PASS
 ```
 
 The script gives the kernel two disk images. The kernel reads and writes them from all
-CPUs, and the script then checks that what the kernel wrote is in the image.
+CPUs, reads the files in two file systems and starts a program from there. The script then
+checks that what the kernel wrote is in the image.
 
 Search the output for `pass=false` to find what failed. If the output just stops, the test
 after the last line hangs. The same image runs on a phone, see
@@ -89,6 +91,7 @@ The lines that start with `latency:` are measurements, not tests:
 
 | `disk_read_us` | the median time to read 4 KiB from a disk |
 | `disk_mb_per_s` | reading a partition in requests of 1 MiB |
+| `file_mb_per_s` | reading a file, once from an image without compression and once with it |
 
 The three values with two numbers are the median and the worst of 101 samples. Compare only optimised builds
 from the same computer. QEMU translates code and has no real caches, so its numbers say

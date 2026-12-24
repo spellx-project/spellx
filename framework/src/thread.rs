@@ -35,6 +35,8 @@ pub enum Stop {
 
 pub struct KernelThread {
     frame: Box<TrapFrame>,
+    stack_top: usize,
+    stack_size: usize,
 }
 
 unsafe extern "C" {
@@ -54,7 +56,22 @@ impl KernelThread {
         let top = crate::mm::kernel::map_stack(stack_size)?;
         Some(Self {
             frame: Box::new(TrapFrame::kernel(entry as usize, top, argument)),
+            stack_top: top,
+            stack_size,
         })
+    }
+
+    /// The most bytes of its stack that the thread has used so far.
+    pub fn stack_peak(&self) -> usize {
+        #[cfg(target_os = "none")]
+        {
+            crate::stack::peak_below(self.stack_top, self.stack_size)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (self.stack_top, self.stack_size);
+            0
+        }
     }
 
     /// Runs the thread on this CPU until it stops.

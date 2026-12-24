@@ -26,6 +26,7 @@ These parts work and are tested in QEMU on AArch64 and RISC-V with every change:
 - they talk through channels, handles and asynchronous rings
 - a small text console runs as a user program, started from an initramfs
 - the kernel hands devices memory for DMA and runs its own work in asynchronous tasks
+- in QEMU, it reads and writes virtio disks and reads EROFS images, also compressed ones
 
 The kernel's tests also pass on a real phone, the Samsung Galaxy A30s, on all eight cores.
 
@@ -56,7 +57,7 @@ The tests also measure timing, so they can fail while the computer is busy. Then
 | `framework/` | boot, memory, interrupts, timers: everything that touches hardware |
 | `kernel/` | handles, channels, processes, scheduling |
 | `class/`, `drivers/`, `bus/` | what each kind of driver must do, the drivers, and the buses they sit on |
-| `storage/` | partitions, and later file systems |
+| `storage/` | partitions, the EROFS file system and LZ4 |
 | `devices/`, `chips/` | boards and the chips they share |
 | `tools/`, `scripts/` | board and driver descriptions, boot images, QEMU runs, checks |
 | `docs/` | design, drivers, devices, RFCs |

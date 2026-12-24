@@ -2,8 +2,8 @@
 
 # RFC 0006: Storage
 
-The DMA types, the kernel tasks, the block class, virtio-blk, ranges and the partition
-table exist. The rest is not implemented yet.
+The DMA types, the kernel tasks, the block class, virtio-blk, ranges, the partition table
+and EROFS with LZ4 exist. Handles for programs, verification and the eMMC do not.
 
 ## Summary
 

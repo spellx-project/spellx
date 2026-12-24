@@ -1226,9 +1226,29 @@ fn kmain(context: framework::BootContext) -> ! {
                             report.read_us, report.megabytes_per_second
                         ));
                         passed &= report.pass;
+                        for report in
+                            disks::selftest_files(framework::boot::initramfs_bytes(&context))
+                        {
+                            print_args(format_args!(
+                                "selftest: files image={} read={} file_mb_per_s={} started={} pass={}\n",
+                                report.image,
+                                report.files,
+                                report.megabytes_per_second,
+                                report.started,
+                                report.pass
+                            ));
+                            passed &= report.pass;
+                        }
                     }
                     None => print_args(format_args!("selftest: disks count=0\n")),
                 }
+                let task_peak = tasks::stack_peak();
+                let task_stacks_ok = task_peak > 0 && task_peak <= tasks::STACK_SIZE / 4 * 3;
+                print_args(format_args!(
+                    "selftest: task stacks size={} peak={task_peak} pass={task_stacks_ok}\n",
+                    tasks::STACK_SIZE
+                ));
+                passed &= task_stacks_ok;
                 passed &= platform_ok;
                 passed &= boot_initramfs_ok;
                 #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]

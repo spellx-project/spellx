@@ -38,7 +38,7 @@ else
     busy_cpus=3
 fi
 
-for tool in "$qemu_bin" sfdisk; do
+for tool in "$qemu_bin" sfdisk mkfs.erofs; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: $tool not found" >&2
         exit 1
@@ -68,20 +68,34 @@ if [[ "$arch" == "aarch64" ]]; then
     kernel="$raw"
 fi
 
-# Two disks for the storage tests. Both hold a copy of the initramfs, which the kernel
-# compares with the one in memory. The second one is read-only, and its first partition table
+# Two disks for the storage tests. Both hold a copy of the initramfs, once in a partition
+# and once as a file, which the kernel compares with the one in memory. The files are
+# compressed on the first disk. The second one is read-only, and its first partition table
 # is damaged.
 disk="$repo_root/target/qemu-selftest-$arch.img"
 locked="$repo_root/target/qemu-selftest-$arch-locked.img"
 rm -f "$disk" "$locked"
 truncate -s 16M "$disk" "$locked"
+files="$(mktemp -d)"
+trap 'rm -rf "$files"' EXIT
+mkdir -p "$files/tree/numbers"
+cp "$initrd" "$files/tree/initramfs.cpio"
+for number in {1..300}; do
+    echo "$number" >"$files/tree/numbers/$number"
+done
+mkfs.erofs --quiet "$files/plain" "$files/tree"
+mkfs.erofs --quiet -zlz4hc -C65536 "$files/lz4" "$files/tree"
 printf '%s\n' 'label: gpt' \
     'start=2048, size=16384, name="selftest-read"' \
-    'start=18432, size=8192, name="selftest-write"' | sfdisk --quiet "$disk"
-printf '%s\n' 'label: gpt' 'start=2048, size=16384, name="selftest-locked"' |
+    'start=18432, size=8192, name="selftest-write"' \
+    'start=26624, size=6000, name="selftest-lz4"' | sfdisk --quiet "$disk"
+printf '%s\n' 'label: gpt' 'start=2048, size=16384, name="selftest-locked"' \
+    'start=18432, size=14000, name="selftest-files"' |
     sfdisk --quiet "$locked"
 dd if="$initrd" of="$disk" bs=1M seek=1 conv=notrunc status=none
 dd if="$initrd" of="$locked" bs=1M seek=1 conv=notrunc status=none
+dd if="$files/lz4" of="$disk" bs=512 seek=26624 conv=notrunc status=none
+dd if="$files/plain" of="$locked" bs=512 seek=18432 conv=notrunc status=none
 dd if=/dev/zero of="$locked" bs=512 seek=1 count=1 conv=notrunc status=none
 
 echo "$("$qemu_bin" --version | sed -n '1p')"
@@ -186,9 +200,13 @@ for expected in \
     "latency: process_us=" \
     "selftest: latency measured pass=true" \
     "selftest: malformed system calls pass=true" \
-    "partitions: 1, read-only, first copy of the table damaged" \
+    "partitions: 2, read-only, first copy of the table damaged" \
     "selftest: disks count=2 " \
     "write_refused=true pass=true" \
+    "selftest: files image=selftest-files " \
+    "selftest: files image=selftest-lz4 " \
+    "started=true pass=true" \
+    "selftest: task stacks size=" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \
     "selftest: memory exhaustion pass=true" \
     "selftest: damaged programs pass=true" \

@@ -17,7 +17,7 @@ use storage::Range;
 use crate::{print_args, userland};
 
 #[cfg(feature = "selftest")]
-pub use selftest::run as selftest;
+pub use selftest::{run as selftest, run_files as selftest_files};
 
 /// How long the boot waits for the partition tables. A disk that takes longer is
 /// missing until its table arrives.
@@ -94,6 +94,7 @@ mod selftest {
     use framework::cpu;
     use framework::task::{spawn, Priority};
     use framework::timer::{ticks_to_duration, Timer};
+    use storage::erofs::{Erofs, FsError, Kind};
     use storage::Range;
 
     use super::DISKS;
@@ -275,6 +276,74 @@ mod selftest {
             Ok::<_, BlockError>((duration(median).as_micros(), bytes / time.max(1)))
         })?
         .ok()
+    }
+
+    #[derive(Default)]
+    pub struct FilesReport {
+        pub image: &'static str,
+        pub files: usize,
+        pub megabytes_per_second: u128,
+        pub started: bool,
+        pub pass: bool,
+    }
+
+    async fn read_file(files: &Erofs, path: &[u8], limit: usize) -> Result<Vec<u8>, FsError> {
+        let node = files.find(path).await?;
+        files.read_all(&node, limit).await
+    }
+
+    /// Each file in this folder holds its own name.
+    async fn check_numbers(files: &Erofs) -> Result<usize, FsError> {
+        let folder = files.find(b"numbers").await?;
+        let mut count = 0;
+        let mut block = 0;
+        while let Some(entries) = files.entries(&folder, block).await? {
+            for entry in entries.iter().filter(|entry| entry.kind == Kind::File) {
+                let path = [b"numbers/", entry.name.as_slice()].concat();
+                let contents = read_file(files, &path, 16).await?;
+                if contents.strip_suffix(b"\n") != Some(entry.name.as_slice()) {
+                    return Err(FsError::Corrupt);
+                }
+                count += 1;
+            }
+            block += 1;
+        }
+        Ok(count)
+    }
+
+    /// Reads every file of an image, compares it, and starts a program from there.
+    fn read_files(image: &'static str, expected: &'static [u8]) -> FilesReport {
+        let mut report = FilesReport {
+            image,
+            ..FilesReport::default()
+        };
+        let Some(range) = partition(image) else {
+            return report;
+        };
+        let work = async move {
+            let files = Erofs::open(range).await?;
+            let start = timer_counter();
+            let archive = read_file(&files, b"initramfs.cpio", expected.len()).await?;
+            let time = duration(timer_counter().wrapping_sub(start)).as_micros();
+            let count = check_numbers(&files).await?;
+            Ok::<_, FsError>((archive, time, count))
+        };
+        let Some(Ok((archive, time, count))) = one(work) else {
+            return report;
+        };
+        report.files = count + 1;
+        report.megabytes_per_second = archive.len() as u128 / time.max(1);
+        report.started = framework::initramfs::parse(&archive)
+            .ok()
+            .and_then(|archive| archive.lookup("/child"))
+            .is_some_and(|program| userland::run_selftest_child(program.data));
+        report.pass = archive == expected && count == 300 && report.started;
+        report
+    }
+
+    /// One image without compression and one with it.
+    pub fn run_files(initramfs: Option<&'static [u8]>) -> [FilesReport; 2] {
+        ["selftest-files", "selftest-lz4"].map(|image| read_files(image, initramfs.unwrap_or(&[])))
     }
 
     fn duration(ticks: u64) -> Duration {

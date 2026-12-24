@@ -97,11 +97,11 @@ mod tests {
     fn literals_and_matches_are_copied() {
         // Three literals, then nine bytes from a distance of three.
         let block = [0x35, b'a', b'b', b'c', 3, 0, 0x10, b'!'];
-        assert_eq!(run(&block, 13).unwrap(), b"abcabcabcabc!");
+        assert_eq!(run(&block, 13), Ok(b"abcabcabcabc!".to_vec()));
         // The start of a block, cut off in a literal and in a match.
-        assert_eq!(run(&block, 2).unwrap(), b"ab");
-        assert_eq!(run(&block, 5).unwrap(), b"abcab");
-        assert_eq!(run(&block, 0).unwrap(), b"");
+        assert_eq!(run(&block, 2), Ok(b"ab".to_vec()));
+        assert_eq!(run(&block, 5), Ok(b"abcab".to_vec()));
+        assert_eq!(run(&block, 0), Ok(Vec::new()));
     }
 
     #[test]
@@ -110,11 +110,8 @@ mod tests {
         block.extend((0..300).map(|index| index as u8));
         // A match of 4 + 15 + 255 + 0 bytes with distance one.
         block.extend([1, 0, 255, 0]);
-        let output = run(&block, 300 + 274).unwrap();
-        assert!(output
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| *byte == index.min(299) as u8));
+        let expected = (0..300 + 274).map(|index: usize| index.min(299) as u8);
+        assert_eq!(run(&block, 300 + 274), Ok(expected.collect()));
     }
 
     #[test]

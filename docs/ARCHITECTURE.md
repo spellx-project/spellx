@@ -48,7 +48,7 @@ safety stays small enough to review.
 | `class/<class>/` | the trait that every driver of a kind implements |
 | `drivers/<class>/<name>/` | one crate per driver |
 | `bus/<name>/` | finds the devices of a bus, for example virtio |
-| `storage/` | partitions, and later file systems |
+| `storage/` | partitions, the EROFS file system and LZ4 |
 | `devices/<name>/` | one board: `device.toml` and a devicetree |
 | `chips/<name>/` | notes shared by boards with the same chip |
 | `idl/` | interface definitions and their generator |
@@ -149,7 +149,7 @@ selftest reads the registers back on every CPU after user programs have run.
 | kernel stack of the boot CPU | 64 KiB |
 | kernel stack of every other CPU | 32 KiB |
 | exception stack of every CPU | 64 KiB |
-| stack of a kernel thread | 32 KiB |
+| stack of a kernel thread | 64 KiB |
 
 The page below each stack is unmapped, so an overflow is a fault and not silent damage.
 Traps, interrupts and system calls run on the exception stack. The deepest path is the
@@ -362,7 +362,13 @@ the first one is damaged, and refuses a table with entries that overlap or leave
 A write is durable only after a flush. The disk may complete requests in any order, so
 whoever needs an order waits for one request before the next.
 
-Programs cannot use disks yet, and there is no file system. RFC 0006 describes both.
+The first file system is EROFS, which is read-only. Files can be stored as they are, in
+chunks, or compressed with LZ4. An image is input from outside, so a damaged one ends in an
+error or in wrong contents, but never in an access outside the image. There is no cache
+yet: every request reads the disk.
+
+Programs cannot use disks yet, and the kernel does not start from one. RFC 0006 describes
+the plan.
 
 ## User programs
 
@@ -409,7 +415,7 @@ that breaks users needs an RFC in `docs/rfc/`, and its commit names the number.
 
 ## What is missing
 
-File systems, disks for programs, networking, USB, PCI, GPU drivers, clocks, regulators and other power
+Writable file systems, disks for programs, networking, USB, PCI, GPU drivers, clocks, regulators and other power
 management, demand paging, several threads per process, priorities and an energy model
 for the scheduler, timers for programs, and running Linux programs.
 

@@ -4030,6 +4030,39 @@ pub fn run_abuse_scenario(child_image: &'static [u8]) -> bool {
     pass
 }
 
+/// Loads a program whose headers were damaged one byte at a time. Every load has
+/// to fail or succeed cleanly and give its memory back.
+pub fn run_damaged_program_scenario(image: &'static [u8]) -> bool {
+    const HEADERS: usize = 64 + 4 * 56;
+    let free = framework::mm::frame::GLOBAL.stats().free;
+    let mut damaged = image.to_vec();
+    let mut rejected = 0usize;
+    for index in 0..HEADERS.min(image.len()) {
+        for value in [0x00u8, 0x01, 0x7f, 0xff] {
+            let Some(original) = image.get(index).copied() else {
+                return false;
+            };
+            if let Some(byte) = damaged.get_mut(index) {
+                *byte = value;
+            }
+            rejected += usize::from(elf::load_image(&damaged).is_err());
+            if let Some(byte) = damaged.get_mut(index) {
+                *byte = original;
+            }
+        }
+    }
+    let short_rejected = [0, 15, 63, 64, 100, HEADERS].iter().all(|len| {
+        image
+            .get(..*len)
+            .is_some_and(|short| elf::load_image(short).is_err())
+    });
+    drop(damaged);
+    rejected > 0
+        && short_rejected
+        && elf::load_image(image).is_ok()
+        && framework::mm::frame::GLOBAL.stats().free == free
+}
+
 pub fn run_selftest_child(child_image: &'static [u8]) -> bool {
     let child_slot = match spawn_kernel_process(child_image, 2, true) {
         Ok(slot) => slot,

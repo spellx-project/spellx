@@ -730,6 +730,8 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: malformed system calls pass={abuse}\n"
     ));
+    let damaged = userland::run_damaged_program_scenario(user_images::INIT_IMAGE);
+    print_args(format_args!("selftest: damaged programs pass={damaged}\n"));
     let vectors = userland::run_vector_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: user vector registers pass={vectors}\n"
@@ -820,6 +822,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && user_preempt_ok
         && vectors
         && abuse
+        && damaged
         && placement.pass
         && scheduler_ok
         && user_frames_ok

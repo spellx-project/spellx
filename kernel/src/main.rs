@@ -762,6 +762,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: memory exhaustion pass={exhausted}\n"
     ));
+    let forgotten = userland::run_forgotten_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: programs without a handle pass={forgotten}\n"
+    ));
     let damaged = userland::run_damaged_program_scenario(user_images::INIT_IMAGE);
     print_args(format_args!("selftest: damaged programs pass={damaged}\n"));
     let kernel_tasks = tasks::selftest();
@@ -906,6 +910,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && latency.complete
         && abuse
         && exhausted
+        && forgotten
         && damaged
         && placement.pass
         && scheduler_ok

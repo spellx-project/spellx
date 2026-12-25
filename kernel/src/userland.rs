@@ -851,10 +851,7 @@ fn release_ref(key: ObjectKey) {
                 if previous != 1 {
                     return;
                 }
-                let dead = object.state.lock().state == ProcessState::Dead;
-                if dead && !object.pinned && object.refs.load(Ordering::Acquire) == 0 {
-                    let _ = PROCESSES.lock().remove(key.slot);
-                }
+                forget_if_unused(key.slot, &object);
             }
         }
         ObjectKind::Memory => {
@@ -2019,7 +2016,18 @@ fn mark_process_dead(key: SlabKey, code: i64, faulted: bool) {
         state.state = ProcessState::Dead;
     }
     wake_process_waiters(key, code);
+    forget_if_unused(key, &process);
     notify_all_cpus();
+}
+
+/// Removes a process that has ended and that nobody has a handle to. Both the end and the
+/// loss of the last handle come here, and whichever is second finds that both are true.
+fn forget_if_unused(key: SlabKey, process: &ProcessObject) {
+    let dead = process.state.lock().state == ProcessState::Dead;
+    if dead && !process.pinned && process.refs.load(Ordering::Acquire) == 0 {
+        let removed = PROCESSES.lock().remove(key);
+        drop(removed);
+    }
 }
 
 /// Counts events that a sleeping CPU has to look at besides its run queue.
@@ -4859,6 +4867,28 @@ fn take_large_memory() -> Vec<FrameSpan> {
         blocks.push(block);
     }
     blocks
+}
+
+/// Programs that run on after the last handle to them was closed. Nobody asks for their
+/// exit code, so nothing of them may stay.
+#[cfg(feature = "selftest")]
+pub fn run_forgotten_scenario(child_image: &'static [u8]) -> bool {
+    let mut keys = Vec::new();
+    for _ in 0..8 {
+        let Ok((child, _)) = create_process_from_image(child_image, Vec::new(), 14, false) else {
+            return false;
+        };
+        add_ref(child);
+        if let Some(process) = get_process(child.slot) {
+            start_created_process(child.slot, &process, None);
+        }
+        // Some end before this and some after.
+        release_ref(child);
+        keys.push(child.slot);
+    }
+    run_until(Duration::from_secs(5), || {
+        keys.iter().all(|key| get_process(*key).is_none())
+    })
 }
 
 /// Runs a program that takes all memory the kernel is willing to give.

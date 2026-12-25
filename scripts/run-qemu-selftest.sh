@@ -159,6 +159,7 @@ for expected in \
     "selftest: task stacks size=" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \
     "selftest: memory exhaustion pass=true" \
+    "selftest: programs without a handle pass=true" \
     "selftest: damaged programs pass=true" \
     "selftest: user preemption pass=true" \
     "selftest: late start of a time slice pass=true" \

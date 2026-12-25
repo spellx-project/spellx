@@ -220,9 +220,8 @@ Drivers say after each interrupt whether their device had a reason for it. A lin
 interrupts a hundred times in a row without one goes into the kernel log and is then
 enabled at most every 100 ms, so a broken device cannot take a CPU away from the rest.
 
-CPUs signal each other with interrupt 0 of the GIC or through SBI. The GICv2 driver
-sends it to all CPUs, because the devicetree does not say which CPU belongs to which
-target bit.
+CPUs signal each other with interrupt 0 of the GIC or through SBI. Each CPU asks a GICv2
+for its own target bit when it starts, because the devicetree does not contain them.
 
 ## Time
 

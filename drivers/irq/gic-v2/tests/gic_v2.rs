@@ -188,11 +188,67 @@ fn map_interrupt_rejects_invalid_specifiers() -> Result<(), TestError> {
 }
 
 #[test]
-fn enable_spi_sets_bank_bit_and_routes_to_cpu0() -> Result<(), TestError> {
+fn enable_spi_sets_bank_bit_and_routes_to_a_single_cpu() -> Result<(), TestError> {
     let (mut gic, fake_distributor, _cpu) = resources(0x10000, 0x1000)?;
     gic.enable(37)?;
     assert_eq!(fake_distributor.read_u32(0x104), Some(1 << 5));
     assert_eq!(fake_distributor.read_u8(0x825), Some(0x01));
+    Ok(())
+}
+
+/// Plays a CPU whose bit is the third one, as the calling CPU reads it.
+fn resources_of_third_interface() -> Result<
+    (
+        GicV2,
+        framework::testing::FakeMmio,
+        framework::testing::FakeMmio,
+    ),
+    DriverError,
+> {
+    let (distributor, fake_distributor) = fake_mmio(0x10000);
+    let (cpu, fake_cpu) = fake_mmio(0x1000);
+    // Some controllers leave the first fields empty.
+    for offset in 0x810..0x820 {
+        assert!(fake_distributor.write_u8(offset, 1 << 2));
+    }
+    let gic = GicV2::probe(Resources {
+        mmio: Some(distributor),
+        mmio2: Some(cpu),
+        irq: None,
+        dma: None,
+    })?;
+    Ok((gic, fake_distributor, fake_cpu))
+}
+
+#[test]
+fn devices_interrupt_the_cpu_that_probed() -> Result<(), TestError> {
+    let (mut gic, fake_distributor, _cpu) = resources_of_third_interface()?;
+    gic.enable(37)?;
+    assert_eq!(fake_distributor.read_u8(0x825), Some(1 << 2));
+    Ok(())
+}
+
+#[test]
+fn an_ipi_goes_only_to_its_target_once_that_is_known() -> Result<(), TestError> {
+    let (mut gic, fake_distributor, _cpu) = resources_of_third_interface()?;
+    let own = framework::cpu::current_id();
+    gic.send_ipi(own, 3)?;
+    assert_eq!(fake_distributor.read_u32(0xf00), Some(1 << 18 | 3));
+    gic.send_ipi(own + 1, 3)?;
+    assert_eq!(fake_distributor.read_u32(0xf00), Some(0xff << 16 | 3));
+    assert_eq!(gic.send_ipi(8, 3), Err(IrqError::InvalidNumber));
+    assert_eq!(gic.send_ipi(0, 16), Err(IrqError::InvalidNumber));
+    Ok(())
+}
+
+#[test]
+fn the_end_of_an_ipi_names_its_sender() -> Result<(), TestError> {
+    let (mut gic, _distributor, fake_cpu) = resources(0x10000, 0x1000)?;
+    let from_fifth = 5 << 10 | 1;
+    assert!(fake_cpu.write_u32(0x00c, from_fifth));
+    assert_eq!(gic.claim()?, Some(1));
+    gic.eoi(1)?;
+    assert_eq!(fake_cpu.read_u32(0x010), Some(from_fifth));
     Ok(())
 }
 

@@ -6,7 +6,8 @@ use alloc::vec::Vec;
 use core::future::{poll_fn, Future};
 use core::task::{Poll, Waker};
 
-use framework::dma::DmaBuffer;
+use framework::dma::{DeviceBuffer, DmaBuffer, DmaError};
+use framework::mm::FrameSpan;
 use framework::spin::SpinLock;
 
 use crate::request::Request;
@@ -55,7 +56,7 @@ impl Disk {
         blocks: u32,
         buffer: DmaBuffer,
     ) -> Result<DmaBuffer, BlockError> {
-        self.check(start, u64::from(blocks), Some(&buffer))?;
+        self.check(start, blocks, buffer.len())?;
         let buffer = self
             .run(Operation::Read, start, blocks, Some(buffer))
             .await?;
@@ -70,17 +71,74 @@ impl Disk {
         buffer: DmaBuffer,
     ) -> Result<DmaBuffer, BlockError> {
         self.check_writable()?;
-        self.check(start, u64::from(blocks), Some(&buffer))?;
+        self.check(start, blocks, buffer.len())?;
         let buffer = self
             .run(Operation::Write, start, blocks, Some(buffer))
             .await?;
         buffer.ok_or(BlockError::Device)
     }
 
+    /// Fills the memory of programs from `blocks` blocks. `offset` is a multiple of 512.
+    pub async fn read_to_program(
+        &self,
+        start: u64,
+        blocks: u32,
+        memory: &Arc<FrameSpan>,
+        offset: usize,
+    ) -> Result<(), BlockError> {
+        let len = self.check(start, blocks, memory.len().saturating_sub(offset))?;
+        let dma = self.device.dma();
+        match dma.program_buffer(memory.clone(), offset, len) {
+            Ok(buffer) => {
+                self.run(Operation::Read, start, blocks, Some(buffer))
+                    .await?;
+            }
+            Err(DmaError::OutOfReach) => {
+                let buffer = self.read(start, blocks, self.buffer(blocks)?).await?;
+                let data = buffer.as_slice().get(..len);
+                if !data.is_some_and(|data| memory.write_shared(offset, data)) {
+                    return Err(BlockError::BufferTooSmall);
+                }
+            }
+            Err(_) => return Err(BlockError::BufferTooSmall),
+        }
+        Ok(())
+    }
+
+    /// Stores `blocks` blocks from the memory of programs. What they change there before
+    /// this has ended may or may not reach the disk.
+    pub async fn write_from_program(
+        &self,
+        start: u64,
+        blocks: u32,
+        memory: &Arc<FrameSpan>,
+        offset: usize,
+    ) -> Result<(), BlockError> {
+        self.check_writable()?;
+        let len = self.check(start, blocks, memory.len().saturating_sub(offset))?;
+        let dma = self.device.dma();
+        match dma.program_buffer(memory.clone(), offset, len) {
+            Ok(buffer) => {
+                self.run(Operation::Write, start, blocks, Some(buffer))
+                    .await?;
+            }
+            Err(DmaError::OutOfReach) => {
+                let mut buffer = self.buffer(blocks)?;
+                let data = buffer.as_mut_slice().get_mut(..len);
+                if !data.is_some_and(|data| memory.shared().read(offset, data)) {
+                    return Err(BlockError::BufferTooSmall);
+                }
+                self.write(start, blocks, buffer).await?;
+            }
+            Err(_) => return Err(BlockError::BufferTooSmall),
+        }
+        Ok(())
+    }
+
     /// Makes every write that completed before this call durable.
     pub async fn flush(&self) -> Result<(), BlockError> {
         if self.geometry.volatile_cache {
-            self.run(Operation::Flush, 0, 0, None).await?;
+            self.run(Operation::Flush, 0, 0, None::<DmaBuffer>).await?;
         }
         Ok(())
     }
@@ -91,8 +149,9 @@ impl Disk {
         if !self.geometry.discard {
             return Err(BlockError::Unsupported);
         }
-        self.check(start, u64::from(blocks), None)?;
-        self.run(Operation::Discard, start, blocks, None).await?;
+        self.check(start, blocks, usize::MAX)?;
+        self.run(Operation::Discard, start, blocks, None::<DmaBuffer>)
+            .await?;
         Ok(())
     }
 
@@ -108,19 +167,19 @@ impl Disk {
         Ok(())
     }
 
-    fn check(&self, start: u64, blocks: u64, buffer: Option<&DmaBuffer>) -> Result<(), BlockError> {
-        let end = start.checked_add(blocks).ok_or(BlockError::OutOfRange)?;
-        if blocks == 0
-            || end > self.geometry.blocks
-            || blocks > u64::from(self.geometry.max_request_blocks)
-        {
+    /// Returns the length in bytes, which is at most `space`.
+    fn check(&self, start: u64, blocks: u32, space: usize) -> Result<usize, BlockError> {
+        let end = start
+            .checked_add(u64::from(blocks))
+            .ok_or(BlockError::OutOfRange)?;
+        if blocks == 0 || end > self.geometry.blocks || blocks > self.geometry.max_request_blocks {
             return Err(BlockError::OutOfRange);
         }
-        let len = blocks * u64::from(self.geometry.block_size);
-        if buffer.is_some_and(|buffer| (buffer.len() as u64) < len) {
-            return Err(BlockError::BufferTooSmall);
-        }
-        Ok(())
+        let len = u64::from(blocks) * u64::from(self.geometry.block_size);
+        usize::try_from(len)
+            .ok()
+            .filter(|len| *len <= space)
+            .ok_or(BlockError::BufferTooSmall)
     }
 
     async fn run(
@@ -128,9 +187,10 @@ impl Disk {
         operation: Operation,
         start: u64,
         blocks: u32,
-        buffer: Option<DmaBuffer>,
+        buffer: Option<impl Into<DeviceBuffer>>,
     ) -> Result<Option<DmaBuffer>, BlockError> {
         let permit = self.slots.clone().acquire().await;
+        let buffer = buffer.map(Into::into);
         let (request, completion) = Request::new(operation, start, blocks, buffer, permit);
         self.device.submit(request);
         completion.await

@@ -23,7 +23,7 @@ pub enum Operation {
     Discard,
 }
 
-/// The buffer comes back with a finished read or write.
+/// The buffer comes back with a finished read or write, unless it belongs to programs.
 pub(crate) type Outcome = Result<Option<DmaBuffer>, BlockError>;
 
 enum State {
@@ -48,7 +48,7 @@ impl Request {
         operation: Operation,
         start: u64,
         blocks: u32,
-        buffer: Option<DmaBuffer>,
+        buffer: Option<DeviceBuffer>,
         permit: Permit,
     ) -> (Self, Completion) {
         let state = Arc::new(SpinLock::new(State::Waiting(None)));
@@ -56,7 +56,7 @@ impl Request {
             operation,
             start,
             blocks,
-            buffer: buffer.map(DmaBuffer::into_device),
+            buffer,
             state: state.clone(),
             permit: Some(permit),
         };
@@ -84,7 +84,7 @@ impl Request {
     /// Ends the request. The device must have finished with the buffer, because its
     /// memory can be used for something else from now on.
     pub fn finish(mut self, result: Result<(), BlockError>) {
-        let buffer = self.buffer.take().map(DeviceBuffer::into_cpu);
+        let buffer = self.buffer.take().and_then(DeviceBuffer::into_cpu);
         self.end(result.map(|()| buffer));
     }
 

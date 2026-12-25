@@ -7,8 +7,11 @@ use alloc::vec::Vec;
 
 use crate::dma::Dma;
 use crate::irq::Irq;
+use crate::mm::frame::{GLOBAL, KERNEL_RESERVE};
+use crate::mm::{FrameSpan, FRAME_SIZE};
 use crate::mmio::MmioRegion;
 use crate::spin::SpinLock;
+use crate::MemoryRegion;
 
 type WriteHook = Box<dyn FnMut(usize, u32) + Send>;
 
@@ -94,6 +97,24 @@ pub fn fake_mmio(len: usize) -> (MmioRegion, FakeMmio) {
 
 pub fn fake_dma() -> Dma {
     Dma::new(false)
+}
+
+/// Memory like that of a program. All tests of a process share 1 MiB for it.
+pub fn fake_program_memory(pages: usize) -> Option<Arc<FrameSpan>> {
+    static READY: SpinLock<bool> = SpinLock::new(false);
+    let mut ready = READY.lock();
+    if !*ready {
+        let len = (KERNEL_RESERVE + 256) * FRAME_SIZE;
+        let memory = vec![0u8; len + FRAME_SIZE].leak();
+        let region = MemoryRegion {
+            base: (memory.as_ptr() as usize).next_multiple_of(FRAME_SIZE),
+            len,
+        };
+        GLOBAL.init(&[region], &[]).ok()?;
+        *ready = true;
+    }
+    drop(ready);
+    FrameSpan::allocate(pages).map(Arc::new)
 }
 
 /// Reads DMA memory the way a device does. Returns false, like a bus error, when the

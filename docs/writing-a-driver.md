@@ -96,7 +96,8 @@ let buffer = dma.buffer(512)?.into_device();
 ```
 
 - Give the device `buffer.address()`. Take the buffer back with `into_cpu` only after the
-  device has reported that it is done.
+  device has reported that it is done. It returns `None` for the memory of a program, which
+  a class can hand to a driver in the same way.
 - Write a descriptor first, then call `framework::dma::order_writes()`, then write the
   index that publishes it. Use `order_reads()` between reading an index and the entry
   behind it. A register write needs no barrier.

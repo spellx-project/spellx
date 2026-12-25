@@ -3,6 +3,7 @@
 use alloc::sync::Arc;
 
 use block::{BlockError, Disk};
+use framework::mm::FrameSpan;
 use framework::DmaBuffer;
 
 /// Consecutive blocks of a disk, for example a partition.
@@ -131,6 +132,65 @@ impl Range {
     ) -> Result<DmaBuffer, BlockError> {
         let start = self.writable_position(start, blocks)?;
         self.disk.write(start, blocks, buffer).await
+    }
+
+    /// Fills the memory of programs with any number of blocks. `offset` is a multiple of
+    /// the block size.
+    pub async fn read_to_program(
+        &self,
+        start: u64,
+        blocks: u64,
+        memory: &Arc<FrameSpan>,
+        offset: usize,
+    ) -> Result<(), BlockError> {
+        for (start, blocks, offset) in self.pieces(start, blocks, offset)? {
+            let start = self.position(start, blocks)?;
+            self.disk
+                .read_to_program(start, blocks, memory, offset)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Stores any number of blocks from the memory of programs.
+    pub async fn write_from_program(
+        &self,
+        start: u64,
+        blocks: u64,
+        memory: &Arc<FrameSpan>,
+        offset: usize,
+    ) -> Result<(), BlockError> {
+        for (start, blocks, offset) in self.pieces(start, blocks, offset)? {
+            let start = self.writable_position(start, blocks)?;
+            self.disk
+                .write_from_program(start, blocks, memory, offset)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Splits a long transfer into requests. Nothing happens when a part of it is outside.
+    fn pieces(
+        &self,
+        start: u64,
+        blocks: u64,
+        offset: usize,
+    ) -> Result<impl Iterator<Item = (u64, u32, usize)> + Send + use<>, BlockError> {
+        let end = start
+            .checked_add(blocks)
+            .filter(|end| *end <= self.blocks && blocks != 0)
+            .ok_or(BlockError::OutOfRange)?;
+        let most = self.max_request_blocks();
+        let block_size = self.block_size() as usize;
+        Ok((start..end).step_by(most as usize).map(move |at| {
+            let blocks = (end - at).min(u64::from(most)) as u32;
+            let done = (at - start) as usize;
+            (
+                at,
+                blocks,
+                offset.saturating_add(done.saturating_mul(block_size)),
+            )
+        }))
     }
 
     pub async fn discard(&self, start: u64, blocks: u32) -> Result<(), BlockError> {

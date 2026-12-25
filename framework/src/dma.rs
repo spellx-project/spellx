@@ -10,6 +10,10 @@
 //! contents, or to the device as a `DeviceBuffer`, which has an address but no
 //! contents. The change between the two does the cache maintenance.
 //!
+//! `ProgramBuffer` is a part of the memory of programs, which a device fills or reads
+//! without a copy. The kernel never borrows its contents, because the programs can change
+//! them at any time.
+//!
 //! `SharedArea` holds the rings and descriptors that both sides use at the same
 //! time. It is accessed one value at a time, like registers.
 //!
@@ -17,10 +21,15 @@
 //! flush and a made-up address. They do not contain a driver that gives the device a
 //! wrong length. Only an IOMMU can do that.
 
+use alloc::sync::Arc;
 use core::fmt;
 use core::mem::ManuallyDrop;
 
-use crate::mm::FRAME_SIZE;
+use crate::mm::{FrameSpan, FRAME_SIZE};
+
+/// A device shares no cache line with anybody else when its memory starts and ends at a
+/// multiple of this. It is also the smallest block of a disk.
+const PROGRAM_BUFFER_ALIGN: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaError {
@@ -30,6 +39,8 @@ pub enum DmaError {
     OutOfMemory,
     /// The access is outside the memory or not aligned.
     OutOfBounds,
+    /// The device has too few address lines for this memory.
+    OutOfReach,
 }
 
 impl fmt::Display for DmaError {
@@ -38,6 +49,7 @@ impl fmt::Display for DmaError {
             Self::InvalidLength => "invalid length of DMA memory",
             Self::OutOfMemory => "no memory that the device can reach",
             Self::OutOfBounds => "access outside DMA memory",
+            Self::OutOfReach => "memory that the device cannot reach",
         })
     }
 }
@@ -99,6 +111,30 @@ impl Dma {
         })
     }
 
+    /// Lets the device use a part of the memory of programs. Offset and length are
+    /// multiples of 512.
+    pub fn program_buffer(
+        &self,
+        memory: Arc<FrameSpan>,
+        offset: usize,
+        len: usize,
+    ) -> Result<ProgramBuffer, DmaError> {
+        if len == 0 {
+            return Err(DmaError::InvalidLength);
+        }
+        let end = offset.checked_add(len).ok_or(DmaError::OutOfBounds)?;
+        if end > memory.len()
+            || !offset.is_multiple_of(PROGRAM_BUFFER_ALIGN)
+            || !len.is_multiple_of(PROGRAM_BUFFER_ALIGN)
+        {
+            return Err(DmaError::OutOfBounds);
+        }
+        if (memory.base() + end) as u64 > self.limit {
+            return Err(DmaError::OutOfReach);
+        }
+        Ok(ProgramBuffer::new(memory, offset, len, self.coherent))
+    }
+
     /// Allocates a zeroed area for descriptors and rings, rounded up to whole pages.
     pub fn shared(&self, len: usize) -> Result<SharedArea, DmaError> {
         let pages = Pages::allocate(len, self.limit)?;
@@ -147,9 +183,63 @@ impl DmaBuffer {
             crate::arch::flush_data_cache(self.pages.address, self.pages.len);
         }
         DeviceBuffer {
-            buffer: ManuallyDrop::new(self),
+            memory: ManuallyDrop::new(Memory::Kernel(self)),
         }
     }
+}
+
+/// A part of the memory of programs. It stays allocated for as long as this exists, even
+/// when the programs have ended.
+pub struct ProgramBuffer {
+    memory: Arc<FrameSpan>,
+    offset: usize,
+    len: usize,
+    coherent: bool,
+}
+
+impl ProgramBuffer {
+    fn new(memory: Arc<FrameSpan>, offset: usize, len: usize, coherent: bool) -> Self {
+        #[cfg(not(target_os = "none"))]
+        host::LIVE.lock().push((memory.base() + offset, len));
+        Self {
+            memory,
+            offset,
+            len,
+            coherent,
+        }
+    }
+
+    /// Hands the memory to the device. What the programs wrote before is in memory
+    /// afterwards.
+    pub fn into_device(self) -> DeviceBuffer {
+        if !self.coherent {
+            crate::arch::flush_data_cache(self.address(), self.len);
+        }
+        DeviceBuffer {
+            memory: ManuallyDrop::new(Memory::Program(self)),
+        }
+    }
+
+    /// The address for the CPU.
+    fn address(&self) -> usize {
+        crate::mm::frame::GLOBAL.virtual_address(self.memory.base()) + self.offset
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+impl Drop for ProgramBuffer {
+    fn drop(&mut self) {
+        let mut live = host::LIVE.lock();
+        let own = (self.memory.base() + self.offset, self.len);
+        if let Some(index) = live.iter().position(|range| *range == own) {
+            live.swap_remove(index);
+        }
+    }
+}
+
+enum Memory {
+    Kernel(DmaBuffer),
+    Program(ProgramBuffer),
 }
 
 /// A buffer that a device may read and write.
@@ -157,33 +247,62 @@ impl DmaBuffer {
 /// Dropping it keeps the memory allocated for good. The device may still be
 /// writing, and memory that is lost is better than memory that changes under its
 /// next owner. A driver gives the buffer back with `into_cpu` instead.
-#[derive(Debug)]
 pub struct DeviceBuffer {
-    buffer: ManuallyDrop<DmaBuffer>,
+    memory: ManuallyDrop<Memory>,
 }
 
 impl DeviceBuffer {
     pub fn len(&self) -> usize {
-        self.buffer.pages.len
+        match &*self.memory {
+            Memory::Kernel(buffer) => buffer.pages.len,
+            Memory::Program(buffer) => buffer.len,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buffer.pages.len == 0
+        self.len() == 0
     }
 
     pub fn address(&self) -> DeviceAddress {
-        DeviceAddress(self.buffer.pages.physical as u64)
+        DeviceAddress(match &*self.memory {
+            Memory::Kernel(buffer) => buffer.pages.physical,
+            Memory::Program(buffer) => buffer.memory.base() + buffer.offset,
+        } as u64)
     }
 
     /// Takes the buffer back. The driver must have seen that the device has finished
-    /// with it.
-    pub fn into_cpu(self) -> DmaBuffer {
-        let buffer = ManuallyDrop::into_inner(self.buffer);
-        if !buffer.coherent {
-            // The CPU may have read old data into the cache in the meantime.
-            crate::arch::invalidate_data_cache(buffer.pages.address, buffer.pages.len);
+    /// with it. Returns `None` for the memory of programs, which see the contents
+    /// themselves.
+    pub fn into_cpu(self) -> Option<DmaBuffer> {
+        // The CPU may have read old data into the cache in the meantime.
+        match ManuallyDrop::into_inner(self.memory) {
+            Memory::Kernel(buffer) => {
+                if !buffer.coherent {
+                    crate::arch::invalidate_data_cache(buffer.pages.address, buffer.pages.len);
+                }
+                Some(buffer)
+            }
+            Memory::Program(buffer) => {
+                if !buffer.coherent {
+                    // This also writes back, so that a program that has stored
+                    // something in the meantime does not lose it.
+                    crate::arch::flush_data_cache(buffer.address(), buffer.len);
+                }
+                None
+            }
         }
-        buffer
+    }
+}
+
+impl From<DmaBuffer> for DeviceBuffer {
+    fn from(buffer: DmaBuffer) -> Self {
+        buffer.into_device()
+    }
+}
+
+impl From<ProgramBuffer> for DeviceBuffer {
+    fn from(buffer: ProgramBuffer) -> Self {
+        buffer.into_device()
     }
 }
 
@@ -294,7 +413,10 @@ pub fn selftest() -> bool {
             }
         }
         order_writes();
-        buffer = given.into_cpu();
+        let Some(back) = given.into_cpu() else {
+            return false;
+        };
+        buffer = back;
         let (chunks, _) = buffer.as_slice().as_chunks::<4>();
         ok &= chunks
             .iter()
@@ -417,7 +539,7 @@ pub(crate) mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{device_read, device_write, fake_dma};
+    use crate::testing::{device_read, device_write, fake_dma, fake_program_memory};
 
     #[test]
     fn a_buffer_changes_hands_with_its_contents() {
@@ -430,7 +552,7 @@ mod tests {
         assert!(device_read(device.address().value(), &mut seen));
         assert_eq!(&seen, b"ping");
         assert!(device_write(device.address().value(), b"pong"));
-        assert_eq!(&device.into_cpu().as_slice()[..4], b"pong");
+        assert_eq!(&device.into_cpu().unwrap().as_slice()[..4], b"pong");
     }
 
     #[test]
@@ -444,6 +566,51 @@ mod tests {
         let address = cpu.address().value();
         drop(cpu.into_cpu());
         assert!(!device_write(address, b"late"));
+    }
+
+    #[test]
+    fn a_device_keeps_the_memory_of_a_program_alive() {
+        let memory = fake_program_memory(2).unwrap();
+        assert!(memory.write_shared(1024, b"ping"));
+        let dma = fake_dma();
+        let device = dma
+            .program_buffer(memory.clone(), 1024, FRAME_SIZE)
+            .unwrap()
+            .into_device();
+        assert_eq!(device.len(), FRAME_SIZE);
+        let address = device.address().value();
+        let mut seen = [0u8; 4];
+        assert!(device_read(address, &mut seen));
+        assert_eq!(&seen, b"ping");
+        let left = Arc::downgrade(&memory);
+        drop(memory);
+        assert!(device_write(address, b"pong"));
+        let mut seen = [0u8; 4];
+        assert!(left.upgrade().unwrap().shared().read(1024, &mut seen));
+        assert_eq!(&seen, b"pong");
+        assert!(device.into_cpu().is_none());
+        assert!(left.upgrade().is_none());
+        assert!(!device_write(address, b"late"));
+    }
+
+    #[test]
+    fn a_device_reaches_only_whole_blocks_of_a_program() {
+        let memory = fake_program_memory(1).unwrap();
+        let dma = fake_dma();
+        for (offset, len, error) in [
+            (0, 0, DmaError::InvalidLength),
+            (0, 100, DmaError::OutOfBounds),
+            (8, 512, DmaError::OutOfBounds),
+            (512, FRAME_SIZE, DmaError::OutOfBounds),
+            (usize::MAX - 511, 1024, DmaError::OutOfBounds),
+        ] {
+            let buffer = dma.program_buffer(memory.clone(), offset, len);
+            assert_eq!(buffer.err(), Some(error));
+        }
+        let narrow = dma.with_address_bits(12);
+        let buffer = narrow.program_buffer(memory.clone(), 0, 512);
+        assert_eq!(buffer.err(), Some(DmaError::OutOfReach));
+        assert_eq!(Arc::strong_count(&memory), 1);
     }
 
     #[test]

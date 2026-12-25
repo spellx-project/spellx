@@ -30,6 +30,8 @@ fn main(arg: u64) -> ! {
         18 => run_timers(),
         19 => run_exit_watcher(),
         20 => run_short_sleep(),
+        21..=28 => run_disk_user(arg - 21),
+        29 => run_exiting_disk_reader(),
         _ => runtime::exit(2),
     }
 }
@@ -1025,6 +1027,12 @@ fn abuse_rings(random: &mut Random, channel: u64) -> bool {
         runtime::write_u32(address, offset, value);
         ok = ok && runtime::ring_enter(handle, 0) == Err(abi::ERR_INVALID_ARGUMENT);
     }
+    // A partition to read from, if there is one, and memory for it.
+    let (block, _) = runtime::partition_open(abi::initial_handle(0), 0)
+        .map_or((0, None), |(block, info)| (block, Some(info)));
+    let Ok(memory) = runtime::memory_create(8192) else {
+        return false;
+    };
     let mut round = 0u32;
     while round < 200 {
         let mut word = abi::RING_SUBMIT_OFFSET;
@@ -1035,12 +1043,19 @@ fn abuse_rings(random: &mut Random, channel: u64) -> bool {
         let mut entry = 0usize;
         while entry < abi::RING_SUBMIT_CAPACITY {
             let base = abi::RING_SUBMIT_OFFSET + entry * abi::RING_SUBMIT_ENTRY_SIZE;
-            runtime::write_u32(address, base + 8, random.below(8) as u32);
+            runtime::write_u32(address, base + 8, random.below(11) as u32);
             runtime::write_u32(address, base + 12, random.below(6) as u32);
-            if random.below(2) == 0 {
+            let kind = random.below(4);
+            if kind < 2 {
                 runtime::write_u64(address, base + 16, channel);
                 runtime::write_u64(address, base + 24, address);
                 runtime::write_u64(address, base + 32, random.below(300));
+            } else if kind == 2 {
+                runtime::write_u32(address, base + 12, random.below(18) as u32 * 512);
+                runtime::write_u64(address, base + 16, block);
+                runtime::write_u64(address, base + 24, memory);
+                runtime::write_u64(address, base + 32, random.below(18) * 512);
+                runtime::write_u64(address, base + 40, random.below(18) * 512);
             }
             entry += 1;
         }
@@ -1053,6 +1068,9 @@ fn abuse_rings(random: &mut Random, channel: u64) -> bool {
         runtime::write_u32(address, 20, start.wrapping_add(random.below(9) as u32));
         ok = ok && matches!(runtime::ring_enter(handle, 0), Ok(count) if count <= 8);
         round += 1;
+    }
+    for handle in [block, memory] {
+        let _ = runtime::handle_close(handle);
     }
     let _ = runtime::memory_unmap(address);
     let _ = runtime::handle_close(handle);
@@ -1102,9 +1120,9 @@ fn run_abuse() -> ! {
     let mut round = 0u32;
     while round < 6_000 {
         // Exit is left out, and so are the calls that wait: read and the two waits.
-        let number = match random.below(24) {
+        let number = match random.below(26) {
             0 | 3 | 11 | 14 => 1,
-            value if value < 20 => value,
+            value if value < 22 => value,
             _ => random.next(),
         };
         let mut args = [0u64; 6];
@@ -1127,7 +1145,7 @@ fn run_abuse() -> ! {
         if number == 1 && first > 0 {
             let _ = runtime::handle_close(second);
         }
-        if first > 0 && matches!(number, 1 | 4 | 7 | 10) {
+        if first > 0 && matches!(number, 1 | 4 | 7 | 10 | 20) {
             if let Some(slot) = handles.get_mut(random.below(8) as usize) {
                 let _ = runtime::handle_close(*slot);
                 *slot = first as u64;
@@ -1482,4 +1500,185 @@ fn run_selftests() -> ! {
     all = all && pass;
 
     runtime::exit(if all { 0 } else { 1 })
+}
+
+fn find_partition(name: &[u8]) -> Option<(u64, abi::PartitionInfo)> {
+    let mut found = None;
+    for index in 0.. {
+        match runtime::partition_open(abi::initial_handle(0), index) {
+            Ok((handle, info)) if info.name() == name => found = Some((handle, info)),
+            Ok((handle, _)) => {
+                let _ = runtime::handle_close(handle);
+            }
+            Err(abi::ERR_NOT_FOUND) => return found,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn create_mapped(size: usize) -> Option<(u64, u64)> {
+    let handle = runtime::memory_create(size).ok()?;
+    Some((handle, runtime::memory_map(handle).ok()?))
+}
+
+/// Waits for `count` operations and checks that each of them moved `length` bytes.
+fn all_done(ring: &mut runtime::Ring, count: u64, length: u64) -> bool {
+    let mut seen = 0u64;
+    for _ in 0..count {
+        if !matches!(ring.enter(1), Ok(1..)) {
+            return false;
+        }
+        match ring.pop_completion() {
+            Some(done) if (done.status, done.length) == (0, length) => seen |= 1 << done.id,
+            _ => return false,
+        }
+    }
+    seen == (1 << count) - 1
+}
+
+fn only_status(ring: &mut runtime::Ring) -> i64 {
+    match ring.enter(1) {
+        Ok(1) => ring.pop_completion().map_or(1, |done| done.status),
+        _ => 1,
+    }
+}
+
+const DISK_PIECE: u64 = 16 * 1024;
+const DISK_PIECES: u64 = 8;
+
+/// Writes to a place of its own and reads it back, several requests at a time.
+fn write_and_read_disk(number: u64) -> Option<bool> {
+    let (block, info) = find_partition(b"selftest-write")?;
+    let (blocks, block_size) = runtime::block_size(block).ok()?;
+    if (blocks, block_size) != (info.blocks, u64::from(info.block_size)) {
+        return Some(false);
+    }
+    let (_, mut ring) = create_test_ring()?;
+    let size = DISK_PIECE * DISK_PIECES;
+    let (source, source_address) = create_mapped(size as usize)?;
+    let (target, target_address) = create_mapped(size as usize)?;
+    // The first half of the partition is for the kernel.
+    let start = blocks / 2 * block_size + number * size;
+    let mut ok = true;
+    for round in 1..=4u64 {
+        let pattern = |word: u64| (word * 8 + number) ^ (round << 32);
+        for word in 0..size / 8 {
+            runtime::write_u64(source_address, word as usize * 8, pattern(word));
+        }
+        for piece in 0..DISK_PIECES {
+            let at = piece * DISK_PIECE;
+            ok &= ring.push_block_write(piece, block, start + at, source, at as u32, DISK_PIECE);
+        }
+        ok = ok && all_done(&mut ring, DISK_PIECES, DISK_PIECE);
+        ok = ok && ring.push_block_flush(0, block) && all_done(&mut ring, 1, 0);
+        // The pieces arrive in the opposite order in memory.
+        for piece in 0..DISK_PIECES {
+            let at = piece * DISK_PIECE;
+            let offset = size - DISK_PIECE - at;
+            ok &= ring.push_block_read(piece, block, start + at, target, offset as u32, DISK_PIECE);
+        }
+        ok = ok && all_done(&mut ring, DISK_PIECES, DISK_PIECE);
+        for word in 0..size / 8 {
+            let piece = word * 8 / DISK_PIECE;
+            let offset = size - DISK_PIECE - piece * DISK_PIECE + word * 8 % DISK_PIECE;
+            ok &= runtime::read_u64(target_address, offset as usize) == pattern(word);
+        }
+    }
+    Some(ok)
+}
+
+/// One operation that takes several requests, from two disks with the same contents. The
+/// program gives up its handles before the disks have finished.
+fn read_much_from_disk() -> Option<bool> {
+    const SIZE: u64 = 5 * 512 * 1024;
+    let (_, mut ring) = create_test_ring()?;
+    let mut addresses = [0; 2];
+    for (id, name) in [b"selftest-read".as_slice(), b"selftest-locked"].into_iter().enumerate() {
+        let (block, _) = find_partition(name)?;
+        let (memory, address) = create_mapped(SIZE as usize)?;
+        if !ring.push_block_read(id as u64, block, 0, memory, 0, SIZE) || ring.enter(0).is_err() {
+            return Some(false);
+        }
+        runtime::handle_close(block).ok()?;
+        runtime::handle_close(memory).ok()?;
+        *addresses.get_mut(id)? = address;
+    }
+    let mut ok = all_done(&mut ring, 2, SIZE);
+    let [first, second] = addresses;
+    for word in 0..SIZE as usize / 8 {
+        ok &= runtime::read_u64(first, word * 8) == runtime::read_u64(second, word * 8);
+    }
+    // Both hold an archive that starts with this.
+    Some(ok && runtime::read_u64(first, 0).to_le_bytes().starts_with(b"070701"))
+}
+
+fn disk_refuses_what_it_should() -> Option<bool> {
+    let (block, info) = find_partition(b"selftest-write")?;
+    let (locked, _) = find_partition(b"selftest-locked")?;
+    let (ring_handle, mut ring) = create_test_ring()?;
+    let (memory, _) = create_mapped(8192)?;
+    let size = info.blocks * u64::from(info.block_size);
+    let mut ok = matches!(runtime::handle_rights(locked), Ok(rights) if rights & abi::RIGHT_WRITE == 0);
+    for (position, offset, length) in [
+        (0, 0, 0),
+        (0, 0, 100),
+        (100, 0, 512),
+        (0, 100, 512),
+        (0, 0, 8192 + 512),
+        (0, 8192, 512),
+        (size, 0, 512),
+        (size - 512, 0, 1024),
+        (u64::MAX - 511, 0, 1024),
+        (0, 0, u64::MAX - 511),
+    ] {
+        ok = ok && ring.push_block_read(0, block, position, memory, offset, length);
+        ok = ok && only_status(&mut ring) == abi::ERR_INVALID_ARGUMENT;
+        ok = ok && ring.push_block_write(0, block, position, memory, offset, length);
+        ok = ok && only_status(&mut ring) == abi::ERR_INVALID_ARGUMENT;
+    }
+    let read_only = runtime::handle_duplicate(memory, abi::RIGHT_READ).ok()?;
+    let write_only = runtime::handle_duplicate(block, abi::RIGHT_WRITE).ok()?;
+    ok = ok && ring.push_block_write(0, locked, 0, memory, 0, 512);
+    ok = ok && only_status(&mut ring) == abi::ERR_ACCESS_DENIED;
+    ok = ok && ring.push_block_flush(0, locked);
+    ok = ok && only_status(&mut ring) == abi::ERR_ACCESS_DENIED;
+    ok = ok && ring.push_block_read(0, block, 0, read_only, 0, 512);
+    ok = ok && only_status(&mut ring) == abi::ERR_ACCESS_DENIED;
+    ok = ok && ring.push_block_read(0, write_only, 0, memory, 0, 512);
+    ok = ok && only_status(&mut ring) == abi::ERR_ACCESS_DENIED;
+    ok = ok && ring.push_block_read(0, ring_handle, 0, memory, 0, 512);
+    ok = ok && only_status(&mut ring) == abi::ERR_BAD_HANDLE;
+    ok = ok && ring.push_block_read(0, block, 0, block, 0, 512);
+    ok = ok && only_status(&mut ring) == abi::ERR_BAD_HANDLE;
+    ok = ok && runtime::block_size(memory) == Err(abi::ERR_BAD_HANDLE);
+    ok = ok && runtime::partition_open(block, 0).err() == Some(abi::ERR_INVALID_ARGUMENT);
+    Some(ok)
+}
+
+/// Each of these programs has a number, so that they do not write to the same place.
+fn run_disk_user(number: u64) -> ! {
+    let checks = [
+        disk_refuses_what_it_should(),
+        write_and_read_disk(number),
+        read_much_from_disk(),
+    ];
+    let failed = checks.iter().position(|check| *check != Some(true));
+    runtime::exit(failed.map_or(0, |index| index as i64 + 1))
+}
+
+/// Ends while the disk still writes to its memory.
+fn run_exiting_disk_reader() -> ! {
+    let ready = (|| {
+        let (block, _) = find_partition(b"selftest-read")?;
+        let (_, mut ring) = create_test_ring()?;
+        let (memory, _) = create_mapped(1024 * 1024)?;
+        for id in 0..8 {
+            if !ring.push_block_read(id, block, id * 131072, memory, id as u32 * 131072, 131072) {
+                return None;
+            }
+        }
+        ring.enter(0).ok()
+    })();
+    runtime::exit(if ready.is_some() { 0 } else { 1 })
 }

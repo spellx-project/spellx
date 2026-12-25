@@ -22,6 +22,8 @@ pub const SYSCALL_MEMORY_UNMAP: u64 = 16;
 pub const SYSCALL_INITRAMFS_OPEN: u64 = 17;
 pub const SYSCALL_CLOCK_READ: u64 = 18;
 pub const SYSCALL_SLEEP_UNTIL: u64 = 19;
+pub const SYSCALL_PARTITION_OPEN: u64 = 20;
+pub const SYSCALL_BLOCK_SIZE: u64 = 21;
 
 pub const RIGHT_READ: u32 = 1 << 0;
 pub const RIGHT_WRITE: u32 = 1 << 1;
@@ -44,6 +46,7 @@ pub const ERR_NO_SPACE: i64 = -8;
 pub const ERR_UNSUPPORTED: i64 = -9;
 pub const ERR_NOT_FOUND: i64 = -10;
 pub const ERR_CANCELED: i64 = -11;
+pub const ERR_DEVICE: i64 = -12;
 
 pub const MAX_MESSAGE_BYTES: usize = 256;
 pub const MAX_MESSAGE_HANDLES: usize = 4;
@@ -89,6 +92,68 @@ pub const RING_OP_EVENT_WAIT: u32 = 4;
 pub const RING_OP_PROCESS_WAIT: u32 = 5;
 /// `buffer` holds the `id` of the operation to cancel.
 pub const RING_OP_CANCEL: u32 = 6;
+/// `channel` holds the block handle, `buffer` the memory handle, `flags` the offset in this
+/// memory, `reserved` the position on the disk and `length` the number of bytes.
+pub const RING_OP_BLOCK_READ: u32 = 7;
+/// Has the same fields as `RING_OP_BLOCK_READ`.
+pub const RING_OP_BLOCK_WRITE: u32 = 8;
+/// `channel` holds the block handle.
+pub const RING_OP_BLOCK_FLUSH: u32 = 9;
+
+pub const PARTITION_INFO_SIZE: usize = 160;
+const PARTITION_NAME_OFFSET: usize = 52;
+/// Enough for 36 characters of the partition table in UTF-8.
+pub const MAX_PARTITION_NAME: usize = PARTITION_INFO_SIZE - PARTITION_NAME_OFFSET;
+
+/// What `partition_open` tells about a partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartitionInfo {
+    pub blocks: u64,
+    pub block_size: u32,
+    pub disk: u32,
+    /// What the partition is for, a GUID in the order in which the table stores it.
+    pub kind: [u8; 16],
+    /// The GUID of this partition alone.
+    pub id: [u8; 16],
+    pub name_length: u32,
+    pub name: [u8; MAX_PARTITION_NAME],
+}
+
+impl PartitionInfo {
+    pub fn name(&self) -> &[u8] {
+        self.name.get(..self.name_length as usize).unwrap_or(&[])
+    }
+
+    pub fn to_bytes(&self) -> [u8; PARTITION_INFO_SIZE] {
+        let mut bytes = [0u8; PARTITION_INFO_SIZE];
+        write_u64(&mut bytes, 0, self.blocks);
+        write_u32(&mut bytes, 8, self.block_size);
+        write_u32(&mut bytes, 12, self.disk);
+        write_u32(&mut bytes, 48, self.name_length);
+        for (start, part) in [
+            (16, self.kind.as_slice()),
+            (32, &self.id),
+            (PARTITION_NAME_OFFSET, &self.name),
+        ] {
+            if let Some(slot) = bytes.get_mut(start..start + part.len()) {
+                slot.copy_from_slice(part);
+            }
+        }
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; PARTITION_INFO_SIZE]) -> Option<Self> {
+        Some(Self {
+            blocks: read_u64(bytes, 0)?,
+            block_size: read_u32(bytes, 8)?,
+            disk: read_u32(bytes, 12)?,
+            kind: bytes.get(16..32)?.try_into().ok()?,
+            id: bytes.get(32..48)?.try_into().ok()?,
+            name_length: read_u32(bytes, 48)?,
+            name: bytes.get(PARTITION_NAME_OFFSET..)?.try_into().ok()?,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingHeader {
@@ -388,6 +453,30 @@ mod tests {
             assert_eq!(ring_available_completions(&memory), None);
             assert_eq!(ring_free_completions(&memory), None);
         }
+    }
+
+    #[test]
+    fn partition_info_round_trips() {
+        let mut name = [0u8; MAX_PARTITION_NAME];
+        name[..6].copy_from_slice(b"system");
+        let info = PartitionInfo {
+            blocks: 1 << 40,
+            block_size: 4096,
+            disk: 3,
+            kind: [7; 16],
+            id: core::array::from_fn(|index| index as u8),
+            name_length: 6,
+            name,
+        };
+        let bytes = info.to_bytes();
+        assert_eq!(PartitionInfo::from_bytes(&bytes), Some(info));
+        assert_eq!(&bytes[48..58], b"\x06\0\0\0system");
+        assert_eq!(info.name(), b"system");
+        let wrong = PartitionInfo {
+            name_length: 109,
+            ..info
+        };
+        assert_eq!(wrong.name(), b"");
     }
 
     #[test]

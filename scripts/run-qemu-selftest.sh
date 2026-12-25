@@ -211,6 +211,7 @@ for expected in \
     "selftest: files image=selftest-files " \
     "selftest: files image=selftest-lz4 " \
     "started=true pass=true" \
+    "selftest: programs on disks pass=true" \
     "selftest: task stacks size=" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \
     "selftest: memory exhaustion pass=true" \

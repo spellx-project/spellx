@@ -11,10 +11,10 @@ use block::Disk;
 use framework::cpu;
 use framework::spin::SpinLock;
 use framework::task::{spawn, Priority};
-use storage::gpt::{self, Table, TableError};
+use storage::gpt::{self, Partition, Table, TableError};
 use storage::Range;
 
-use crate::{print_args, userland};
+use crate::{print_args, transfers, userland};
 
 #[cfg(feature = "selftest")]
 pub use selftest::{run as selftest, run_files as selftest_files};
@@ -23,8 +23,20 @@ pub use selftest::{run as selftest, run_files as selftest_files};
 /// missing until its table arrives.
 const SCAN_LIMIT: Duration = Duration::from_secs(5);
 
-/// The partitions of each disk, `None` for a disk without a table.
-static DISKS: SpinLock<Vec<Option<Table>>> = SpinLock::new(Vec::new());
+/// The number and the partitions of each disk, `None` for one without a table. It only
+/// grows, so the position of a partition never changes.
+static DISKS: SpinLock<Vec<(usize, Option<Table>)>> = SpinLock::new(Vec::new());
+
+/// The partition with this position among those of all disks, and the number of its disk.
+pub fn partition(index: usize) -> Option<(usize, Partition)> {
+    let disks = DISKS.lock();
+    let mut partitions = disks.iter().flat_map(|(number, table)| {
+        let partitions = table.iter().flat_map(|table| &table.partitions);
+        partitions.map(|partition| (*number, partition))
+    });
+    let (number, partition) = partitions.nth(index)?;
+    Some((number, partition.clone()))
+}
 
 /// Starts the drivers and reads the partition tables.
 pub fn start(disks: Vec<Disk>) {
@@ -47,6 +59,9 @@ pub fn start(disks: Vec<Disk>) {
         }
     }
     if count != 0 {
+        if let Err(error) = transfers::start() {
+            print_args(format_args!("programs may not reach the disks: {error}\n"));
+        }
         userland::run_until(SCAN_LIMIT, || scanned.load(Ordering::Acquire) == count);
     }
 }
@@ -78,7 +93,7 @@ async fn scan(number: usize, disk: Range) {
         )),
         Err(error) => print_args(format_args!("disk {number}: {size} MiB, {error}{access}\n")),
     }
-    DISKS.lock().push(table.ok());
+    DISKS.lock().push((number, table.ok()));
 }
 
 #[cfg(feature = "selftest")]
@@ -119,7 +134,8 @@ mod selftest {
 
     fn partition(name: &str) -> Option<Range> {
         let disks = DISKS.lock();
-        let mut partitions = disks.iter().flatten().flat_map(|table| &table.partitions);
+        let tables = disks.iter().filter_map(|(_, table)| table.as_ref());
+        let mut partitions = tables.flat_map(|table| &table.partitions);
         partitions
             .find(|partition| partition.name == name)
             .map(|partition| partition.range.clone())

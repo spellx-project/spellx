@@ -247,6 +247,30 @@ pub fn sleep_until(deadline: u64, slack: u64) -> Result<(), i64> {
     result(first).map(|_| ())
 }
 
+/// Opens the partition with this number among those of all disks. The numbers start at 0,
+/// and the first one without a partition fails with `ERR_NOT_FOUND`.
+pub fn partition_open(disks: u64, index: u64) -> Result<(u64, abi::PartitionInfo), i64> {
+    let mut bytes = [0u8; abi::PARTITION_INFO_SIZE];
+    let (first, _) = syscall_raw(
+        abi::SYSCALL_PARTITION_OPEN,
+        disks,
+        index,
+        bytes.as_mut_ptr() as u64,
+        0,
+        0,
+        0,
+    );
+    let handle = result(first)?;
+    let info = abi::PartitionInfo::from_bytes(&bytes).ok_or(abi::ERR_INVALID_ARGUMENT)?;
+    Ok((handle, info))
+}
+
+/// The number of blocks and the size of each in bytes.
+pub fn block_size(block: u64) -> Result<(u64, u64), i64> {
+    let (first, second) = syscall_raw(abi::SYSCALL_BLOCK_SIZE, block, 0, 0, 0, 0, 0);
+    Ok((result(first)?, second))
+}
+
 pub fn log_line(log_channel: u64, message: &[u8]) -> Result<usize, i64> {
     channel_write(log_channel, message, &[])
 }
@@ -335,6 +359,55 @@ impl Ring {
     /// `ERR_CANCELED` or with a result that came at the same moment.
     pub fn push_cancel(&mut self, id: u64, target: u64) -> bool {
         self.push_simple(id, abi::RING_OP_CANCEL, 0, target, 0)
+    }
+
+    /// Reads `length` bytes from `position` of a partition into a memory object. All
+    /// numbers are multiples of the block size.
+    pub fn push_block_read(
+        &mut self,
+        id: u64,
+        block: u64,
+        position: u64,
+        memory: u64,
+        offset: u32,
+        length: u64,
+    ) -> bool {
+        self.push_raw(abi::Submission {
+            id,
+            opcode: abi::RING_OP_BLOCK_READ,
+            flags: offset,
+            channel: block,
+            buffer: memory,
+            length,
+            reserved: position,
+        })
+    }
+
+    /// Writes from a memory object, with the numbers of [`Ring::push_block_read`]. The data
+    /// survives a power cut only after a flush.
+    pub fn push_block_write(
+        &mut self,
+        id: u64,
+        block: u64,
+        position: u64,
+        memory: u64,
+        offset: u32,
+        length: u64,
+    ) -> bool {
+        self.push_raw(abi::Submission {
+            id,
+            opcode: abi::RING_OP_BLOCK_WRITE,
+            flags: offset,
+            channel: block,
+            buffer: memory,
+            length,
+            reserved: position,
+        })
+    }
+
+    /// Makes every write that completed before durable.
+    pub fn push_block_flush(&mut self, id: u64, block: u64) -> bool {
+        self.push_simple(id, abi::RING_OP_BLOCK_FLUSH, block, 0, 0)
     }
 
     fn push_simple(&mut self, id: u64, opcode: u32, handle: u64, buffer: u64, length: u64) -> bool {

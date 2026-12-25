@@ -41,6 +41,7 @@ mod elf;
 #[cfg(feature = "selftest")]
 mod latency;
 mod tasks;
+mod transfers;
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 mod userland;
 
@@ -1248,6 +1249,11 @@ fn kmain(context: framework::BootContext) -> ! {
                             ));
                             passed &= report.pass;
                         }
+                        let programs = userland::run_disk_scenario(user_images::CHILD_IMAGE);
+                        print_args(format_args!(
+                            "selftest: programs on disks pass={programs}\n"
+                        ));
+                        passed &= programs;
                     }
                     None => print_args(format_args!("selftest: disks count=0\n")),
                 }

@@ -2,8 +2,8 @@
 
 # RFC 0006: Storage
 
-The DMA types, the kernel tasks, the block class, virtio-blk, ranges, the partition table
-and EROFS with LZ4 exist. Handles for programs, verification and the eMMC do not.
+The DMA types, the kernel tasks, the block class, virtio-blk, ranges, the partition table,
+EROFS with LZ4 and handles for programs exist. Verification and the eMMC do not.
 
 ## Summary
 
@@ -23,7 +23,9 @@ the disk.
 ## Breaking changes
 
 - Drivers can receive a DMA allocator together with their other resources.
-- The native ABI gains a handle type `Block` and two ring operations.
+- The native ABI gains the handle types `Disks` and `Block`, the system calls
+  `partition_open` and `block_size`, three ring operations and `ERR_DEVICE`.
+- `init` receives a further handle.
 
 Existing drivers, handles and system calls keep their behaviour.
 
@@ -127,16 +129,24 @@ range is an object with a first block, a length and rights. Accesses are checked
 against the range before they reach the driver, and a smaller range can be made
 from a larger one but never the reverse.
 
-A `Block` handle carries `READ`, `WRITE`, `DUPLICATE` and `TRANSFER`. `init`
-receives the handles of all partitions and passes on only what a service needs,
-for example read access to one of them. There is no way to name a disk without a
-handle.
+A `Block` handle stands for one range and carries `READ`, `WRITE`, `DUPLICATE` and
+`TRANSFER`. A phone has more partitions than a process has places for handles, so `init`
+does not get one for each. It receives a single `Disks` handle and opens partitions by
+their number with `partition_open`, which also tells the name, the type, the identifier
+and the size. A new handle never has more rights than the one for all disks. `init` passes
+on only what a service needs, for example read access to one partition. There is no way to
+name a disk without a handle.
 
-A process reads and writes with two new ring operations, `block_read` and
-`block_write`. They name a `Block` handle, a memory object, an offset in each and a
-length. Data goes straight into the memory object without a copy. The memory
-object stays allocated until the request has completed, even if the process ends
-first.
+A process uses a partition with three ring operations: `block_read`, `block_write` and
+`block_flush`. The first two name a `Block` handle, a memory object, an offset in each and a
+length. Data goes straight into the memory object without a copy, unless the device has too
+few address lines to reach it. The memory object stays allocated until the request has
+completed, even if the process has closed its handles or has ended. For the same reason, an
+operation of a disk cannot be cancelled: the device may use the memory until the end.
+
+An operation can be as long as the memory object, and the kernel splits it into requests. A
+fixed number of urgent tasks on every CPU works on these operations. One task for each would
+let a program use up the tasks of the kernel.
 
 The partition table is input from outside. The parser checks both checksums,
 rejects overlapping entries and entries beyond the end of the disk, and falls back

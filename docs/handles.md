@@ -64,6 +64,8 @@ Rights bits:
 | ChannelEndpoint | READ, WRITE, DUPLICATE, TRANSFER |
 | Event/Port | WAIT, SIGNAL, DUPLICATE, TRANSFER |
 | Initramfs | READ, DUPLICATE, TRANSFER |
+| Disks | READ, WRITE, DUPLICATE, TRANSFER |
+| Block | READ, WRITE, DUPLICATE, TRANSFER |
 
 A handle may hold a subset of its type's allowed rights. `handle_duplicate`
 with a requested mask that is not a subset fails with `ERR_ACCESS_DENIED`.
@@ -88,7 +90,9 @@ Rights are never added after creation.
 | `RING_SUBMIT_OFFSET` | 64 bytes |
 | `RING_COMPLETE_OFFSET` | 448 bytes |
 | `RING_SIZE` | 960 bytes |
-| `MAX_RING_PENDING` | 64 waiting ring reads per process |
+| `MAX_RING_PENDING` | 64 waiting ring operations per process |
+| `PARTITION_INFO_SIZE` | 160 bytes |
+| `MAX_PARTITION_NAME` | 108 bytes of UTF-8 |
 | `USER_STACK_TOP` | `0x0010_0000` |
 | `USER_STACK_PAGES` | 16 pages (64 KiB) |
 | `USER_MMAP_BASE` | `0x1000_0000` |
@@ -166,6 +170,8 @@ the second return register sets it to 0.
 | 17 | `initramfs_open` | `initramfs`, `path`, `length` | MemoryObject handle | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_BAD_POINTER`, `ERR_INVALID_ARGUMENT`, `ERR_NOT_FOUND`, `ERR_UNSUPPORTED`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
 | 18 | `clock_read` | none | the time in nanoseconds | none |
 | 19 | `sleep_until` | `deadline`, `slack` | 0 when the time has come | none |
+| 20 | `partition_open` | `disks`, `index`, `info` | Block handle | `ERR_BAD_HANDLE`, `ERR_INVALID_ARGUMENT`, `ERR_NOT_FOUND`, `ERR_BAD_POINTER`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
+| 21 | `block_size` | `block` | first: number of blocks, second: bytes in a block | `ERR_BAD_HANDLE` |
 
 Details:
 
@@ -229,6 +235,28 @@ Details:
   `slack` nanoseconds longer. The kernel serves deadlines that lie close together with one
   interrupt if their slack allows it. A deadline in the past ends the wait at once.
 
+- `partition_open` opens a partition by its number and writes a description of it to
+  `info`. The numbers of all disks together start at 0 without a gap, so a program finds every
+  partition by counting up to the first `ERR_NOT_FOUND`. The number of a partition stays the
+  same until the next start. After that it may differ, so remember the identifier instead.
+  The new handle has the rights of the `disks` handle, without WRITE if the disk is
+  read-only.
+
+The description of a partition:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | `blocks` |
+| 8 | 4 | `block_size` in bytes |
+| 12 | 4 | `disk`, the number of the disk |
+| 16 | 16 | `kind`, the GUID that says what the partition is for |
+| 32 | 16 | `id`, the GUID of this partition alone |
+| 48 | 4 | `name_length` in bytes |
+| 52 | 108 | `name` in UTF-8 |
+
+A GUID has the byte order of the partition table: the first three groups are
+little-endian.
+
 ## Ring ABI
 
 A ring is a 960-byte structure in user memory, created as a MemoryObject,
@@ -284,6 +312,9 @@ Defined opcodes:
 | 4 | `RING_OP_EVENT_WAIT` | Complete when it has taken a signal of the event in `channel`, which needs `RIGHT_WAIT` |
 | 5 | `RING_OP_PROCESS_WAIT` | Complete after the process in `channel` has ended, with the exit code in `length`. Needs `RIGHT_WAIT` |
 | 6 | `RING_OP_CANCEL` | End the waiting operation of this ring whose `id` is in `buffer` |
+| 7 | `RING_OP_BLOCK_READ` | Read from a partition into a memory object |
+| 8 | `RING_OP_BLOCK_WRITE` | Write from a memory object to a partition |
+| 9 | `RING_OP_BLOCK_FLUSH` | Make every write of the disk that has completed durable |
 
 For `RING_OP_CHANNEL_READ`, `channel` is the receiving endpoint handle,
 `buffer` points to the writable user buffer and `length` is its length;
@@ -300,6 +331,25 @@ handle array of that many 64-bit handles. Each handle must carry
 `RIGHT_TRANSFER`; successful writes move the handles out of the caller's table
 into the channel message. A write completion has `status = 0` and `length`
 bytes accepted, and carries no handles.
+
+For `RING_OP_BLOCK_READ` and `RING_OP_BLOCK_WRITE`, `channel` is the Block handle, `buffer`
+the handle of a MemoryObject, `flags` the offset in this object, `reserved` the position in
+the partition and `length` the number of bytes. All three numbers are multiples of the block
+size, and `length` is not zero. A read needs READ for the partition and WRITE for the memory
+object, and a write the reverse. On success, `length` holds the number of bytes. The memory
+object does not have to be mapped, and the program may close both handles before the
+operation has ended. The operations of a ring may reach the disk in any order.
+
+A completed write is visible to every later read, but it survives a power cut only after a
+`RING_OP_BLOCK_FLUSH`. That operation has the Block handle in `channel` and needs WRITE. It
+covers the writes that had completed when it was submitted, and those of all partitions of the
+disk. When a process ends, writes that it has submitted may still reach the disk.
+
+A disk operation cannot be cancelled, because the disk may use the memory until it has
+finished. A `RING_OP_CANCEL` for one completes with `ERR_UNSUPPORTED`. Numbers that are not
+multiples of the block size or lead outside the partition or the memory object complete with
+`ERR_INVALID_ARGUMENT`. When the disk reports an error or stops working, the operation
+completes with `ERR_DEVICE`, and the contents of the memory or of the blocks are undefined.
 
 A cancelled operation completes with `ERR_CANCELED`, or with its result when that arrives at
 the same moment, and the cancelling one completes with 0. When no such operation waits, the
@@ -381,7 +431,8 @@ The public ring ABI in `framework/src/user_abi.rs` provides `ring_init`,
 number of free completion slots or `None` for an invalid header. The userspace
 runtime wraps these in `Ring::new`, `Ring::init`, `Ring::push_read`,
 `Ring::push_wait_until`, `Ring::push_event_wait`, `Ring::push_process_wait`,
-`Ring::push_cancel`, `Ring::push_write` (setting `flags` to the handle count and `reserved` to the
+`Ring::push_cancel`, `Ring::push_block_read`, `Ring::push_block_write`,
+`Ring::push_block_flush`, `Ring::push_write` (setting `flags` to the handle count and `reserved` to the
 handle array address), `Ring::push_raw`, `Ring::enter` and
 `Ring::pop_completion`.
 
@@ -395,6 +446,7 @@ The kernel starts `/init` from the initramfs with these handles:
 | 1 | initramfs | READ | `initramfs_open` |
 | 2 | display channel | READ, WRITE, DUPLICATE, TRANSFER | `Display` |
 | 3 | input channel | READ, DUPLICATE, TRANSFER | `Input` |
+| 4 | all disks | READ, WRITE, DUPLICATE, TRANSFER | `partition_open` |
 
 `init` starts the console shell with duplicates of the log, display and input
 handles in slots 0, 1 and 2. It waits for the shell and starts it again after a
@@ -416,6 +468,7 @@ a process without these handles can reach neither.
 | -9 | `ERR_UNSUPPORTED` |
 | -10 | `ERR_NOT_FOUND` |
 | -11 | `ERR_CANCELED` |
+| -12 | `ERR_DEVICE` |
 | 0 | `EXIT_NORMAL` |
 | 254 | `EXIT_FAULT` |
 

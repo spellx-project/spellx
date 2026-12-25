@@ -21,10 +21,12 @@ use framework::timer::{self, Timer};
 use framework::trap::{self, TrapFrame, UserAction, UserEvent};
 use framework::user::{self, UserSpace};
 use framework::user_abi::*;
+use storage::Range;
 
 use crate::alarms::{self, Alarm, AlarmId};
 use crate::elf::{self, ElfError};
-use crate::tasks;
+use crate::transfers::{self, Action, Place, Transfer};
+use crate::{disks, tasks};
 
 const PROCESS_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const THREAD_ALLOWED_RIGHTS: u32 = RIGHT_WAIT | RIGHT_DUPLICATE | RIGHT_TRANSFER;
@@ -37,6 +39,7 @@ const MEMORY_ALLOWED_RIGHTS: u32 =
 const EVENT_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_SIGNAL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const EVENT_ALLOWED_RIGHTS: u32 = EVENT_DEFAULT_RIGHTS;
 const INITRAMFS_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+const BLOCK_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INITRAMFS_PATH: usize = 64;
 /// Reads that one process may leave waiting on its rings.
@@ -146,6 +149,7 @@ fn allowed_rights(kind: ObjectKind) -> u32 {
         ObjectKind::Channel => CHANNEL_DEFAULT_RIGHTS,
         ObjectKind::Event => EVENT_ALLOWED_RIGHTS,
         ObjectKind::Initramfs => INITRAMFS_ALLOWED_RIGHTS,
+        ObjectKind::Disks | ObjectKind::Block => BLOCK_ALLOWED_RIGHTS,
     }
 }
 
@@ -158,6 +162,9 @@ enum ObjectKind {
     Channel,
     Event,
     Initramfs,
+    /// The partitions of all disks.
+    Disks,
+    Block,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,7 +319,8 @@ struct ChannelEndpointObject {
 
 enum MemoryBacking {
     Static(&'static [u8]),
-    Frames(FrameSpan),
+    /// Shared with the disks that work on it.
+    Frames(Arc<FrameSpan>),
 }
 
 struct MemoryObject {
@@ -329,6 +337,20 @@ struct InitramfsObject {
     bytes: &'static [u8],
     refs: AtomicU32,
 }
+
+struct BlockObject {
+    range: Range,
+    refs: AtomicU32,
+}
+
+/// There is only one object of this kind, and it exists all the time.
+const DISKS: ObjectKey = ObjectKey {
+    kind: ObjectKind::Disks,
+    slot: SlabKey {
+        index: 0,
+        generation: 0,
+    },
+};
 
 #[derive(Clone, Copy)]
 struct MappedMemory {
@@ -429,6 +451,8 @@ enum RingOperation {
     Timer(Alarm),
     Event(ObjectKey),
     Exit(ObjectKey),
+    /// A disk works on it, and `finish_transfer` brings the result.
+    Transfer,
     /// Finished, but the ring has no room for the result. A message or a signal is taken
     /// already then, so the result must not be lost.
     Finished(Completion),
@@ -514,6 +538,7 @@ static MEMORIES: SpinLock<Slab<Arc<MemoryObject>>> = SpinLock::new(Slab::new());
 static CHANNELS: SpinLock<Slab<Arc<ChannelEndpointObject>>> = SpinLock::new(Slab::new());
 static EVENTS: SpinLock<Slab<Arc<EventObject>>> = SpinLock::new(Slab::new());
 static INITRAMFS: SpinLock<Slab<Arc<InitramfsObject>>> = SpinLock::new(Slab::new());
+static BLOCKS: SpinLock<Slab<Arc<BlockObject>>> = SpinLock::new(Slab::new());
 static LOG_PENDING: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
 static LOG_FLUSH: SpinLock<()> = SpinLock::new(());
 static INPUT_ENDPOINT: SpinLock<Option<ObjectKey>> = SpinLock::new(None);
@@ -615,6 +640,10 @@ fn get_initramfs(key: SlabKey) -> Option<Arc<InitramfsObject>> {
     INITRAMFS.lock().get(key).cloned()
 }
 
+fn get_block(key: SlabKey) -> Option<Arc<BlockObject>> {
+    BLOCKS.lock().get(key).cloned()
+}
+
 fn object_exists(key: ObjectKey) -> bool {
     match key.kind {
         ObjectKind::Process => PROCESSES.lock().contains(key.slot),
@@ -624,6 +653,8 @@ fn object_exists(key: ObjectKey) -> bool {
         ObjectKind::Channel => CHANNELS.lock().contains(key.slot),
         ObjectKind::Event => EVENTS.lock().contains(key.slot),
         ObjectKind::Initramfs => INITRAMFS.lock().contains(key.slot),
+        ObjectKind::Disks => true,
+        ObjectKind::Block => BLOCKS.lock().contains(key.slot),
     }
 }
 
@@ -654,7 +685,12 @@ fn add_ref(key: ObjectKey) {
                 object.refs.fetch_add(1, Ordering::AcqRel);
             }
         }
-        ObjectKind::Thread | ObjectKind::AddressSpace => {}
+        ObjectKind::Block => {
+            if let Some(object) = get_block(key.slot) {
+                object.refs.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        ObjectKind::Thread | ObjectKind::AddressSpace | ObjectKind::Disks => {}
     }
 }
 
@@ -716,7 +752,18 @@ fn release_ref(key: ObjectKey) {
                 }
             }
         }
-        ObjectKind::Thread | ObjectKind::AddressSpace => {}
+        ObjectKind::Block => {
+            if let Some(object) = get_block(key.slot) {
+                let Some(previous) = decrement(&object.refs) else {
+                    return;
+                };
+                if previous == 1 {
+                    let removed = BLOCKS.lock().remove(key.slot);
+                    drop(removed);
+                }
+            }
+        }
+        ObjectKind::Thread | ObjectKind::AddressSpace | ObjectKind::Disks => {}
     }
 }
 
@@ -1231,6 +1278,7 @@ fn try_ring_operation(process: &ProcessObject, pending: &RingPending) -> Option<
             Some(target) => exit_code(&target).map(|code| done(Ok(code as u64))),
             None => Some(done(Err(ERR_BAD_HANDLE))),
         },
+        RingOperation::Transfer => None,
         RingOperation::Finished(completion) => Some(completion),
     }
 }
@@ -1248,7 +1296,7 @@ fn ring_operation_ready(operation: &RingOperation) -> bool {
         RingOperation::Exit(target) => {
             get_process(target.slot).is_none_or(|target| exit_code(&target).is_some())
         }
-        RingOperation::Finished(_) => false,
+        RingOperation::Transfer | RingOperation::Finished(_) => false,
     }
 }
 
@@ -1288,6 +1336,11 @@ fn complete_ring_operations(process: &ProcessObject, wanted: impl Fn(&RingPendin
             let Some(entry) = entries.get_mut(index) else {
                 return;
             };
+            if let (None, RingOperation::Finished(arrived)) = (completion, entry.operation) {
+                // The disk has finished in the meantime.
+                completion = Some(arrived);
+                continue;
+            }
             match completion {
                 Some(completion) => entry.operation = RingOperation::Finished(completion),
                 None if entry.canceled => {
@@ -1345,6 +1398,28 @@ fn post_completion(process: &ProcessObject, ring: ObjectKey, completion: Complet
         let finished = RingOperation::Finished(completion);
         add_ring_operation(process, ring, completion.id, finished);
     }
+}
+
+/// Called with the number of bytes or an error when a disk has finished. The process may have
+/// ended before.
+pub fn finish_transfer(key: SlabKey, sequence: u64, result: Result<u64, i64>) {
+    let Some(process) = get_process(key) else {
+        return;
+    };
+    {
+        let mut state = process.state.lock();
+        let mut entries = state.ring_pending.iter_mut();
+        let Some(entry) = entries.find(|entry| entry.sequence == sequence) else {
+            return;
+        };
+        entry.operation = RingOperation::Finished(Completion {
+            id: entry.id,
+            status: result.err().unwrap_or(0),
+            length: result.unwrap_or(0),
+            ..Completion::EMPTY
+        });
+    }
+    complete_ring_operations(&process, |pending| pending.sequence == sequence);
 }
 
 /// Called when a deadline of this process has been reached.
@@ -1994,6 +2069,7 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
             | SYSCALL_EVENT_CREATE
             | SYSCALL_SPAWN
             | SYSCALL_INITRAMFS_OPEN
+            | SYSCALL_PARTITION_OPEN
     );
     if grows && framework::mm::frame::GLOBAL.stats().free < framework::mm::frame::KERNEL_RESERVE / 2
     {
@@ -2020,6 +2096,8 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
             DispatchOutcome::Return(SyscallReturn::ok(alarms::now_ns().cast_signed()))
         }
         SYSCALL_SLEEP_UNTIL => syscall_sleep_until(process_key, &process, frame, args),
+        SYSCALL_PARTITION_OPEN => syscall_partition_open(&process, args),
+        SYSCALL_BLOCK_SIZE => syscall_block_size(&process, args),
         _ => DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
     }
 }
@@ -2205,7 +2283,7 @@ fn syscall_memory_create(process: &ProcessObject, args: [usize; 6]) -> DispatchO
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
-        backing: SpinLock::new(MemoryBacking::Frames(span)),
+        backing: SpinLock::new(MemoryBacking::Frames(Arc::new(span))),
         refs: AtomicU32::new(1),
     })) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
@@ -2372,6 +2450,75 @@ fn syscall_initramfs_open(process: &ProcessObject, args: [usize; 6]) -> Dispatch
     }
 }
 
+fn syscall_partition_open(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
+    let handle = open_partition(process, args[0] as u64, args[1], args[2]);
+    DispatchOutcome::Return(match handle {
+        Ok(handle) => SyscallReturn::ok(handle as i64),
+        Err(error) => SyscallReturn::error(error),
+    })
+}
+
+/// The new handle has the rights of the one for all disks, as far as the partition allows.
+fn open_partition(
+    process: &ProcessObject,
+    disks: u64,
+    index: usize,
+    info: usize,
+) -> Result<u64, i64> {
+    let entry = lookup_handle(process, disks, 0)?;
+    if entry.object.kind != ObjectKind::Disks {
+        return Err(ERR_INVALID_ARGUMENT);
+    }
+    let (disk, partition) = disks::partition(index).ok_or(ERR_NOT_FOUND)?;
+    let mut name = [0; MAX_PARTITION_NAME];
+    let length = partition.name.len().min(name.len());
+    if let (Some(slot), Some(bytes)) = (
+        name.get_mut(..length),
+        partition.name.as_bytes().get(..length),
+    ) {
+        slot.copy_from_slice(bytes);
+    }
+    let description = PartitionInfo {
+        blocks: partition.range.blocks(),
+        block_size: partition.range.block_size(),
+        disk: disk as u32,
+        kind: partition.kind.0,
+        id: partition.id.0,
+        name_length: length as u32,
+        name,
+    };
+    copy_to_process(process, info, &description.to_bytes())?;
+    let mut rights = entry.rights;
+    if !partition.range.is_writable() {
+        rights &= !RIGHT_WRITE;
+    }
+    let object = BlockObject {
+        range: partition.range,
+        refs: AtomicU32::new(1),
+    };
+    let slot = BLOCKS.lock().insert(Arc::new(object));
+    let object = ObjectKey::new(ObjectKind::Block, slot.ok_or(ERR_NO_MEMORY)?);
+    insert_handle_for(process, object, rights, false).inspect_err(|_| release_ref(object))
+}
+
+fn syscall_block_size(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
+    DispatchOutcome::Return(match find_block(process, args[0] as u64, 0) {
+        Ok(range) => {
+            SyscallReturn::pair(range.blocks().cast_signed(), u64::from(range.block_size()))
+        }
+        Err(error) => SyscallReturn::error(error),
+    })
+}
+
+fn find_block(process: &ProcessObject, handle: u64, right: u32) -> Result<Range, i64> {
+    let object = lookup_handle(process, handle, right)?.object;
+    if object.kind != ObjectKind::Block {
+        return Err(ERR_BAD_HANDLE);
+    }
+    let block = get_block(object.slot).ok_or(ERR_BAD_HANDLE)?;
+    Ok(block.range.clone())
+}
+
 fn syscall_event_create(process: &ProcessObject) -> DispatchOutcome {
     let Some(slot) = EVENTS.lock().insert(Arc::new(EventObject {
         signaled: AtomicU32::new(0),
@@ -2530,6 +2677,7 @@ fn submit_ring_operation(
     ring: ObjectKey,
     submission: &Submission,
 ) {
+    let mut transfer = None;
     let operation = match submission.opcode {
         RING_OP_CHANNEL_WRITE => {
             let written = ring_write(process, submission);
@@ -2549,6 +2697,15 @@ fn submit_ring_operation(
                 ..Completion::EMPTY
             };
             return post_completion(process, ring, completion);
+        }
+        RING_OP_BLOCK_READ | RING_OP_BLOCK_WRITE | RING_OP_BLOCK_FLUSH => {
+            match prepare_transfer(process, submission) {
+                Ok((range, action)) => {
+                    transfer = Some((range, action));
+                    Ok(RingOperation::Transfer)
+                }
+                Err(error) => Err(error),
+            }
         }
         _ => ring_operation(process, submission),
     };
@@ -2573,7 +2730,69 @@ fn submit_ring_operation(
     if let RingOperation::Timer(alarm) = operation {
         alarms::set(alarm, key);
     }
+    if let Some((range, action)) = transfer {
+        transfers::add(Transfer {
+            range,
+            action,
+            process: key,
+            operation: pending.sequence,
+        });
+        return;
+    }
     complete_ring_operations(process, |own| own.sequence == pending.sequence);
+}
+
+/// Checks everything that can be known before the disk works on it.
+fn prepare_transfer(
+    process: &ProcessObject,
+    submission: &Submission,
+) -> Result<(Range, Action), i64> {
+    let (block_right, memory_right) = match submission.opcode {
+        RING_OP_BLOCK_READ => (RIGHT_READ, RIGHT_WRITE),
+        RING_OP_BLOCK_WRITE => (RIGHT_WRITE, RIGHT_READ),
+        _ => {
+            let range = find_block(process, submission.channel, RIGHT_WRITE)?;
+            return Ok((range, Action::Flush));
+        }
+    };
+    let range = find_block(process, submission.channel, block_right)?;
+    let memory = lookup_handle(process, submission.buffer, memory_right)?.object;
+    if memory.kind != ObjectKind::Memory {
+        return Err(ERR_BAD_HANDLE);
+    }
+    let memory = get_memory(memory.slot).ok_or(ERR_BAD_HANDLE)?;
+    let memory = match &*memory.backing.lock() {
+        MemoryBacking::Frames(span) => span.clone(),
+        MemoryBacking::Static(_) => return Err(ERR_INVALID_ARGUMENT),
+    };
+    let block_size = u64::from(range.block_size());
+    let (position, length) = (submission.reserved, submission.length);
+    let offset = submission.flags as usize;
+    let whole = [position, length, offset as u64]
+        .iter()
+        .all(|value| value.is_multiple_of(block_size));
+    let fits = |offset: u64, space: u64| {
+        let end = offset.checked_add(length);
+        end.is_some_and(|end| end <= space)
+    };
+    if !whole
+        || length == 0
+        || !fits(position, range.len())
+        || !fits(offset as u64, memory.len() as u64)
+    {
+        return Err(ERR_INVALID_ARGUMENT);
+    }
+    let place = Place {
+        start: position / block_size,
+        blocks: length / block_size,
+        memory,
+        offset,
+    };
+    Ok(if submission.opcode == RING_OP_BLOCK_READ {
+        (range, Action::Read(place))
+    } else {
+        (range, Action::Write(place))
+    })
 }
 
 /// Checks the arguments of an operation that may have to wait.
@@ -2629,6 +2848,10 @@ fn cancel_ring_operation(process: &ProcessObject, ring: ObjectKey, id: u64) -> R
                 && !matches!(pending.operation, RingOperation::Finished(_))
         });
         let pending = pending.ok_or(ERR_NOT_FOUND)?;
+        if matches!(pending.operation, RingOperation::Transfer) {
+            // The disk may use the memory until it has finished.
+            return Err(ERR_UNSUPPORTED);
+        }
         pending.canceled = true;
         if pending.busy {
             // The CPU that works on it sees the mark.
@@ -2772,8 +2995,13 @@ fn start_created_process(slot: SlabKey, process: &ProcessObject, placement: Opti
     place_runnable(cpu, slot, process);
 }
 
-fn spawn_kernel_process(image: &[u8], arg: u64, with_log: bool) -> Result<SlabKey, i64> {
-    let (space_key, _pid) = create_process_from_image(image, Vec::new(), arg, true)?;
+fn spawn_kernel_process(
+    image: &[u8],
+    handles: Vec<HandleEntry>,
+    arg: u64,
+    with_log: bool,
+) -> Result<SlabKey, i64> {
+    let (space_key, _pid) = create_process_from_image(image, handles, arg, true)?;
     let key = space_key.slot;
     let Some(process) = get_process(key) else {
         return Err(ERR_BAD_HANDLE);
@@ -3640,6 +3868,15 @@ pub fn warm_up() {
             }))
         })
         .collect::<Vec<_>>();
+    let block_keys = (0..4)
+        .filter_map(|_| {
+            let (_, partition) = disks::partition(0)?;
+            BLOCKS.lock().insert(Arc::new(BlockObject {
+                range: partition.range,
+                refs: AtomicU32::new(1),
+            }))
+        })
+        .collect::<Vec<_>>();
     for key in process_keys {
         let removed = PROCESSES.lock().remove(key);
         drop(removed);
@@ -3663,6 +3900,10 @@ pub fn warm_up() {
     }
     for key in initramfs_keys {
         let _ = INITRAMFS.lock().remove(key);
+    }
+    for key in block_keys {
+        let removed = BLOCKS.lock().remove(key);
+        drop(removed);
     }
 }
 
@@ -3706,6 +3947,7 @@ fn start_init_image(
         create_initramfs_handle(&process, archive_bytes)?;
         create_display_channel(&process)?;
         create_input_channel(&process)?;
+        insert_handle_for(&process, DISKS, BLOCK_ALLOWED_RIGHTS, false)?;
         Ok(())
     })();
     if let Err(error) = setup {
@@ -4138,7 +4380,7 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
         return report;
     };
     let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
-        backing: SpinLock::new(MemoryBacking::Frames(span)),
+        backing: SpinLock::new(MemoryBacking::Frames(Arc::new(span))),
         refs: AtomicU32::new(2),
     })) else {
         return report;
@@ -4232,6 +4474,42 @@ pub fn run_exit_during_reads_scenario(child_image: &'static [u8]) -> bool {
     passed && EVENTS.lock().len() == events
 }
 
+/// Programs on every CPU that use the disks at the same time, some of which end while a disk
+/// still writes to their memory. Nothing of them may stay behind.
+#[cfg(feature = "selftest")]
+pub fn run_disk_scenario(child_image: &'static [u8]) -> bool {
+    let boot = cpu::current_id();
+    let before = (MEMORIES.lock().len(), BLOCKS.lock().len());
+    let free = framework::mm::frame::GLOBAL.stats().free;
+    let count = cpu::count().min(8);
+    let mut keys = Vec::new();
+    for index in 0..2 * count {
+        let test = if index < count { 21 + index as u64 } else { 29 };
+        let handle = HandleEntry {
+            object: DISKS,
+            rights: BLOCK_ALLOWED_RIGHTS,
+        };
+        let Ok((key, _)) = create_process_from_image(child_image, alloc::vec![handle], test, true)
+        else {
+            continue;
+        };
+        if let Some(process) = get_process(key.slot) {
+            start_created_process(key.slot, &process, Some(index % count));
+        }
+        keys.push(key.slot);
+    }
+    let mut pass = keys.len() == 2 * count;
+    for key in keys {
+        let _ = wait_for_process_key(boot, key);
+        pass &= get_process(key).is_some_and(|process| exit_code(&process) == Some(EXIT_NORMAL));
+    }
+    reap_pinned();
+    pass && (MEMORIES.lock().len(), BLOCKS.lock().len()) == before
+        && run_until(Duration::from_secs(10), transfers::all_ended)
+        // The heap may have grown, but by less than the memory of a single program.
+        && framework::mm::frame::GLOBAL.stats().free + 128 > free
+}
+
 /// Two programs on every CPU that sleep all the time, and one that waits in a ring for the
 /// end of another.
 pub fn run_timer_scenario(child_image: &'static [u8]) -> bool {
@@ -4321,7 +4599,12 @@ fn time_pair(child_image: &'static [u8], programs: [(u64, usize); 2]) -> Option<
 
 /// Runs a program that calls the kernel with bad and random arguments.
 pub fn run_abuse_scenario(child_image: &'static [u8]) -> bool {
-    let Ok(slot) = spawn_kernel_process(child_image, 12, true) else {
+    // Not to write, because nobody knows where.
+    let disks = HandleEntry {
+        object: DISKS,
+        rights: BLOCK_ALLOWED_RIGHTS & !RIGHT_WRITE,
+    };
+    let Ok(slot) = spawn_kernel_process(child_image, alloc::vec![disks], 12, true) else {
         return false;
     };
     let _ = wait_for_process_key(cpu::current_id(), slot);
@@ -4337,7 +4620,7 @@ pub fn run_abuse_scenario(child_image: &'static [u8]) -> bool {
 /// Runs a program that takes all memory the kernel is willing to give.
 #[cfg(feature = "selftest")]
 pub fn run_exhaust_scenario(child_image: &'static [u8]) -> bool {
-    let Ok(slot) = spawn_kernel_process(child_image, 13, true) else {
+    let Ok(slot) = spawn_kernel_process(child_image, Vec::new(), 13, true) else {
         return false;
     };
     let _ = wait_for_process_key(cpu::current_id(), slot);
@@ -4407,7 +4690,7 @@ fn load_damaged_programs(image: &'static [u8]) -> bool {
 }
 
 pub fn run_selftest_child(child_image: &[u8]) -> bool {
-    let child_slot = match spawn_kernel_process(child_image, 2, true) {
+    let child_slot = match spawn_kernel_process(child_image, Vec::new(), 2, true) {
         Ok(slot) => slot,
         Err(_) => return false,
     };
@@ -4422,7 +4705,7 @@ pub fn run_selftest_child(child_image: &[u8]) -> bool {
 }
 
 pub fn run_fault_child(child_image: &'static [u8]) -> bool {
-    let child_slot = match spawn_kernel_process(child_image, 1, false) {
+    let child_slot = match spawn_kernel_process(child_image, Vec::new(), 1, false) {
         Ok(slot) => slot,
         Err(_) => return false,
     };

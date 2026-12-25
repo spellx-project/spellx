@@ -157,12 +157,15 @@ creation of a process.
 
 ### Memory for devices
 
-A driver that uses DMA gets an allocator with its resources. Two types keep the memory
+A driver that uses DMA gets an allocator with its resources. Three types keep the memory
 of a device apart from the rest of the kernel:
 
 - A `DmaBuffer` carries data. The CPU owns it and can read and write it, or the device
   owns it and only its address is available. The change between the two does the cache
   maintenance, if the device does not see the data cache.
+- A `ProgramBuffer` is a part of a memory object. The device fills or reads it without a
+  copy. The kernel gets no reference to its contents, because programs may change them at
+  any time.
 - A `SharedArea` holds descriptor rings that both sides use at the same time. It is
   accessed one value at a time and is mapped uncached for such a device.
 
@@ -372,8 +375,11 @@ chunks, or compressed with LZ4. An image is input from outside, so a damaged one
 error or in wrong contents, but never in an access outside the image. There is no cache
 yet: every request reads the disk.
 
-Programs cannot use disks yet, and the kernel does not start from one. RFC 0006 describes
-the plan.
+A program with a handle for a partition reads and writes it through its ring, straight into
+its memory objects. `init` gets a handle for all disks and decides who else may use which
+partition. [Handles, channels and user mode](handles.md) describes the operations.
+
+The kernel does not start from a disk yet. RFC 0006 describes the plan.
 
 ## User programs
 
@@ -420,9 +426,9 @@ that breaks users needs an RFC in `docs/rfc/`, and its commit names the number.
 
 ## What is missing
 
-Writable file systems, disks for programs, networking, USB, PCI, GPU drivers, clocks, regulators and other power
-management, demand paging, several threads per process, priorities and an energy model
-for the scheduler, and running Linux programs.
+Writable file systems, networking, USB, PCI, GPU drivers, clocks, regulators and other
+power management, demand paging, several threads per process, priorities and an energy
+model for the scheduler, and running Linux programs.
 
 On the Galaxy A30s, an earlier kernel passed its selftests on all eight cores and ran
 the console shell. The initramfs, the display service and the input service have not

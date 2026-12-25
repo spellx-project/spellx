@@ -24,7 +24,7 @@ source "$repo_root/scripts/selftest-lib.sh"
 
 cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" \
     --package spellx-kernel --target aarch64-unknown-none --bin spellx \
-    --features spellx-kernel/qemu-virt-aarch64,spellx-kernel/selftest,spellx-kernel/selftest-light-load
+    --features spellx-kernel/qemu-virt-aarch64-gic-v2,spellx-kernel/selftest,spellx-kernel/selftest-light-load
 
 kernel="$repo_root/target/aarch64-unknown-none/debug/spellx"
 initrd="$repo_root/target/aarch64-unknown-none/debug/initramfs.cpio"
@@ -36,7 +36,7 @@ mkdir -p "$repo_root/target"
 make_disks qemu-a30s-topology "$initrd"
 
 "$repo_root/scripts/raw-kernel-image.sh" "$kernel" "$raw"
-"$qemu_bin" -machine virt,gic-version=3,dumpdtb="$dtb" -cpu cortex-a53 -m 256M \
+"$qemu_bin" -machine virt,gic-version=2,dumpdtb="$dtb" -cpu cortex-a53 -m 256M \
     -smp 8,clusters=2,cores=4,threads=1 -display none -monitor none >/dev/null 2>&1
 dtc -I dtb -O dts -o "$dts" "$dtb" 2>/dev/null
 python3 - "$dts" <<'PY'
@@ -57,7 +57,7 @@ dtc -I dts -O dtb -o "$dtb" "$dts" 2>/dev/null
 echo "$("$qemu_bin" --version | sed -n '1p')"
 
 QEMU_TIMEOUT="${QEMU_TIMEOUT:-90}" run_until_verdict "$log" "$qemu_bin" \
-    -machine virt,gic-version=3 \
+    -machine virt,gic-version=2 \
     -cpu cortex-a53 \
     -m 256M \
     -smp 8,clusters=2,cores=4,threads=1 \

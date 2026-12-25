@@ -31,6 +31,8 @@ s3c2410-wdt = { package = "s3c2410-wdt", path = "../drivers/watchdog/s3c2410", o
 [features]
 default = []
 qemu-virt-aarch64 = ["driver-pl011", "driver-gic-v3", "driver-virtio-blk"]
+# The same machine with the interrupt controller of older chips.
+qemu-virt-aarch64-gic-v2 = ["driver-pl011", "driver-gic-v2", "driver-virtio-blk"]
 qemu-virt-riscv64 = ["driver-ns16550", "driver-plic", "driver-virtio-blk"]
 galaxy-a30s = ["driver-gic-v2", "driver-s3c2410", "console-shell"]
 driver-pl011 = ["dep:pl011"]

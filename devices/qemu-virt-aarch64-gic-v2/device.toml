@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+name = "qemu-virt-aarch64-gic-v2"
+architecture = "aarch64"
+devicetree = "devicetree.dts"
+disabled_drivers = []
+
+[overrides]
+
+[required]
+console = "/pl011@9000000"

@@ -495,18 +495,29 @@ struct Driver {
 fn select_board(target_arch: &str) -> Result<(&'static str, &'static str), io::Error> {
     match target_arch {
         "aarch64" => {
-            let qemu = env::var_os("CARGO_FEATURE_QEMU_VIRT_AARCH64").is_some();
-            let a30s = env::var_os("CARGO_FEATURE_GALAXY_A30S").is_some();
-            match (qemu, a30s) {
-                (true, false) => Ok(("qemu-virt-aarch64", "aarch64")),
-                (false, true) => Ok(("galaxy-a30s", "aarch64")),
-                (false, false) => Err(io::Error::new(
+            let boards = [
+                ("qemu-virt-aarch64", "CARGO_FEATURE_QEMU_VIRT_AARCH64"),
+                (
+                    "qemu-virt-aarch64-gic-v2",
+                    "CARGO_FEATURE_QEMU_VIRT_AARCH64_GIC_V2",
+                ),
+                ("galaxy-a30s", "CARGO_FEATURE_GALAXY_A30S"),
+            ];
+            let names = boards.map(|(name, _)| name).join(", ");
+            let mut chosen = boards
+                .iter()
+                .filter(|(_, feature)| env::var_os(feature).is_some());
+            match (chosen.next(), chosen.next()) {
+                (Some((name, _)), None) => Ok((name, "aarch64")),
+                (None, _) => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "board feature is not enabled for aarch64: build with --features qemu-virt-aarch64 or --features galaxy-a30s",
+                    format!(
+                        "no board is enabled for aarch64: build with --features and one of {names}"
+                    ),
                 )),
-                (true, true) => Err(io::Error::new(
+                (Some(_), Some(_)) => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "multiple aarch64 board features are enabled: choose one of qemu-virt-aarch64 or galaxy-a30s",
+                    format!("several aarch64 boards are enabled: choose one of {names}"),
                 )),
             }
         }
@@ -559,7 +570,7 @@ fn select_kernel_phys_base(
     }
     let base = match declared {
         Some(value) => value,
-        None if board_name == "qemu-virt-aarch64" => 0x4000_0000,
+        None if board_name.starts_with("qemu-virt-aarch64") => 0x4000_0000,
         None => {
             return Err(invalid_data(format!(
                 "device.toml for {board_name} is missing kernel_load_address"

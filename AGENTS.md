@@ -28,7 +28,7 @@ These rules apply to automated agents and human contributors working in this rep
 - Drivers are safe and asynchronous: methods return futures with `Result` errors. Do not use `panic!`, `unwrap`, `expect` or slice indexing; return an error instead.
 - Hardware access goes through the framework's safe abstractions (`MmioRegion`, `Irq`), never through raw pointers or inline assembly.
 - Driver bindings use `[[match]]` entries in `driver.toml`, either a devicetree `compatible` string or bus IDs (`bus`, `vendor`, `product`, `class`). Driver quirks use `[[quirks]]` entries with `name`, `documentation`, `test` and exactly one selector, `ids` or `family`. Metadata validation lives in `tools/metadata`.
-- Kernel driver crates are optional and selected by board features `qemu-virt-aarch64`, `qemu-virt-riscv64` and `galaxy-a30s`. Pass the matching board feature to build and clippy commands.
+- Kernel driver crates are optional and selected by board features `qemu-virt-aarch64`, `qemu-virt-aarch64-gic-v2`, `qemu-virt-riscv64` and `galaxy-a30s`. Pass the matching board feature to build and clippy commands.
 - Internal interfaces and the IDL are unstable before 1.0. A breaking change needs a short RFC in `docs/rfc/` using `docs/rfc/0000-template.md`, and the commit message must mark the RFC number.
 - List any new dependency in the commit message and explain why it is needed.
 

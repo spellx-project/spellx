@@ -75,6 +75,8 @@ jobs:
           - target: aarch64-unknown-none
             features: qemu-virt-aarch64
           - target: aarch64-unknown-none
+            features: qemu-virt-aarch64-gic-v2
+          - target: aarch64-unknown-none
             features: galaxy-a30s
           - target: riscv64gc-unknown-none-elf
             features: qemu-virt-riscv64
@@ -249,6 +251,8 @@ jobs:
       # Optimised, so that the latency lines are worth comparing.
       - run: SELFTEST_PROFILE=release scripts/run-qemu-selftest.sh aarch64
       - run: SELFTEST_MEMORY=6G scripts/run-qemu-selftest.sh aarch64
+      # The interrupt controller of the Galaxy A30s.
+      - run: SELFTEST_GIC=2 scripts/run-qemu-selftest.sh aarch64
       - run: scripts/run-qemu-selftest-wx.sh aarch64
       - run: scripts/run-qemu-console.sh aarch64
       - run: scripts/run-qemu-a30s-topology.sh

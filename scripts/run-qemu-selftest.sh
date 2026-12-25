@@ -16,8 +16,11 @@ case "$arch" in
     aarch64)
         target="aarch64-unknown-none"
         features="qemu-virt-aarch64"
+        if [[ "${SELFTEST_GIC:-3}" == 2 ]]; then
+            features="qemu-virt-aarch64-gic-v2"
+        fi
         qemu_bin="qemu-system-aarch64"
-        qemu_args=(-machine virt,gic-version=3 -cpu "${SELFTEST_CPU:-cortex-a53}")
+        qemu_args=(-machine "virt,gic-version=${SELFTEST_GIC:-3}" -cpu "${SELFTEST_CPU:-cortex-a53}")
         ;;
     riscv64)
         target="riscv64gc-unknown-none-elf"

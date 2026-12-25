@@ -10,20 +10,18 @@ use crate::spin::SpinLock;
 
 pub const FRAME_SIZE: usize = 4096;
 const MAX_REGIONS: usize = 32;
-const MAX_FRAMES: usize = 1_048_576;
-const BITMAP_WORDS: usize = MAX_FRAMES / 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameError {
     TooManyRegions,
-    TooManyFrames,
+    SmallTable,
 }
 
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::TooManyRegions => "too many memory regions",
-            Self::TooManyFrames => "memory map exceeds frame bitmap capacity",
+            Self::SmallTable => "no room for the table of memory frames",
         })
     }
 }
@@ -60,6 +58,44 @@ impl Region {
     };
 }
 
+/// Two bits for each frame, in memory that the allocator manages itself: whether it is in
+/// use, and whether it stays so for good.
+struct Table {
+    words: *mut u64,
+    /// Words for each of the two.
+    len: usize,
+}
+
+// SAFETY: the table owns its words.
+unsafe impl Send for Table {}
+
+impl Table {
+    const EMPTY: Self = Self {
+        words: core::ptr::dangling_mut(),
+        len: 0,
+    };
+
+    fn used(&self) -> &[u64] {
+        // SAFETY: the table owns twice `len` words, and `self` is borrowed.
+        unsafe { core::slice::from_raw_parts(self.words, self.len) }
+    }
+
+    fn used_mut(&mut self) -> &mut [u64] {
+        // SAFETY: as above, borrowed mutably.
+        unsafe { core::slice::from_raw_parts_mut(self.words, self.len) }
+    }
+
+    fn reserved(&self) -> &[u64] {
+        // SAFETY: the second half of the words, and `self` is borrowed.
+        unsafe { core::slice::from_raw_parts(self.words.add(self.len), self.len) }
+    }
+
+    fn reserved_mut(&mut self) -> &mut [u64] {
+        // SAFETY: as above, borrowed mutably.
+        unsafe { core::slice::from_raw_parts_mut(self.words.add(self.len), self.len) }
+    }
+}
+
 struct FrameState {
     regions: [Region; MAX_REGIONS],
     region_count: usize,
@@ -69,15 +105,11 @@ struct FrameState {
     used_frames: usize,
     /// Every frame with a lower index is in use.
     first_free: usize,
-    used: [u64; BITMAP_WORDS],
-    reserved: [u64; BITMAP_WORDS],
+    table: Table,
     initialized: bool,
 }
 
 impl FrameState {
-    // The static initializer creates this state in const context; the host
-    // tests create one allocator per test on the test thread stack.
-    #[allow(clippy::large_unopt_stack_frames)]
     const fn new() -> Self {
         Self {
             regions: [Region::EMPTY; MAX_REGIONS],
@@ -86,14 +118,13 @@ impl FrameState {
             reserved_frames: 0,
             used_frames: 0,
             first_free: 0,
-            used: [0; BITMAP_WORDS],
-            reserved: [0; BITMAP_WORDS],
+            table: Table::EMPTY,
             initialized: false,
         }
     }
 
     fn take(&mut self, index: usize) {
-        if set_bit(&mut self.used, index) {
+        if set_bit(self.table.used_mut(), index) {
             self.used_frames += 1;
         }
         if index == self.first_free {
@@ -102,7 +133,7 @@ impl FrameState {
     }
 
     fn give_back(&mut self, index: usize) {
-        if clear_bit(&mut self.used, index) {
+        if clear_bit(self.table.used_mut(), index) {
             self.used_frames -= 1;
         }
         self.first_free = self.first_free.min(index);
@@ -128,9 +159,6 @@ pub struct FrameAllocator {
 pub static GLOBAL: FrameAllocator = FrameAllocator::new();
 
 impl FrameAllocator {
-    // The static initializer creates the allocator in const context; the host
-    // tests create one allocator per test on the test thread stack.
-    #[allow(clippy::large_unopt_stack_frames)]
     pub const fn new() -> Self {
         Self {
             state: SpinLock::new(FrameState::new()),
@@ -141,16 +169,26 @@ impl FrameAllocator {
     /// Initialises the allocator from the firmware memory map and the ranges
     /// that must never be handed out. Regions may arrive unsorted or
     /// overlapping and are normalised before use.
+    ///
+    /// `table` needs as many words as [`table_words`] says. If it lies in that memory, it
+    /// has to be one of the reserved ranges.
     pub fn init(
         &self,
         memory: &[MemoryRegion],
         reserved: &[MemoryRegion],
+        table: &'static mut [u64],
     ) -> Result<FrameStats, FrameError> {
         let (regions, region_count, total_frames) = normalize_memory(memory)?;
+        if table.len() < words_for(total_frames) {
+            return Err(FrameError::SmallTable);
+        }
+        table.fill(0);
 
         let mut state = self.state.lock();
-        state.used = [0; BITMAP_WORDS];
-        state.reserved = [0; BITMAP_WORDS];
+        state.table = Table {
+            len: table.len() / 2,
+            words: table.as_mut_ptr(),
+        };
         state.regions = regions;
         state.region_count = region_count;
         state.total_frames = total_frames;
@@ -188,7 +226,7 @@ impl FrameAllocator {
                     if index >= first_index.saturating_add(mem_frames) {
                         break;
                     }
-                    if set_bit(&mut state.reserved, index) {
+                    if set_bit(state.table.reserved_mut(), index) {
                         state.reserved_frames += 1;
                     }
                     state.take(index);
@@ -207,7 +245,23 @@ impl FrameAllocator {
         stats_from_state(&state)
     }
 
-    pub fn set_direct_map_base(&self, base: usize) {
+    /// Initialises the allocator of a test with a table outside its memory.
+    #[cfg(not(target_os = "none"))]
+    pub fn init_with_heap(
+        &self,
+        memory: &[MemoryRegion],
+        reserved: &[MemoryRegion],
+    ) -> Result<FrameStats, FrameError> {
+        let words = table_words(memory)?;
+        self.init(memory, reserved, alloc::vec![0; words].leak())
+    }
+
+    /// From now on, all memory appears at `base` more than its physical address. Until
+    /// then it is at that address itself.
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn set_direct_map_base(&self, base: usize) {
+        let mut state = self.state.lock();
+        state.table.words = state.table.words.wrapping_byte_add(base);
         self.direct_map_base.store(base, Ordering::Release);
     }
 
@@ -260,7 +314,7 @@ impl FrameAllocator {
     /// own every frame in the range; addresses that are unaligned, reserved,
     /// out of range, or not currently allocated are rejected.
     pub(crate) fn free_range(&self, base_addr: usize, count: usize) -> bool {
-        if count == 0 || count > MAX_FRAMES || !base_addr.is_multiple_of(FRAME_SIZE) {
+        if count == 0 || !base_addr.is_multiple_of(FRAME_SIZE) {
             return false;
         }
         let mut state = self.state.lock();
@@ -298,7 +352,7 @@ impl FrameAllocator {
             None => return false,
         };
         for index in first..last {
-            if !test_bit(&state.used, index) || test_bit(&state.reserved, index) {
+            if !test_bit(state.table.used(), index) || test_bit(state.table.reserved(), index) {
                 return false;
             }
         }
@@ -618,6 +672,42 @@ impl Drop for FrameSpan {
     }
 }
 
+fn words_for(frames: usize) -> usize {
+    frames.div_ceil(64) * 2
+}
+
+/// The length of the table that [`FrameAllocator::init`] needs for this memory.
+pub fn table_words(memory: &[MemoryRegion]) -> Result<usize, FrameError> {
+    normalize_memory(memory).map(|(_, _, frames)| words_for(frames))
+}
+
+/// The lowest free place in the memory for this many bytes, in whole frames.
+pub fn find_place(
+    memory: &[MemoryRegion],
+    reserved: &[MemoryRegion],
+    len: usize,
+) -> Option<MemoryRegion> {
+    let (regions, region_count, _) = normalize_memory(memory).ok()?;
+    let len = align_up(len)?;
+    for region in regions.iter().take(region_count) {
+        let region_end = region.base.checked_add(region.frames * FRAME_SIZE)?;
+        // Without a direct map, address 0 would be a null pointer.
+        let mut start = region.base.max(FRAME_SIZE);
+        while let Some(end) = start.checked_add(len).filter(|end| *end <= region_end) {
+            let next = reserved
+                .iter()
+                .filter(|range| range.len != 0 && align_down(range.base) < end)
+                .map(|range| align_up_saturating(range.base, range.len))
+                .find(|range_end| *range_end > start);
+            match next {
+                Some(next) => start = next,
+                None => return Some(MemoryRegion { base: start, len }),
+            }
+        }
+    }
+    None
+}
+
 fn normalize_memory(
     memory: &[MemoryRegion],
 ) -> Result<([Region; MAX_REGIONS], usize, usize), FrameError> {
@@ -700,8 +790,8 @@ fn normalize_memory(
             continue;
         }
         let total = match total_frames.checked_add(frames) {
-            Some(total) if total <= MAX_FRAMES => total,
-            _ => return Err(FrameError::TooManyFrames),
+            Some(total) => total,
+            None => return Err(FrameError::SmallTable),
         };
         if let Some(slot) = regions.get_mut(region_count) {
             *slot = Region {
@@ -718,6 +808,7 @@ fn normalize_memory(
 }
 
 fn find_free_run(state: &FrameState, count: usize, limit: usize) -> Option<usize> {
+    let used = state.table.used();
     for region in state.regions.iter().take(state.region_count) {
         // Frames of the region that end below the limit.
         let frames = region
@@ -731,13 +822,13 @@ fn find_free_run(state: &FrameState, count: usize, limit: usize) -> Option<usize
         let mut run_len = 0usize;
         while index < end {
             // A word of 64 used frames is common and need not be looked at bit by bit.
-            if index.is_multiple_of(64) && state.used.get(index / 64) == Some(&u64::MAX) {
+            if index.is_multiple_of(64) && used.get(index / 64) == Some(&u64::MAX) {
                 run_len = 0;
                 index += 64;
                 continue;
             }
             index += 1;
-            if test_bit(&state.used, index - 1) {
+            if test_bit(used, index - 1) {
                 run_len = 0;
             } else {
                 run_len += 1;
@@ -868,7 +959,7 @@ mod tests {
         ];
         let allocator = FrameAllocator::new();
         let stats = allocator
-            .init(&memory, &[])
+            .init_with_heap(&memory, &[])
             .expect("init accepts merged map");
         assert_eq!(
             stats,
@@ -905,7 +996,7 @@ mod tests {
             },
         ];
         let allocator = FrameAllocator::new();
-        let stats = allocator.init(&memory, &reserved).expect("init");
+        let stats = allocator.init_with_heap(&memory, &reserved).expect("init");
         // The unaligned region trims to base+0x1000..base+0x5000, four
         // complete frames. The overlapping reserved entries exclude the
         // first two frames and count each only once.
@@ -938,7 +1029,9 @@ mod tests {
         let buffer = Buffer::new(8);
         let region = buffer.region();
         let allocator = FrameAllocator::new();
-        allocator.init(&[region], &[]).expect("valid memory");
+        allocator
+            .init_with_heap(&[region], &[])
+            .expect("valid memory");
         let base = align_up(region.base).expect("aligned base");
         let limit = base + 3 * FRAME_SIZE;
         assert!(allocator.allocate_contiguous_below(4, limit).is_none());
@@ -956,7 +1049,7 @@ mod tests {
         let buffer = Buffer::new(4);
         let allocator = FrameAllocator::new();
         let stats = allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         assert_eq!(stats.total, 4);
         assert_eq!(stats.free, 4);
@@ -984,7 +1077,7 @@ mod tests {
         let buffer = Buffer::new(2);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         let mut frame = allocator.allocate().expect("frame");
         let addr = frame.addr();
@@ -1005,7 +1098,7 @@ mod tests {
         let buffer = Buffer::new(8);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
 
         let range = allocator.allocate_contiguous(3).expect("range");
@@ -1031,7 +1124,7 @@ mod tests {
         let second = Buffer::new(2);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[second.region(), first.region()], &[])
+            .init_with_heap(&[second.region(), first.region()], &[])
             .expect("init succeeds");
 
         let range = allocator.allocate_contiguous(2).expect("range");
@@ -1043,14 +1136,77 @@ mod tests {
     }
 
     #[test]
-    fn rejects_too_many_frames() {
+    fn rejects_a_table_that_is_too_small() {
         let allocator = FrameAllocator::new();
         let memory = [MemoryRegion {
-            base: 0,
-            len: (MAX_FRAMES + 1) * FRAME_SIZE,
+            base: 0x1000,
+            len: 65 * FRAME_SIZE,
         }];
-        assert_eq!(allocator.init(&memory, &[]), Err(FrameError::TooManyFrames));
+        assert_eq!(table_words(&memory), Ok(4));
+        let table = vec![0; 3].leak();
+        assert_eq!(
+            allocator.init(&memory, &[], table),
+            Err(FrameError::SmallTable)
+        );
         assert_eq!(allocator.stats().total, 0);
+    }
+
+    #[test]
+    fn memory_above_four_gibibytes_is_managed() {
+        const GIB: usize = 1 << 30;
+        let memory = [
+            MemoryRegion {
+                base: 2 * GIB,
+                len: 2 * GIB,
+            },
+            MemoryRegion {
+                base: 34 * GIB,
+                len: 14 * GIB,
+            },
+        ];
+        let allocator = FrameAllocator::new();
+        let stats = allocator.init_with_heap(&memory, &[]).expect("init");
+        assert_eq!(stats.free, 16 * GIB / FRAME_SIZE);
+        let mut state = allocator.state.lock();
+        // Everything but the last frame is in use.
+        let last = stats.total - 1;
+        state.table.used_mut().fill(u64::MAX);
+        clear_bit(state.table.used_mut(), last);
+        let found = find_free_run(&state, 1, usize::MAX);
+        assert_eq!(found, Some(last));
+        assert_eq!(state.frame_address(last), Some(48 * GIB - FRAME_SIZE));
+        assert_eq!(find_free_run(&state, 1, 4 * GIB), None);
+    }
+
+    #[test]
+    fn a_place_avoids_reserved_ranges_and_partial_frames() {
+        let region = |base, len| MemoryRegion { base, len };
+        let memory = [region(0x10_0800, 0x8800), region(0, 0x3000)];
+        // The first frame would have the address 0.
+        assert_eq!(
+            find_place(&memory, &[], 0x1800),
+            Some(region(0x1000, 0x2000))
+        );
+        assert_eq!(
+            find_place(&memory, &[], 0x2001),
+            Some(region(0x10_1000, 0x3000))
+        );
+        let reserved = [
+            region(0, 0x2000),
+            region(0x10_5010, 0x10),
+            region(0x10_0000, 0x1001),
+            region(0x10_2fff, 1),
+            region(0x10_4000, 0),
+        ];
+        assert_eq!(
+            find_place(&memory, &reserved, 0x2000),
+            Some(region(0x10_3000, 0x2000))
+        );
+        assert_eq!(
+            find_place(&memory, &reserved, 0x3000),
+            Some(region(0x10_6000, 0x3000))
+        );
+        assert_eq!(find_place(&memory, &reserved, 0x4000), None);
     }
 
     #[test]

@@ -110,7 +110,7 @@ pub fn fake_program_memory(pages: usize) -> Option<Arc<FrameSpan>> {
             base: (memory.as_ptr() as usize).next_multiple_of(FRAME_SIZE),
             len,
         };
-        GLOBAL.init(&[region], &[]).ok()?;
+        GLOBAL.init_with_heap(&[region], &[]).ok()?;
         *ready = true;
     }
     drop(ready);

@@ -6,26 +6,32 @@
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::boot::BootContext;
+use crate::boot::{BootContext, MemoryMap, MemoryRegion};
 use crate::fdt::Fdt;
 use crate::mm::frame::{self, FrameError, FrameStats, FRAME_SIZE};
 use crate::mm::paging::{self, Mapping, PageTable, PageTableArch, PageTableError, TableStorage};
 use crate::spin::SpinLock;
 
+/// Where the physical address 0 appears in the map of all RAM and in that of the device
+/// registers. Each has room up to the next of the areas, see `DIRECT_MAP_LEN`.
 #[cfg(target_arch = "aarch64")]
-pub const DIRECT_MAP_BASE: usize = 0xffff_8000_8000_0000;
+const DIRECT_MAP_BASE: usize = 0xffff_8800_0000_0000;
 #[cfg(target_arch = "aarch64")]
-pub const DEVICE_MAP_BASE: usize = 0xffff_8010_0000_0000;
+const DEVICE_MAP_BASE: usize = 0xffff_9000_0000_0000;
+/// Mappings that are made at runtime.
+#[cfg(target_arch = "aarch64")]
+const WINDOW_BASE: usize = 0xffff_a000_0000_0000;
 
 #[cfg(target_arch = "riscv64")]
-pub const DIRECT_MAP_BASE: usize = 0xffff_ffc1_0000_0000;
+const DIRECT_MAP_BASE: usize = 0xffff_ffc8_0000_0000;
 #[cfg(target_arch = "riscv64")]
-pub const DEVICE_MAP_BASE: usize = 0xffff_ffc2_0000_0000;
+const DEVICE_MAP_BASE: usize = 0xffff_ffe8_0000_0000;
+#[cfg(target_arch = "riscv64")]
+const WINDOW_BASE: usize = 0xffff_fff8_0000_0000;
 
-#[cfg(target_arch = "aarch64")]
-const WINDOW_BASE: usize = 0xffff_9000_0000_0000;
-#[cfg(target_arch = "riscv64")]
-const WINDOW_BASE: usize = 0xffff_ffe0_0000_0000;
+/// The physical addresses that the maps reach.
+const DIRECT_MAP_LEN: usize = DEVICE_MAP_BASE - DIRECT_MAP_BASE;
+const DEVICE_MAP_LEN: usize = WINDOW_BASE - DEVICE_MAP_BASE;
 
 /// Pages already handed out from the window for mappings made at runtime, guard
 /// pages included.
@@ -244,7 +250,31 @@ pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
     if context.memory_map.is_empty() {
         return Err(MmError::MissingMemory);
     }
-    let _initial = frame::GLOBAL.init(context.memory_map.regions(), reserved.as_slice())?;
+    let mut memory = MemoryMap::new();
+    for region in context.memory_map.regions() {
+        let reachable = DIRECT_MAP_LEN.saturating_sub(region.base).min(region.len);
+        if reachable < region.len {
+            crate::log::global().error(format_args!(
+                "memory 0x{:x}+0x{:x}: the kernel cannot reach all of it",
+                region.base, region.len
+            ));
+        }
+        if reachable != 0 {
+            let _ = memory.push(MemoryRegion {
+                base: region.base,
+                len: reachable,
+            });
+        }
+    }
+    let memory = memory.regions();
+    let words = frame::table_words(memory)?;
+    let table = frame::find_place(memory, reserved.as_slice(), words * size_of::<u64>())
+        .ok_or(FrameError::SmallTable)?;
+    reserved.push(table.base, table.len)?;
+    // SAFETY: the range is free RAM, which the boot tables map at its physical address, and
+    // from here on it is reserved for the table.
+    let table = unsafe { core::slice::from_raw_parts_mut(table.base as *mut u64, words) };
+    let _initial = frame::GLOBAL.init(memory, reserved.as_slice(), table)?;
 
     let kernel_reserved_start = align_down(kernel_phys_start);
     let kernel_reserved_end = align_up(kernel_phys_end)?;
@@ -255,7 +285,7 @@ pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
         map_kernel_sections::<paging::AArch64, _>(&mut table)?;
         map_direct_map::<paging::AArch64, _>(
             &mut table,
-            context,
+            memory,
             kernel_reserved_start,
             kernel_reserved_end,
         )?;
@@ -269,9 +299,9 @@ pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
         let svpbmt = detect_riscv_svpbmt(context.devicetree());
         crate::arch::riscv64::set_svpbmt(svpbmt);
         if svpbmt {
-            build_riscv::<true>(context, kernel_reserved_start, kernel_reserved_end)?
+            build_riscv::<true>(context, memory, kernel_reserved_start, kernel_reserved_end)?
         } else {
-            build_riscv::<false>(context, kernel_reserved_start, kernel_reserved_end)?
+            build_riscv::<false>(context, memory, kernel_reserved_start, kernel_reserved_end)?
         }
     };
 
@@ -282,6 +312,7 @@ pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
 #[cfg(target_arch = "riscv64")]
 fn build_riscv<const SVPBMT: bool>(
     context: &BootContext,
+    memory: &[MemoryRegion],
     kernel_reserved_start: usize,
     kernel_reserved_end: usize,
 ) -> Result<Protections, MmError> {
@@ -289,7 +320,7 @@ fn build_riscv<const SVPBMT: bool>(
     map_kernel_sections::<paging::RiscV<SVPBMT>, _>(&mut table)?;
     map_direct_map::<paging::RiscV<SVPBMT>, _>(
         &mut table,
-        context,
+        memory,
         kernel_reserved_start,
         kernel_reserved_end,
     )?;
@@ -405,11 +436,11 @@ pub(crate) fn boot_low_root_physical() -> Option<usize> {
 
 fn map_direct_map<A: PageTableArch, S: TableStorage>(
     table: &mut PageTable<A, S>,
-    context: &BootContext,
+    memory: &[MemoryRegion],
     kernel_reserved_start: usize,
     kernel_reserved_end: usize,
 ) -> Result<(), MmError> {
-    for region in context.memory_map.regions() {
+    for region in memory {
         let region_end = region
             .base
             .checked_add(region.len)
@@ -430,7 +461,7 @@ fn map_direct_map<A: PageTableArch, S: TableStorage>(
             let va = DIRECT_MAP_BASE
                 .checked_add(segment_start)
                 .ok_or(MmError::InvalidKernelLayout)?;
-            table.map_range(
+            table.map_range_in_blocks(
                 va,
                 segment_start,
                 segment_end - segment_start,
@@ -467,6 +498,14 @@ fn map_devices<A: PageTableArch, S: TableStorage>(
                 continue;
             }
             if overlaps_ram(context, region.base, region.len) {
+                continue;
+            }
+            if region.base > DEVICE_MAP_LEN - MAX_DEVICE_PAGES_BYTES {
+                crate::log::global().error(format_args!(
+                    "{}: the kernel cannot reach registers at 0x{:x}",
+                    node.name(),
+                    region.base
+                ));
                 continue;
             }
             let start = align_down(region.base);
@@ -811,10 +850,14 @@ pub fn flush_memory_range(phys: usize, len: usize) {
 }
 
 pub(crate) fn device_address(phys: usize) -> usize {
-    if MMU_ACTIVE.load(Ordering::Acquire) {
-        DEVICE_MAP_BASE.wrapping_add(phys)
-    } else {
+    if !MMU_ACTIVE.load(Ordering::Acquire) {
         phys
+    } else if phys < DEVICE_MAP_LEN {
+        DEVICE_MAP_BASE + phys
+    } else {
+        // `map_devices` has left these registers out. The first page of the window is
+        // never mapped, so an access faults and hits nothing else.
+        WINDOW_BASE + phys % FRAME_SIZE
     }
 }
 
@@ -862,7 +905,8 @@ fn walk_mapped<A: PageTableArch>(root: usize, address: usize) -> bool {
         }
         table = match A::table_address(entry) {
             Some(table) => table,
-            None => return false,
+            // A block.
+            None => return true,
         };
         level = match A::child_level(level) {
             Some(level) => level,

@@ -426,7 +426,6 @@ pub fn write_ttbr1_el1(value: u64) {
     }
 }
 
-/// Completes earlier writes before any later instruction, as seen by all CPUs.
 /// Makes new page-table entries usable. They must have been invalid before, because
 /// no cached translation is dropped.
 pub fn publish_mappings() {
@@ -436,6 +435,7 @@ pub fn publish_mappings() {
     }
 }
 
+/// Completes earlier writes before any later instruction, as seen by all CPUs.
 pub fn publish_writes() {
     // SAFETY: a barrier has no other effect.
     unsafe {

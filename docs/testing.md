@@ -51,6 +51,7 @@ kernel, starts it, checks what it prints and returns an error if a line is missi
 | `SELFTEST_LIGHT_LOAD=1` | keeps only one CPU busy during the timer test |
 | `SELFTEST_CPU` | another CPU model of QEMU, for example `cortex-a76` |
 | `SELFTEST_PROFILE=release` | an optimised kernel |
+| `SELFTEST_MEMORY=6G` | the memory of the machine, 256 MiB without it |
 
 ## The selftest
 

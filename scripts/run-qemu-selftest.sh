@@ -113,7 +113,7 @@ exec 3<>"$stdin"
 rm -f "$stdin"
 timeout "${QEMU_TIMEOUT:-60}" "$qemu_bin" \
     "${qemu_args[@]}" \
-    -m 256M \
+    -m "${SELFTEST_MEMORY:-256M}" \
     -smp 4 \
     -display none \
     -monitor none \

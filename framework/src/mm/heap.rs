@@ -435,7 +435,7 @@ mod tests {
         let buffer = Buffer::new(4);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         let start = allocator.stats();
         let heap = Heap::new(&allocator);
@@ -461,7 +461,7 @@ mod tests {
         let buffer = Buffer::new(64);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         let start = allocator.stats();
         let heap = Heap::new(&allocator);
@@ -505,7 +505,7 @@ mod tests {
         let buffer = Buffer::new(6);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         let heap = Heap::new(&allocator);
 
@@ -526,7 +526,7 @@ mod tests {
         let buffer = Buffer::new(1);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         let heap = Heap::new(&allocator);
         let start = allocator.stats();
@@ -548,7 +548,7 @@ mod tests {
         let buffer = Buffer::new(1);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         let heap = Heap::new(&allocator);
         let layout = Layout::from_size_align(0, 8).expect("layout");
@@ -564,7 +564,7 @@ mod tests {
         let buffer = Buffer::new(64);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         let heap = Heap::new(&allocator);
         for (class, limit) in CACHED.iter().enumerate() {
@@ -586,7 +586,7 @@ mod tests {
         let buffer = Buffer::new(64);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         let heap = Heap::new(&allocator);
         std::thread::scope(|scope| {
@@ -621,7 +621,7 @@ mod tests {
         let buffer = Buffer::new(2);
         let allocator = FrameAllocator::new();
         allocator
-            .init(&[buffer.region()], &[])
+            .init_with_heap(&[buffer.region()], &[])
             .expect("init succeeds");
         let heap = Heap::new(&allocator);
         for cpu in [1, 2] {

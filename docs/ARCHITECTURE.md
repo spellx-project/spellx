@@ -95,20 +95,19 @@ details.
 
 ### Physical memory
 
-The frame allocator manages frames of 4 KiB with a bitmap that covers up to 4 GiB
-in at most 32 regions. It never hands out the kernel image, the devicetree, the
-initramfs, ramoops or any `reserved-memory` region. Frames are zeroed before they
-are handed out. `Frame`, `FrameRange` and `FrameSpan` own their memory and give it
-back when they are dropped.
+The frame allocator manages frames of 4 KiB in at most 32 regions of RAM. It keeps two
+bits for each frame, in a table that it puts into the lowest free place of the RAM. It
+never hands out the kernel image, the devicetree, the initramfs, ramoops or any
+`reserved-memory` region. Frames are zeroed before they are handed out. `Frame`,
+`FrameRange` and `FrameSpan` own their memory and give it back when they are dropped.
 
 The kernel heap sits on top. Objects of up to 1024 bytes share pages in seven size
 classes, and larger ones take whole frames. Each CPU keeps up to 32 freed objects of
 every class, at most a page of memory per class, and reuses them without a lock that
 other CPUs want. A page goes back with its last object. An allocation that finds no
 memory first collects what the CPUs keep. When there is still none left for the kernel
-itself, it writes a panic record and stops.
-Programs are refused before that: the last 4 MiB belong to the kernel, see
-[Handles](handles.md).
+itself, it writes a panic record and stops. Programs are refused before that: the last 4
+MiB belong to the kernel, see [Handles](handles.md).
 
 ### Address space
 
@@ -119,13 +118,17 @@ the lower half.
 |---|---|---|
 | Translation | 4 levels, 48 bits | Sv39 |
 | Kernel | linked base + `0xffff800000000000` | `0xffffffc080200000` |
-| Direct map of RAM | `0xffff800080000000` | `0xffffffc100000000` |
-| Device window | `0xffff801000000000` | `0xffffffc200000000` |
-| Stacks and uncached memory | `0xffff900000000000` | `0xffffffe000000000` |
+| Direct map of RAM | `0xffff880000000000`, 8 TiB | `0xffffffc800000000`, 128 GiB |
+| Device window | `0xffff900000000000`, 16 TiB | `0xffffffe800000000`, 64 GiB |
+| Stacks and uncached memory | `0xffffa00000000000` | `0xfffffff800000000` |
 
-The direct map is readable and writable but never executable. Device registers are
-mapped only in the device window: as `Device-nGnRE` on AArch64, and with the I/O
-type of Svpbmt on RISC-V when the CPU has it. The kernel base is not randomised.
+A physical address appears in the direct map and in the device window at the start of the
+area plus the address. RAM and registers that lie further away are reported and not used.
+
+The direct map is readable and writable but never executable. It consists of blocks of 1
+GiB and 2 MiB where these fit, which saves page tables and entries in the TLB. Device
+registers are mapped only in the device window: as `Device-nGnRE` on AArch64, and with
+the I/O type of Svpbmt on RISC-V when the CPU has it. The kernel base is not randomised.
 
 ### Protection
 

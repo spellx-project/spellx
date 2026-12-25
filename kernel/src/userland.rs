@@ -4842,9 +4842,42 @@ pub fn run_abuse_scenario(child_image: &'static [u8]) -> bool {
     pass
 }
 
+/// Takes most of a large memory, so that a program can take the rest, and marks both ends
+/// of each block. Two blocks with the same frames would overwrite each other's marks.
+#[cfg(feature = "selftest")]
+fn take_large_memory() -> Vec<FrameSpan> {
+    const LEFT: usize = (512 << 20) / PAGE_SIZE;
+    const BLOCK: usize = (64 << 20) / PAGE_SIZE;
+    let mut blocks = Vec::new();
+    while framework::mm::frame::GLOBAL.stats().free > LEFT + BLOCK {
+        let Some(block) = FrameSpan::allocate(BLOCK) else {
+            break;
+        };
+        let mark = (blocks.len() as u64).to_ne_bytes();
+        block.write_shared(0, &mark);
+        block.write_shared(block.len() - mark.len(), &mark);
+        blocks.push(block);
+    }
+    blocks
+}
+
 /// Runs a program that takes all memory the kernel is willing to give.
 #[cfg(feature = "selftest")]
 pub fn run_exhaust_scenario(child_image: &'static [u8]) -> bool {
+    let blocks = take_large_memory();
+    let pass = run_exhaust_program(child_image);
+    blocks.iter().enumerate().all(|(index, block)| {
+        let mark = (index as u64).to_ne_bytes();
+        let mut found = [[0; 8]; 2];
+        let [first, last] = &mut found;
+        block.shared().read(0, first)
+            && block.shared().read(block.len() - mark.len(), last)
+            && found == [mark; 2]
+    }) && pass
+}
+
+#[cfg(feature = "selftest")]
+fn run_exhaust_program(child_image: &'static [u8]) -> bool {
     let Ok(slot) = spawn_kernel_process(child_image, Vec::new(), 13, true) else {
         return false;
     };

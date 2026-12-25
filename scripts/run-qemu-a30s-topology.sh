@@ -19,6 +19,9 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
+# shellcheck source=scripts/selftest-lib.sh
+source "$repo_root/scripts/selftest-lib.sh"
+
 cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" \
     --package spellx-kernel --target aarch64-unknown-none --bin spellx \
     --features spellx-kernel/qemu-virt-aarch64,spellx-kernel/selftest,spellx-kernel/selftest-light-load
@@ -30,6 +33,7 @@ dtb="$repo_root/target/qemu-a30s-topology.dtb"
 dts="$repo_root/target/qemu-a30s-topology.dts"
 log="$repo_root/target/qemu-a30s-topology.log"
 mkdir -p "$repo_root/target"
+make_disks qemu-a30s-topology "$initrd"
 
 "$repo_root/scripts/raw-kernel-image.sh" "$kernel" "$raw"
 "$qemu_bin" -machine virt,gic-version=3,dumpdtb="$dtb" -cpu cortex-a53 -m 256M \
@@ -52,9 +56,7 @@ dtc -I dts -O dtb -o "$dtb" "$dts" 2>/dev/null
 
 echo "$("$qemu_bin" --version | sed -n '1p')"
 
-status=0
-set +e
-( sleep 1; printf 'Z'; sleep "${QEMU_TIMEOUT:-90}" ) | timeout "${QEMU_TIMEOUT:-90}" "$qemu_bin" \
+QEMU_TIMEOUT="${QEMU_TIMEOUT:-90}" run_until_verdict "$log" "$qemu_bin" \
     -machine virt,gic-version=3 \
     -cpu cortex-a53 \
     -m 256M \
@@ -64,16 +66,8 @@ set +e
     -monitor none \
     -serial stdio \
     -initrd "$initrd" \
-    -kernel "$raw" >"$log" 2>&1
-status=$?
-set -e
-
-cat "$log"
-
-if [[ "$status" -ne 0 && "$status" -ne 124 ]]; then
-    echo "error: qemu exited with unexpected status $status" >&2
-    exit 1
-fi
+    "${disk_args[@]}" \
+    -kernel "$raw"
 
 for expected in \
     "SpellX" \
@@ -88,6 +82,8 @@ for expected in \
     "selftest: timer interval busy_cpus=1 ticks=300 observed=300" \
     "selftest: user selftests pass=true" \
     "selftest: user preemption pass=true" \
+    "selftest: disks count=2" \
+    "selftest: journals pass=true" \
     "SELFTEST PASS"; do
     if ! grep -qF -- "$expected" "$log"; then
         echo "error: expected eight-core selftest output not found: $expected" >&2
@@ -115,6 +111,8 @@ if ! grep -qE '^selftest: scheduler preemptions=[1-9][0-9]* promotions=[1-9][0-9
     echo "error: eight-core scheduler selftest did not report promotion and migration" >&2
     exit 1
 fi
+
+check_disks
 
 if grep -qF "SELFTEST FAIL" "$log"; then
     echo "error: eight-core selftest reported failure" >&2

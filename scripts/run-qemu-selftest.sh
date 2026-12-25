@@ -38,12 +38,12 @@ else
     busy_cpus=3
 fi
 
-for tool in "$qemu_bin" sfdisk mkfs.erofs; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "error: $tool not found" >&2
-        exit 1
-    fi
-done
+if ! command -v "$qemu_bin" >/dev/null 2>&1; then
+    echo "error: $qemu_bin not found" >&2
+    exit 1
+fi
+# shellcheck source=scripts/selftest-lib.sh
+source "$repo_root/scripts/selftest-lib.sh"
 
 profile="${SELFTEST_PROFILE:-dev}"
 case "$profile" in
@@ -68,50 +68,11 @@ if [[ "$arch" == "aarch64" ]]; then
     kernel="$raw"
 fi
 
-# Two disks for the storage tests. Both hold a copy of the initramfs, once in a partition
-# and once as a file, which the kernel compares with the one in memory. The files are
-# compressed on the first disk, whose last partition is for the power cut test. The second
-# one is read-only, and its first partition table is damaged.
-disk="$repo_root/target/qemu-selftest-$arch.img"
-locked="$repo_root/target/qemu-selftest-$arch-locked.img"
-writes="$repo_root/target/qemu-selftest-$arch-writes.log"
-rm -f "$disk" "$locked" "$writes"
-truncate -s 20M "$disk"
-truncate -s 16M "$locked"
-: >"$writes"
-files="$(mktemp -d)"
-trap 'rm -rf "$files"' EXIT
-mkdir -p "$files/tree/numbers"
-cp "$initrd" "$files/tree/initramfs.cpio"
-for number in {1..300}; do
-    echo "$number" >"$files/tree/numbers/$number"
-done
-mkfs.erofs --quiet "$files/plain" "$files/tree"
-mkfs.erofs --quiet -zlz4hc -C65536 "$files/lz4" "$files/tree"
-printf '%s\n' 'label: gpt' \
-    'start=2048, size=16384, name="selftest-read"' \
-    'start=18432, size=8192, name="selftest-write"' \
-    'start=26624, size=6000, name="selftest-lz4"' \
-    'start=34816, size=4096, name="selftest-journal"' | sfdisk --quiet "$disk"
-printf '%s\n' 'label: gpt' 'start=2048, size=16384, name="selftest-locked"' \
-    'start=18432, size=14000, name="selftest-files"' |
-    sfdisk --quiet "$locked"
-dd if="$initrd" of="$disk" bs=1M seek=1 conv=notrunc status=none
-dd if="$initrd" of="$locked" bs=1M seek=1 conv=notrunc status=none
-dd if="$files/lz4" of="$disk" bs=512 seek=26624 conv=notrunc status=none
-dd if="$files/plain" of="$locked" bs=512 seek=18432 conv=notrunc status=none
-dd if=/dev/zero of="$locked" bs=512 seek=1 count=1 conv=notrunc status=none
+make_disks "qemu-selftest-$arch" "$initrd"
 
 echo "$("$qemu_bin" --version | sed -n '1p')"
 
-# Stop QEMU as soon as the verdict is printed; the timeout only catches hangs.
-status=0
-: >"$log"
-stdin="$(mktemp -u)"
-mkfifo "$stdin"
-exec 3<>"$stdin"
-rm -f "$stdin"
-timeout "${QEMU_TIMEOUT:-60}" "$qemu_bin" \
+run_until_verdict "$log" "$qemu_bin" \
     "${qemu_args[@]}" \
     -m "${SELFTEST_MEMORY:-256M}" \
     -smp 4 \
@@ -119,36 +80,8 @@ timeout "${QEMU_TIMEOUT:-60}" "$qemu_bin" \
     -monitor none \
     -serial stdio \
     -initrd "$initrd" \
-    -global virtio-mmio.force-legacy=false \
-    -blockdev "driver=file,filename=$disk,node-name=disk-file,cache.no-flush=on" \
-    -blockdev "driver=file,filename=$writes,node-name=writes,cache.no-flush=on" \
-    -blockdev driver=blklogwrites,file=disk-file,log=writes,node-name=disk \
-    -device virtio-blk-device,drive=disk \
-    -drive "if=none,id=locked,format=raw,readonly=on,file=$locked" \
-    -device virtio-blk-device,drive=locked \
-    -kernel "$kernel" >"$log" 2>&1 <&3 &
-qemu_pid=$!
-# A key sent before the driver has set up the UART would be lost.
-key_sent=0
-while kill -0 "$qemu_pid" 2>/dev/null; do
-    if grep -qaE '^SELFTEST (PASS|FAIL)' "$log"; then
-        kill "$qemu_pid" 2>/dev/null || true
-        break
-    fi
-    if [[ "$key_sent" == 0 ]] && grep -qa '^selftest: echo ready' "$log"; then
-        printf 'Z' >&3
-        key_sent=1
-    fi
-    sleep 0.5
-done
-wait "$qemu_pid" || status=$?
-
-cat "$log"
-
-if [[ "$status" -ne 0 && "$status" -ne 124 && "$status" -ne 143 ]]; then
-    echo "error: qemu exited with unexpected status $status" >&2
-    exit 1
-fi
+    "${disk_args[@]}" \
+    -kernel "$kernel"
 
 for expected in \
     "SpellX" \
@@ -281,15 +214,7 @@ if ! grep -qE 'selftest: user memory free_before=[1-9][0-9]* free_after=[1-9][0-
     exit 1
 fi
 
-# What the kernel wrote has to be on the disk and not only in its own memory.
-if [[ "$(dd if="$disk" bs=512 skip=18432 count=1 status=none | head -c 18)" != "written by SpellX" ]]; then
-    echo "error: the disk does not contain what the selftest wrote" >&2
-    exit 1
-fi
-
-# QEMU has logged every write and flush. No power cut may cost a program what it had flushed.
-cargo run --quiet --manifest-path "$repo_root/Cargo.toml" --package storage \
-    --example power_cuts -- "$writes" 34816 4096
+check_disks
 
 if grep -qF "SELFTEST FAIL" "$log"; then
     echo "error: selftest reported failure" >&2

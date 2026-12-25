@@ -2,7 +2,8 @@
 
 use alloc::collections::VecDeque;
 use alloc::format;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -28,7 +29,8 @@ use crate::elf::{self, ElfError};
 use crate::transfers::{self, Action, Place, Transfer};
 use crate::{disks, tasks};
 
-const PROCESS_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+const PROCESS_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+const GROUP_ALLOWED_RIGHTS: u32 = RIGHT_WRITE | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const THREAD_ALLOWED_RIGHTS: u32 = RIGHT_WAIT | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const SPACE_ALLOWED_RIGHTS: u32 = RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const CHANNEL_DEFAULT_RIGHTS: u32 = RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
@@ -143,6 +145,7 @@ mod policy {
 fn allowed_rights(kind: ObjectKind) -> u32 {
     match kind {
         ObjectKind::Process => PROCESS_DEFAULT_RIGHTS,
+        ObjectKind::Group => GROUP_ALLOWED_RIGHTS,
         ObjectKind::Thread => THREAD_ALLOWED_RIGHTS,
         ObjectKind::AddressSpace => SPACE_ALLOWED_RIGHTS,
         ObjectKind::Memory => MEMORY_ALLOWED_RIGHTS,
@@ -156,6 +159,7 @@ fn allowed_rights(kind: ObjectKind) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ObjectKind {
     Process,
+    Group,
     Thread,
     AddressSpace,
     Memory,
@@ -578,6 +582,8 @@ struct ProcessStateData {
     state: ProcessState,
     exit_code: i64,
     faulted: bool,
+    /// Ends instead of entering its program again.
+    killed: bool,
     saved_frame: Option<TrapFrame>,
     pending: Option<PendingOp>,
     ring_pending: Vec<RingPending>,
@@ -588,8 +594,72 @@ struct ProcessStateData {
     promoted: bool,
 }
 
+/// Processes that can be ended together, see RFC 0008.
+struct GroupObject {
+    /// Keeps the groups around this one reachable from the outermost.
+    parent: Option<Arc<GroupObject>>,
+    depth: usize,
+    members: SpinLock<GroupMembers>,
+    refs: AtomicU32,
+}
+
+struct GroupMembers {
+    /// Nothing can join any more.
+    ended: bool,
+    processes: Vec<SlabKey>,
+    groups: Vec<Weak<GroupObject>>,
+}
+
+impl GroupObject {
+    /// Creates a group inside `parent`.
+    fn new(parent: Option<Arc<GroupObject>>) -> Result<Arc<Self>, i64> {
+        let depth = parent.as_ref().map_or(1, |parent| parent.depth + 1);
+        if depth > MAX_GROUP_DEPTH {
+            return Err(ERR_NO_SPACE);
+        }
+        let group = Arc::new(Self {
+            parent,
+            depth,
+            members: SpinLock::new(GroupMembers {
+                ended: false,
+                processes: Vec::new(),
+                groups: Vec::new(),
+            }),
+            refs: AtomicU32::new(1),
+        });
+        if let Some(parent) = &group.parent {
+            let mut members = parent.members.lock();
+            if members.ended {
+                return Err(ERR_CANCELED);
+            }
+            members.groups.retain(|group| group.strong_count() != 0);
+            members.groups.push(Arc::downgrade(&group));
+        }
+        Ok(group)
+    }
+
+    /// Adds a process that has not started yet.
+    fn add(&self, process: SlabKey) -> Result<(), i64> {
+        let mut members = self.members.lock();
+        if members.ended {
+            return Err(ERR_CANCELED);
+        }
+        members.processes.push(process);
+        Ok(())
+    }
+
+    fn remove(&self, process: SlabKey) {
+        let mut members = self.members.lock();
+        if let Some(index) = members.processes.iter().position(|key| *key == process) {
+            members.processes.swap_remove(index);
+        }
+    }
+}
+
 struct ProcessObject {
     pid: u64,
+    /// The processes that the kernel starts itself have none.
+    group: Option<Arc<GroupObject>>,
     /// Where `PROCESSES` holds this object, as `encode_handle` would write it.
     key: AtomicU64,
     /// Processes that wait for the end of this one.
@@ -604,9 +674,10 @@ struct ProcessObject {
 }
 
 impl ProcessObject {
-    fn new(pid: u64, pinned: bool) -> Self {
+    fn new(pid: u64, group: Option<Arc<GroupObject>>, pinned: bool) -> Self {
         Self {
             pid,
+            group,
             key: AtomicU64::new(0),
             waiters: Waiters::new(),
             space: SpinLock::new(None),
@@ -616,6 +687,7 @@ impl ProcessObject {
                 state: ProcessState::Runnable,
                 exit_code: 0,
                 faulted: false,
+                killed: false,
                 saved_frame: None,
                 pending: None,
                 ring_pending: Vec::new(),
@@ -671,6 +743,7 @@ impl CpuScheduler {
 }
 
 static PROCESSES: SpinLock<Slab<Arc<ProcessObject>>> = SpinLock::new(Slab::new());
+static GROUPS: SpinLock<Slab<Arc<GroupObject>>> = SpinLock::new(Slab::new());
 static THREADS: SpinLock<Slab<()>> = SpinLock::new(Slab::new());
 static SPACES: SpinLock<Slab<Arc<AddressSpaceObject>>> = SpinLock::new(Slab::new());
 static MEMORIES: SpinLock<Slab<Arc<MemoryObject>>> = SpinLock::new(Slab::new());
@@ -763,6 +836,10 @@ fn get_space(key: SlabKey) -> Option<Arc<AddressSpaceObject>> {
     SPACES.lock().get(key).cloned()
 }
 
+fn get_group(key: SlabKey) -> Option<Arc<GroupObject>> {
+    GROUPS.lock().get(key).cloned()
+}
+
 fn get_memory(key: SlabKey) -> Option<Arc<MemoryObject>> {
     MEMORIES.lock().get(key).cloned()
 }
@@ -786,6 +863,7 @@ fn get_block(key: SlabKey) -> Option<Arc<BlockObject>> {
 fn object_exists(key: ObjectKey) -> bool {
     match key.kind {
         ObjectKind::Process => PROCESSES.lock().contains(key.slot),
+        ObjectKind::Group => GROUPS.lock().contains(key.slot),
         ObjectKind::Thread => THREADS.lock().contains(key.slot),
         ObjectKind::AddressSpace => SPACES.lock().contains(key.slot),
         ObjectKind::Memory => MEMORIES.lock().contains(key.slot),
@@ -799,6 +877,11 @@ fn object_exists(key: ObjectKey) -> bool {
 
 fn add_ref(key: ObjectKey) {
     match key.kind {
+        ObjectKind::Group => {
+            if let Some(object) = get_group(key.slot) {
+                object.refs.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         ObjectKind::Process => {
             if let Some(object) = get_process(key.slot) {
                 object.refs.fetch_add(1, Ordering::AcqRel);
@@ -852,6 +935,17 @@ fn release_ref(key: ObjectKey) {
                     return;
                 }
                 forget_if_unused(key.slot, &object);
+            }
+        }
+        ObjectKind::Group => {
+            if let Some(object) = get_group(key.slot) {
+                let Some(previous) = decrement(&object.refs) else {
+                    return;
+                };
+                if previous == 1 {
+                    let removed = GROUPS.lock().remove(key.slot);
+                    drop(removed);
+                }
             }
         }
         ObjectKind::Memory => {
@@ -1698,7 +1792,13 @@ fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey
                 ReadOutcome::Complete(result) => result,
                 ReadOutcome::Error(error) => SyscallReturn::error(error),
                 ReadOutcome::Blocked => {
-                    process.state.lock().pending = Some(operation);
+                    let mut state = process.state.lock();
+                    // Another program can have ended this one in the meantime.
+                    if state.state != ProcessState::Blocked {
+                        return;
+                    }
+                    state.pending = Some(operation);
+                    drop(state);
                     // A message that arrived while the read was claimed found
                     // no waiter, so look again before leaving it asleep.
                     if channel_ready(channel) {
@@ -1709,6 +1809,9 @@ fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey
             };
         let cpu = {
             let mut state = process.state.lock();
+            if state.state != ProcessState::Blocked {
+                return;
+            }
             if let Some(frame) = state.saved_frame.as_mut() {
                 frame.set_result(result.value as usize, result.extra as usize);
             }
@@ -1920,6 +2023,9 @@ fn cleanup_process_resources(key: SlabKey) {
     if process.resources_cleaned.swap(true, Ordering::AcqRel) {
         return;
     }
+    if let Some(group) = &process.group {
+        group.remove(key);
+    }
     release_display_owner(process.pid);
     release_unmapped();
     let entries = {
@@ -2018,6 +2124,71 @@ fn mark_process_dead(key: SlabKey, code: i64, faulted: bool) {
     wake_process_waiters(key, code);
     forget_if_unused(key, &process);
     notify_all_cpus();
+}
+
+/// Ends a process from outside. It is marked and made to pass `run_process`, where it ends
+/// before it would enter its program again.
+fn kill_process(key: SlabKey, process: &ProcessObject) {
+    let alarm = {
+        let mut state = process.state.lock();
+        if state.killed || state.state == ProcessState::Dead {
+            return;
+        }
+        state.killed = true;
+        match state.pending {
+            Some(PendingOp::Sleep { alarm }) => Some(alarm),
+            _ => None,
+        }
+    };
+    if let Some(alarm) = alarm {
+        alarms::cancel(alarm);
+    }
+    if wake_killed(key, process) {
+        return;
+    }
+    // It runs, or it is about to: `run_process` first names it here and then looks at the
+    // mark. A CPU that it has left meanwhile only takes one interrupt too many.
+    for cpu in 0..cpu::count().min(MAX_CPUS) {
+        let Some(scheduler) = cpu_scheduler(cpu) else {
+            continue;
+        };
+        if *scheduler.current.lock() == Some(key) {
+            scheduler.preempt.store(true, Ordering::Release);
+            if cpu != cpu::current_id() {
+                let _ = framework::ipi::send(cpu);
+            }
+        }
+    }
+}
+
+/// Ends the wait of a process that has been killed. Returns false if it does not wait.
+fn wake_killed(key: SlabKey, process: &ProcessObject) -> bool {
+    let cpu = {
+        let mut state = process.state.lock();
+        if !state.killed || state.state != ProcessState::Blocked {
+            return false;
+        }
+        make_runnable(&mut state, 0)
+    };
+    enqueue_on_cpu(cpu, key, process);
+    true
+}
+
+fn kill_group(group: Arc<GroupObject>) {
+    let mut groups = vec![group];
+    while let Some(group) = groups.pop() {
+        let processes = {
+            let mut members = group.members.lock();
+            members.ended = true;
+            groups.extend(members.groups.iter().filter_map(Weak::upgrade));
+            members.processes.clone()
+        };
+        for key in processes {
+            if let Some(process) = get_process(key) {
+                kill_process(key, &process);
+            }
+        }
+    }
 }
 
 /// Removes a process that has ended and that nobody has a handle to. Both the end and the
@@ -2129,7 +2300,16 @@ fn user_trap_handler(frame: &mut TrapFrame, event: UserEvent) -> UserAction {
                 frame.set_result(result.value as usize, result.extra as usize);
                 continue_or_leave(cpu, frame)
             }
-            DispatchOutcome::Block | DispatchOutcome::Leave => UserAction::Leave,
+            DispatchOutcome::Block => {
+                // The mark can have come before the process was seen to wait.
+                if let Some(key) = current_process_key(cpu) {
+                    if let Some(process) = get_process(key) {
+                        wake_killed(key, &process);
+                    }
+                }
+                UserAction::Leave
+            }
+            DispatchOutcome::Leave => UserAction::Leave,
         },
     }
 }
@@ -2244,6 +2424,7 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
             | SYSCALL_SPAWN
             | SYSCALL_INITRAMFS_OPEN
             | SYSCALL_PARTITION_OPEN
+            | SYSCALL_GROUP_CREATE
     );
     if grows && framework::mm::frame::GLOBAL.stats().free < framework::mm::frame::KERNEL_RESERVE / 2
     {
@@ -2271,6 +2452,8 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         }
         SYSCALL_SLEEP_UNTIL => syscall_sleep_until(process_key, &process, frame, args),
         SYSCALL_PARTITION_OPEN => syscall_partition_open(&process, args),
+        SYSCALL_KILL => syscall_kill(&process, args),
+        SYSCALL_GROUP_CREATE => syscall_group_create(&process),
         SYSCALL_BLOCK_SIZE => syscall_block_size(&process, args),
         _ => DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
     }
@@ -2791,6 +2974,9 @@ fn syscall_sleep_until(
     state.state = ProcessState::Blocked;
     drop(state);
     alarms::set(alarm, key);
+    if process.state.lock().killed {
+        alarms::cancel(alarm.id);
+    }
     DispatchOutcome::Block
 }
 
@@ -3052,6 +3238,45 @@ fn cancel_ring_operation(process: &ProcessObject, ring: ObjectKey, id: u64) -> R
     Ok(())
 }
 
+fn syscall_kill(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
+    let target = match lookup_handle(process, args[0] as u64, RIGHT_KILL) {
+        Ok(entry) => entry.object,
+        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
+    };
+    match target.kind {
+        ObjectKind::Process => {
+            if let Some(target_process) = get_process(target.slot) {
+                kill_process(target.slot, &target_process);
+            }
+        }
+        ObjectKind::Group => {
+            if let Some(group) = get_group(target.slot) {
+                kill_group(group);
+            }
+        }
+        _ => return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE)),
+    }
+    DispatchOutcome::Return(SyscallReturn::ok(0))
+}
+
+fn syscall_group_create(process: &ProcessObject) -> DispatchOutcome {
+    let group = match GroupObject::new(process.group.clone()) {
+        Ok(group) => group,
+        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
+    };
+    let Some(slot) = GROUPS.lock().insert(group) else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
+    };
+    let object = ObjectKey::new(ObjectKind::Group, slot);
+    match insert_handle_for(process, object, GROUP_ALLOWED_RIGHTS, false) {
+        Ok(handle) => DispatchOutcome::Return(SyscallReturn::ok(handle as i64)),
+        Err(error) => {
+            release_ref(object);
+            DispatchOutcome::Return(SyscallReturn::error(error))
+        }
+    }
+}
+
 fn syscall_process_wait(
     process: &ProcessObject,
     frame: &TrapFrame,
@@ -3116,6 +3341,7 @@ fn load_user_space(image: &[u8]) -> Result<(AddressSpaceObject, usize, usize), i
 fn create_process_suspended(
     image: &[u8],
     arg: u64,
+    group: Option<Arc<GroupObject>>,
     pinned: bool,
 ) -> Result<(ObjectKey, Arc<ProcessObject>), i64> {
     let (address_space, entry, stack) = load_user_space(image)?;
@@ -3128,7 +3354,7 @@ fn create_process_suspended(
         return Err(ERR_NO_MEMORY);
     };
     let pid = NEXT_PID.fetch_add(1, Ordering::AcqRel);
-    let process = Arc::new(ProcessObject::new(pid, pinned));
+    let process = Arc::new(ProcessObject::new(pid, group, pinned));
     *process.space.lock() = Some(ObjectKey::new(ObjectKind::AddressSpace, space_slot));
     *process.thread.lock() = Some(ObjectKey::new(ObjectKind::Thread, thread_slot));
     {
@@ -3153,7 +3379,18 @@ fn create_process_from_image(
     arg: u64,
     pinned: bool,
 ) -> Result<(ObjectKey, u64), i64> {
-    let (process_key, process) = create_process_suspended(image, arg, pinned)?;
+    create_process_in(None, image, initial_handles, arg, pinned)
+}
+
+/// Creates a process that knows its group but has not joined it yet.
+fn create_process_in(
+    group: Option<Arc<GroupObject>>,
+    image: &[u8],
+    initial_handles: Vec<HandleEntry>,
+    arg: u64,
+    pinned: bool,
+) -> Result<(ObjectKey, u64), i64> {
+    let (process_key, process) = create_process_suspended(image, arg, group, pinned)?;
     let slot = process_key.slot;
     {
         let mut handles = process.handles.lock();
@@ -3595,6 +3832,24 @@ fn process_display_request(
         .ok_or(ERR_NO_SPACE)
 }
 
+/// The group for a new process. Fails early if it has ended, while the caller still has the
+/// handles that it wants to pass on.
+fn spawn_group(process: &ProcessObject, handle: u64) -> Result<Option<Arc<GroupObject>>, i64> {
+    let group = if handle == 0 {
+        process.group.clone()
+    } else {
+        let entry = lookup_handle(process, handle, RIGHT_WRITE)?;
+        if entry.object.kind != ObjectKind::Group {
+            return Err(ERR_BAD_HANDLE);
+        }
+        Some(get_group(entry.object.slot).ok_or(ERR_BAD_HANDLE)?)
+    };
+    match group {
+        Some(group) if group.members.lock().ended => Err(ERR_CANCELED),
+        group => Ok(group),
+    }
+}
+
 fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
     let image_handle = args[0] as u64;
     let handles_ptr = args[1];
@@ -3603,6 +3858,10 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
     if handle_count > MAX_INITIAL_HANDLES {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
     }
+    let group = match spawn_group(process, args[4] as u64) {
+        Ok(group) => group,
+        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
+    };
     let image_entry = match lookup_handle(process, image_handle, RIGHT_EXECUTE) {
         Ok(entry) => entry,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
@@ -3646,7 +3905,8 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
             Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
         }
     }
-    let (child, pid) = match create_process_from_image(&image, initial_entries, arg, false) {
+    let created = create_process_in(group.clone(), &image, initial_entries, arg, false);
+    let (child, pid) = match created {
         Ok(child) => child,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
@@ -3658,7 +3918,10 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
         let _ = handles.remove(image_handle);
     }
     release_ref(image_entry.object);
-    let process_handle = match insert_handle_for(process, child, PROCESS_DEFAULT_RIGHTS, true) {
+    let joined = group.map_or(Ok(()), |group| group.add(child.slot));
+    let process_handle = match joined
+        .and_then(|()| insert_handle_for(process, child, PROCESS_DEFAULT_RIGHTS, true))
+    {
         Ok(handle) => handle,
         Err(error) => {
             cleanup_process_resources(child.slot);
@@ -3785,6 +4048,13 @@ fn run_process(cpu: usize, key: SlabKey) {
     // that came before would be noticed only at the next interrupt, and when it was the
     // end of the time slice, there would be none.
     let _ = framework::arch::disable_interrupts();
+    if process.state.lock().killed {
+        framework::arch::enable_interrupts();
+        timer::set_tick_deadline(cpu, None);
+        let _ = scheduler.current.lock().take();
+        mark_process_dead(key, EXIT_KILLED, false);
+        return;
+    }
     if must_reschedule(cpu) {
         framework::arch::enable_interrupts();
         timer::set_tick_deadline(cpu, None);
@@ -4005,7 +4275,7 @@ pub fn warm_up() {
         .filter_map(|_| {
             PROCESSES
                 .lock()
-                .insert(Arc::new(ProcessObject::new(0, false)))
+                .insert(Arc::new(ProcessObject::new(0, None, false)))
         })
         .collect::<Vec<_>>();
     let thread_keys = (0..4)
@@ -4064,6 +4334,9 @@ pub fn warm_up() {
             }))
         })
         .collect::<Vec<_>>();
+    let group_keys = (0..4)
+        .filter_map(|_| GROUPS.lock().insert(GroupObject::new(None).ok()?))
+        .collect::<Vec<_>>();
     let block_keys = (0..4)
         .filter_map(|_| {
             let (_, partition) = disks::partition(0)?;
@@ -4096,6 +4369,10 @@ pub fn warm_up() {
     }
     for key in initramfs_keys {
         let _ = INITRAMFS.lock().remove(key);
+    }
+    for key in group_keys {
+        let removed = GROUPS.lock().remove(key);
+        drop(removed);
     }
     for key in block_keys {
         let removed = BLOCKS.lock().remove(key);
@@ -4136,7 +4413,7 @@ fn start_init_image(
     arg: u64,
 ) -> Result<SlabKey, InitLoadError> {
     let (process_key, process) =
-        create_process_suspended(image, arg, true).map_err(InitLoadError::Process)?;
+        create_process_suspended(image, arg, None, true).map_err(InitLoadError::Process)?;
     let slot = process_key.slot;
     let setup = (|| -> Result<(), i64> {
         create_log_channel(&process)?;
@@ -4436,7 +4713,7 @@ pub fn selftest_input_queue() -> InputSelftest {
     }
     let removed = CHANNELS.lock().remove(slot);
     drop(removed);
-    let fake = ProcessObject::new(0, false);
+    let fake = ProcessObject::new(0, None, false);
     let handle = initial_handle(0);
     result.scope = matches!(lookup_handle(&fake, handle, 0), Err(ERR_BAD_HANDLE));
     result.pass =
@@ -4792,7 +5069,7 @@ pub fn run_timer_scenario(child_image: &'static [u8]) -> bool {
 /// Runs the child program twice, with these arguments and on these CPUs. Each of the two
 /// gets one end of a channel. Returns how long it took, or `None` when one failed.
 fn time_pair(child_image: &'static [u8], programs: [(u64, usize); 2]) -> Option<u64> {
-    let owner = ProcessObject::new(0, false);
+    let owner = ProcessObject::new(0, None, false);
     if !matches!(
         syscall_channel_create(&owner),
         DispatchOutcome::Return(result) if result.value > 0
@@ -4889,6 +5166,34 @@ pub fn run_forgotten_scenario(child_image: &'static [u8]) -> bool {
     run_until(Duration::from_secs(5), || {
         keys.iter().all(|key| get_process(*key).is_none())
     })
+}
+
+/// A program that ends others, alone and in groups. All that they have started has to be gone
+/// afterwards, although nobody has a handle to it.
+#[cfg(feature = "selftest")]
+pub fn run_kill_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    let before = (PROCESSES.lock().len(), GROUPS.lock().len());
+    let Some(image) = MEMORIES.lock().insert(Arc::new(MemoryObject {
+        backing: SpinLock::new(MemoryBacking::Static(child_image)),
+        refs: AtomicU32::new(1),
+        waiters: Waiters::new(),
+    })) else {
+        return (-1, false);
+    };
+    let entry = HandleEntry {
+        object: ObjectKey::new(ObjectKind::Memory, image),
+        rights: MEMORY_ALLOWED_RIGHTS,
+    };
+    let Ok(key) = spawn_kernel_process(child_image, vec![entry], 38, true) else {
+        return (-1, false);
+    };
+    let _ = wait_for_process_key(cpu::current_id(), key);
+    let code = get_process(key).and_then(|process| exit_code(&process));
+    reap_pinned();
+    let gone = run_until(Duration::from_secs(5), || {
+        (PROCESSES.lock().len(), GROUPS.lock().len()) == before
+    });
+    (code.unwrap_or(-1), gone && code == Some(EXIT_NORMAL))
 }
 
 /// Runs a program that takes all memory the kernel is willing to give.

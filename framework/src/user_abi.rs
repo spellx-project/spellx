@@ -24,6 +24,8 @@ pub const SYSCALL_CLOCK_READ: u64 = 18;
 pub const SYSCALL_SLEEP_UNTIL: u64 = 19;
 pub const SYSCALL_PARTITION_OPEN: u64 = 20;
 pub const SYSCALL_BLOCK_SIZE: u64 = 21;
+pub const SYSCALL_KILL: u64 = 22;
+pub const SYSCALL_GROUP_CREATE: u64 = 23;
 
 pub const RIGHT_READ: u32 = 1 << 0;
 pub const RIGHT_WRITE: u32 = 1 << 1;
@@ -33,7 +35,8 @@ pub const RIGHT_MAP: u32 = 1 << 4;
 pub const RIGHT_WAIT: u32 = 1 << 5;
 pub const RIGHT_SIGNAL: u32 = 1 << 6;
 pub const RIGHT_EXECUTE: u32 = 1 << 7;
-pub const RIGHTS_MASK: u32 = 0xff;
+pub const RIGHT_KILL: u32 = 1 << 8;
+pub const RIGHTS_MASK: u32 = 0x1ff;
 
 pub const ERR_INVALID_ARGUMENT: i64 = -1;
 pub const ERR_BAD_HANDLE: i64 = -2;
@@ -54,8 +57,12 @@ pub const MAX_CHANNEL_QUEUE: usize = 8;
 pub const MAX_HANDLE_TABLE: usize = 64;
 pub const MAX_INITIAL_HANDLES: usize = 8;
 pub const MAX_PROCESS_HANDLES: usize = 64;
+/// Groups inside each other.
+pub const MAX_GROUP_DEPTH: usize = 8;
 
 pub const EXIT_NORMAL: i64 = 0;
+/// Another program has ended it.
+pub const EXIT_KILLED: i64 = 253;
 pub const EXIT_FAULT: i64 = 254;
 
 pub const USER_STACK_TOP: usize = 0x0010_0000;

@@ -52,12 +52,14 @@ Rights bits:
 | 5 | `RIGHT_WAIT` | `0x20` |
 | 6 | `RIGHT_SIGNAL` | `0x40` |
 | 7 | `RIGHT_EXECUTE` | `0x80` |
+| 8 | `RIGHT_KILL` | `0x100` |
 
-`RIGHTS_MASK` is `0xff`. Allowed rights per object type:
+`RIGHTS_MASK` is `0x1ff`. Allowed rights per object type:
 
 | Object type | Allowed rights |
 |---|---|
-| Process | DUPLICATE, TRANSFER, WAIT |
+| Process | DUPLICATE, TRANSFER, WAIT, KILL |
+| Group | WRITE, DUPLICATE, TRANSFER, KILL |
 | Thread | DUPLICATE, TRANSFER, WAIT |
 | AddressSpace | DUPLICATE, TRANSFER, MAP |
 | MemoryObject | READ, WRITE, DUPLICATE, TRANSFER, MAP, EXECUTE |
@@ -81,6 +83,7 @@ Rights are never added after creation.
 | `MAX_HANDLE_TABLE` | 64 slots per process |
 | `MAX_PROCESS_HANDLES` | 64 slots per process |
 | `MAX_INITIAL_HANDLES` | 8 initial handles on `spawn` |
+| `MAX_GROUP_DEPTH` | 8 groups inside each other |
 | `MAX_INITRAMFS_PATH` | 64 path bytes in `initramfs_open` |
 | `RING_HEADER_SIZE` | 64 bytes |
 | `RING_SUBMIT_CAPACITY` | 8 submission entries |
@@ -163,7 +166,7 @@ the second return register sets it to 0.
 | 10 | `event_create` | none | Event handle | `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
 | 11 | `event_wait` | `event` | 0 on success | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED` |
 | 12 | `event_signal` | `event` | 0 on success | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED` |
-| 13 | `spawn` | `image`, `handles`, `handle_count`, `argument` | first result: Process handle, second result: pid | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_BAD_POINTER`, `ERR_INVALID_ARGUMENT`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
+| 13 | `spawn` | `image`, `handles`, `handle_count`, `argument`, `group` | first result: Process handle, second result: pid | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_BAD_POINTER`, `ERR_INVALID_ARGUMENT`, `ERR_NO_MEMORY`, `ERR_NO_SPACE`, `ERR_CANCELED` |
 | 14 | `process_wait` | `process` | exit code in 0..255 | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT` |
 | 15 | `yield` | none | 0 | none |
 | 16 | `memory_unmap` | `address` | 0 on success | `ERR_BAD_HANDLE`, `ERR_INVALID_ARGUMENT` |
@@ -172,6 +175,8 @@ the second return register sets it to 0.
 | 19 | `sleep_until` | `deadline`, `slack` | 0 when the time has come | none |
 | 20 | `partition_open` | `disks`, `index`, `info` | Block handle | `ERR_BAD_HANDLE`, `ERR_INVALID_ARGUMENT`, `ERR_NOT_FOUND`, `ERR_BAD_POINTER`, `ERR_NO_MEMORY`, `ERR_NO_SPACE` |
 | 21 | `block_size` | `block` | first: number of blocks, second: bytes in a block | `ERR_BAD_HANDLE` |
+| 22 | `kill` | `target` | 0 | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED` |
+| 23 | `group_create` | none | Group handle | `ERR_NO_MEMORY`, `ERR_NO_SPACE`, `ERR_CANCELED` |
 
 Details:
 
@@ -225,9 +230,17 @@ Details:
 - `spawn` creates a process with a fresh address space and a fresh handle table.
   The listed initial handles are moved out of the parent. The new process holds
   only those initial handles. The child exit status is observed with
-  `process_wait`.
+  `process_wait`. `group` is 0 for the group of the caller or a Group handle with WRITE.
 - `process_wait` returns the child exit status in the range 0..255. A process
-  killed by a user fault reports `EXIT_FAULT`, 254. Errors are negative.
+  killed by a user fault reports `EXIT_FAULT`, 254, and one that another program ended
+  reports `EXIT_KILLED`, 253. Errors are negative.
+- `kill` ends the process that a handle with KILL names, or every process of a group and of
+  the groups inside. The caller can be one of them. The call does not wait for the end, but
+  the processes never go on with their programs. Ending something that has ended already
+  succeeds.
+- `group_create` creates a group inside that of the caller. After `kill`, a group stays ended,
+  and `spawn` and `group_create` fail in it with `ERR_CANCELED`. Closing its handles ends
+  nothing. RFC 0008 gives the reasons.
 - `yield` gives up the CPU to another runnable process.
 - `clock_read` returns nanoseconds from about the start of the machine, the same for all
   programs. The clock never goes back and knows nothing about the date.
@@ -470,10 +483,11 @@ a process without these handles can reach neither.
 | -11 | `ERR_CANCELED` |
 | -12 | `ERR_DEVICE` |
 | 0 | `EXIT_NORMAL` |
+| 253 | `EXIT_KILLED` |
 | 254 | `EXIT_FAULT` |
 
-`exit` and `process_wait` use exit codes 0..255. A process killed by a user
-fault reports 254.
+`exit` and `process_wait` use exit codes 0..255. A process killed by a user fault reports
+254, and one that another program ended reports 253.
 
 ## Current status
 

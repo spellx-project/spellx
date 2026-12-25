@@ -213,16 +213,31 @@ pub fn event_signal(handle: u64) -> Result<(), i64> {
 }
 
 pub fn spawn(image: u64, handles: &[u64], arg: u64) -> Result<u64, i64> {
+    spawn_in(0, image, handles, arg)
+}
+
+/// Starts a program in a group instead of in that of the caller.
+pub fn spawn_in(group: u64, image: u64, handles: &[u64], arg: u64) -> Result<u64, i64> {
     let (first, _) = syscall_raw(
         abi::SYSCALL_SPAWN,
         image,
         handles.as_ptr() as u64,
         handles.len() as u64,
         arg,
-        0,
+        group,
         0,
     );
     result(first)
+}
+
+/// Creates a group inside that of the caller.
+pub fn group_create() -> Result<u64, i64> {
+    result(syscall_raw(abi::SYSCALL_GROUP_CREATE, 0, 0, 0, 0, 0, 0).0)
+}
+
+/// Ends a process, or every process of a group. They report `EXIT_KILLED`.
+pub fn kill(target: u64) -> Result<(), i64> {
+    result(syscall_raw(abi::SYSCALL_KILL, target, 0, 0, 0, 0, 0).0).map(|_| ())
 }
 
 pub fn process_wait(handle: u64) -> Result<i64, i64> {

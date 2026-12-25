@@ -33,6 +33,11 @@ fn main(arg: u64) -> ! {
         21..=28 => run_disk_user(arg - 21),
         29 => run_exiting_disk_reader(),
         30..=37 => run_journal(arg - 30),
+        38 => run_ender(),
+        39..=42 => run_forever(arg),
+        43 => run_starter(),
+        44 => run_nested(),
+        45 => run_ending_itself(),
         _ => runtime::exit(2),
     }
 }
@@ -45,6 +50,171 @@ fn run_calls() -> ! {
         refused += u32::from(runtime::handle_rights(0).is_err());
     }
     runtime::exit(i64::from(refused != 20_000))
+}
+
+const ENDLESS: core::ops::RangeInclusive<u64> = 39..=42;
+const STARTER: u64 = 43;
+const NESTED: u64 = 44;
+const ENDING_ITSELF: u64 = 45;
+
+/// Computes, waits for a message, sleeps or waits in a ring, and never ends by itself.
+fn run_forever(kind: u64) -> ! {
+    let Ok((first, _second)) = runtime::channel_create() else {
+        runtime::exit(1);
+    };
+    match kind {
+        40 => {
+            let _ = runtime::channel_read(first, &mut [0; 8], &mut []);
+        }
+        41 => {
+            let _ = runtime::sleep_until(u64::MAX, 0);
+        }
+        42 => {
+            if let Some((_, mut ring)) = create_test_ring() {
+                let _ = ring.push_read(1, first, 0, 0) && ring.push_wait_until(2, u64::MAX, 0);
+                let _ = ring.enter(1);
+            }
+        }
+        _ => loop {
+            core::hint::spin_loop();
+        },
+    }
+    // None of these waits can end.
+    runtime::exit(1);
+}
+
+/// Starts programs until somebody ends it, some of them in groups of their own.
+fn run_starter() -> ! {
+    let image = abi::initial_handle(0);
+    let mut kind = 0;
+    loop {
+        kind += 1;
+        let group = if kind % 3 == 0 {
+            runtime::group_create().unwrap_or(0)
+        } else {
+            0
+        };
+        // Most end by themselves, a few stay.
+        let argument = if kind < 8 { 39 + kind % 4 } else { 14 };
+        if let Ok(copy) = runtime::handle_duplicate(image, abi::RIGHT_EXECUTE) {
+            match runtime::spawn_in(group, copy, &[], argument) {
+                Ok(child) => {
+                    let _ = runtime::handle_close(child);
+                }
+                Err(_) => {
+                    let _ = runtime::handle_close(copy);
+                }
+            }
+        }
+        if group != 0 {
+            let _ = runtime::handle_close(group);
+        }
+    }
+}
+
+/// Starts this program again and gives it a copy of one of our handles.
+fn start_with(group: u64, handle: Option<u64>, argument: u64) -> Result<u64, i64> {
+    let image = runtime::handle_duplicate(abi::initial_handle(0), abi::RIGHT_EXECUTE)?;
+    let copy = match handle {
+        Some(handle) => {
+            let rights = runtime::handle_rights(handle)? as u32;
+            Some(runtime::handle_duplicate(handle, rights)?)
+        }
+        None => None,
+    };
+    let child = runtime::spawn_in(group, image, copy.as_slice(), argument);
+    if child.is_err() {
+        let _ = runtime::handle_close(image);
+        if let Some(copy) = copy {
+            let _ = runtime::handle_close(copy);
+        }
+    }
+    child
+}
+
+/// Starts itself in a new group inside its own until that is refused, and exits with the
+/// number of groups that were possible.
+fn run_nested() -> ! {
+    let image = Some(abi::initial_handle(0));
+    let group = match runtime::group_create() {
+        Ok(group) => group,
+        Err(abi::ERR_NO_SPACE) => runtime::exit(0),
+        Err(_) => runtime::exit(100),
+    };
+    let inner = start_with(group, image, NESTED).and_then(runtime::process_wait);
+    runtime::exit(inner.map_or(100, |groups| groups + 1))
+}
+
+/// Ends the group that it is in.
+fn run_ending_itself() -> ! {
+    let _ = runtime::kill(abi::initial_handle(0));
+    runtime::exit(1)
+}
+
+/// Ends other programs in every state that they can be in.
+fn run_ender() -> ! {
+    let image = abi::initial_handle(0);
+    let start = |group, argument| {
+        let handle = (argument == STARTER).then_some(image);
+        start_with(group, handle, argument)
+    };
+    let ended = |child| runtime::process_wait(child) == Ok(abi::EXIT_KILLED);
+    let mut code = 0;
+    let mut check = |number, pass: bool| {
+        if !pass && code == 0 {
+            code = number;
+        }
+    };
+    for round in 0..40u64 {
+        for argument in ENDLESS {
+            let Ok(child) = start(0, argument) else {
+                runtime::exit(1);
+            };
+            // Sometimes at once and sometimes when it has got further.
+            if round % 4 != 0 {
+                let _ = runtime::sleep_until(runtime::clock_read() + round * 40_000, 0);
+            }
+            check(2, runtime::kill(child).is_ok());
+            check(3, round % 2 == 0 || runtime::kill(child).is_ok());
+            check(4, ended(child));
+            check(5, runtime::kill(child).is_ok());
+            check(6, runtime::handle_close(child).is_ok());
+        }
+    }
+
+    // Without the right, a handle ends nothing.
+    let Ok(child) = start(0, 41) else {
+        runtime::exit(1);
+    };
+    let weak = runtime::handle_duplicate(child, abi::RIGHT_WAIT).unwrap_or(0);
+    check(7, runtime::kill(weak) == Err(abi::ERR_ACCESS_DENIED));
+    check(8, runtime::kill(image).is_err());
+    check(9, runtime::kill(child).is_ok() && ended(weak));
+
+    // A group takes along what its members start, wherever they put it.
+    for round in 0..5u64 {
+        let Ok(group) = runtime::group_create() else {
+            runtime::exit(1);
+        };
+        let children = [39, 40, STARTER, STARTER].map(|argument| start(group, argument));
+        let _ = runtime::sleep_until(runtime::clock_read() + round * 3_000_000, 0);
+        check(10, runtime::kill(group).is_ok());
+        for child in children {
+            check(11, child.is_ok_and(ended));
+        }
+        check(12, start(group, 14) == Err(abi::ERR_CANCELED));
+        check(13, runtime::handle_close(group).is_ok());
+    }
+
+    // Groups cannot be nested for ever, and a member can end its own.
+    let Ok(outer) = runtime::group_create() else {
+        runtime::exit(1);
+    };
+    let groups = start_with(outer, Some(image), NESTED).and_then(runtime::process_wait);
+    check(14, groups == Ok(abi::MAX_GROUP_DEPTH as i64 - 1));
+    check(15, start_with(outer, Some(outer), ENDING_ITSELF).is_ok_and(ended));
+    check(16, start(outer, 14) == Err(abi::ERR_CANCELED));
+    runtime::exit(code)
 }
 
 fn run_yielding() -> ! {
@@ -1143,9 +1313,9 @@ fn run_abuse() -> ! {
     let mut round = 0u32;
     while round < 6_000 {
         // Exit is left out, and so are the calls that wait: read and the two waits.
-        let number = match random.below(26) {
+        let number = match random.below(28) {
             0 | 3 | 11 | 14 => 1,
-            value if value < 22 => value,
+            value if value < 24 => value,
             _ => random.next(),
         };
         let mut args = [0u64; 6];
@@ -1168,7 +1338,7 @@ fn run_abuse() -> ! {
         if number == 1 && first > 0 {
             let _ = runtime::handle_close(second);
         }
-        if first > 0 && matches!(number, 1 | 4 | 7 | 10 | 20) {
+        if first > 0 && matches!(number, 1 | 4 | 7 | 10 | 20 | 23) {
             if let Some(slot) = handles.get_mut(random.below(8) as usize) {
                 let _ = runtime::handle_close(*slot);
                 *slot = first as u64;

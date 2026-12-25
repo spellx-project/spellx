@@ -125,6 +125,9 @@ pub trait PageTableArch {
     fn index(va: usize, level: usize) -> Option<usize>;
     fn table_descriptor(table_addr: usize) -> u64;
     fn leaf_descriptor(pa: usize, mapping: Mapping) -> u64;
+    /// A leaf for all addresses below one entry of a higher level, where the hardware
+    /// allows that.
+    fn block_descriptor(pa: usize, mapping: Mapping, level: usize) -> Option<u64>;
     fn table_address(entry: u64) -> Option<usize>;
     fn leaf_address(entry: u64) -> Option<usize>;
     fn decode_mapping(entry: u64) -> Option<Mapping>;
@@ -205,6 +208,11 @@ impl PageTableArch for AArch64 {
             entry |= Self::UXN;
         }
         entry
+    }
+
+    fn block_descriptor(pa: usize, mapping: Mapping, level: usize) -> Option<u64> {
+        // Bit 1 tells a table or page from a block.
+        matches!(level, 1 | 2).then(|| Self::leaf_descriptor(pa, mapping) & !0b10)
     }
 
     fn table_address(entry: u64) -> Option<usize> {
@@ -326,6 +334,10 @@ impl<const SVPBMT: bool> PageTableArch for RiscV<SVPBMT> {
             }
         };
         (ppn << 10) | flags | Self::VALID | pbmt
+    }
+
+    fn block_descriptor(pa: usize, mapping: Mapping, level: usize) -> Option<u64> {
+        (level <= Self::ROOT_LEVEL).then(|| Self::leaf_descriptor(pa, mapping))
     }
 
     fn table_address(entry: u64) -> Option<usize> {
@@ -491,7 +503,16 @@ impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
         if !A::valid_va(va) || !A::valid_pa(pa) {
             return Err(PageTableError::AddressOutOfRange);
         }
+        self.write_leaf(va, A::LEAF_LEVEL, A::leaf_descriptor(pa, mapping))
+    }
 
+    /// Creates the tables on the way to `leaf_level` and writes the entry there.
+    fn write_leaf(
+        &mut self,
+        va: usize,
+        leaf_level: usize,
+        leaf: u64,
+    ) -> Result<(), PageTableError> {
         let mut table = self.root;
         let mut level = A::ROOT_LEVEL;
         loop {
@@ -499,13 +520,12 @@ impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
             if index >= A::ENTRY_COUNT {
                 return Err(PageTableError::AddressOutOfRange);
             }
-            if level == A::LEAF_LEVEL {
+            if level == leaf_level {
                 let existing = self.storage.read_entry(table, index);
                 if existing != 0 {
                     return Err(PageTableError::AlreadyMapped);
                 }
-                self.storage
-                    .write_entry(table, index, A::leaf_descriptor(pa, mapping));
+                self.storage.write_entry(table, index, leaf);
                 return Ok(());
             }
 
@@ -559,6 +579,54 @@ impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
                 self.unmap_range(va, offset)?;
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+
+    /// Maps a range with the largest blocks that fit. Such a mapping is meant to stay: the
+    /// other functions do not split a block and fail when they meet one.
+    pub fn map_range_in_blocks(
+        &mut self,
+        va: usize,
+        pa: usize,
+        len: usize,
+        mapping: Mapping,
+    ) -> Result<(), PageTableError> {
+        if !va.is_multiple_of(PAGE_SIZE) || !pa.is_multiple_of(PAGE_SIZE) {
+            return Err(PageTableError::InvalidAlignment);
+        }
+        if !len.is_multiple_of(PAGE_SIZE) {
+            return Err(PageTableError::InvalidLength);
+        }
+        va.checked_add(len).ok_or(PageTableError::AddressOverflow)?;
+        let pa_end = pa.checked_add(len).ok_or(PageTableError::AddressOverflow)?;
+        if len != 0 && (!A::valid_va(va) || !A::valid_va(va + len - 1) || !A::valid_pa(pa_end - 1))
+        {
+            return Err(PageTableError::AddressOutOfRange);
+        }
+        let mut done = 0;
+        while done < len {
+            let (va, pa, left) = (va + done, pa + done, len - done);
+            // From the root down to the first size that fits.
+            let mut level = A::ROOT_LEVEL;
+            let mut size = PAGE_SIZE;
+            for _ in 0..A::ROOT_LEVEL.abs_diff(A::LEAF_LEVEL) {
+                size *= A::ENTRY_COUNT;
+            }
+            let leaf = loop {
+                if level == A::LEAF_LEVEL {
+                    break A::leaf_descriptor(pa, mapping);
+                }
+                let fits = size <= left && va.is_multiple_of(size) && pa.is_multiple_of(size);
+                let block = A::block_descriptor(pa, mapping, level);
+                if let (true, Some(block)) = (fits, block) {
+                    break block;
+                }
+                level = A::child_level(level).ok_or(PageTableError::InvalidDescriptor)?;
+                size /= A::ENTRY_COUNT;
+            };
+            self.write_leaf(va, level, leaf)?;
+            done += size;
         }
         Ok(())
     }
@@ -804,6 +872,77 @@ mod tests {
             assert_eq!(mapping, expected);
             assert!(!(A::leaf_writable(entry) && A::leaf_executable(entry)));
         }
+    }
+
+    /// The level of the leaf for an address, the leaf, and the address that it gives.
+    fn walk<A: PageTableArch>(
+        table: &PageTable<A, MemoryStorage>,
+        va: usize,
+    ) -> Option<(usize, u64)> {
+        let (mut base, mut level) = (table.root(), A::ROOT_LEVEL);
+        loop {
+            let entry = table.storage.read_entry(base, A::index(va, level)?);
+            let Some(next) = A::table_address(entry).filter(|_| level != A::LEAF_LEVEL) else {
+                return (entry != 0).then_some((level, entry));
+            };
+            base = next;
+            level = A::child_level(level)?;
+        }
+    }
+
+    fn blocks_cover_a_range<A: PageTableArch>(levels: [usize; 3]) {
+        const MIB: usize = 1 << 20;
+        const GIB: usize = 1 << 30;
+        // One page, a 2 MiB block, one of 1 GiB, a 2 MiB block and two pages.
+        let start = GIB - 2 * MIB - PAGE_SIZE;
+        let len = GIB + 4 * MIB + 3 * PAGE_SIZE;
+        let va = !((8 << 30) - 1) + start;
+        let mut table = PageTable::<A, _>::new(MemoryStorage::new(16)).expect("table");
+        table
+            .map_range_in_blocks(va, start, len, Mapping::ReadWrite)
+            .expect("map");
+        let [page, small, large] = levels;
+        for (offset, level) in [
+            (0, page),
+            (PAGE_SIZE, small),
+            (2 * MIB, small),
+            (2 * MIB + PAGE_SIZE, large),
+            (GIB + PAGE_SIZE, large),
+            (GIB + 2 * MIB + PAGE_SIZE, small),
+            (GIB + 4 * MIB + PAGE_SIZE, page),
+            (GIB + 4 * MIB + 2 * PAGE_SIZE, page),
+        ] {
+            let (found, entry) = walk(&table, va + offset).expect("mapped");
+            assert_eq!(found, level, "at {offset:#x}");
+            let expected = if level == page {
+                A::leaf_descriptor(start + offset, Mapping::ReadWrite)
+            } else {
+                let size = if level == small { 2 * MIB } else { GIB };
+                A::block_descriptor((start + offset) & !(size - 1), Mapping::ReadWrite, level)
+                    .expect("block")
+            };
+            assert_eq!(entry, expected);
+        }
+        assert!(walk(&table, va - PAGE_SIZE).is_none());
+        assert!(walk(&table, va + len).is_none());
+        // Nothing replaces or splits a block.
+        let inside = va + 2 * MIB + PAGE_SIZE;
+        assert!(table.map_page(inside, 0, Mapping::ReadWrite).is_err());
+        assert!(table.unmap_page(inside).is_err());
+        assert_eq!(
+            table.map_range_in_blocks(va, 0, PAGE_SIZE, Mapping::ReadWrite),
+            Err(PageTableError::AlreadyMapped)
+        );
+    }
+
+    #[test]
+    fn blocks_are_used_where_they_fit() {
+        blocks_cover_a_range::<AArch64>([3, 2, 1]);
+        blocks_cover_a_range::<RiscV<true>>([0, 1, 2]);
+        // Bits 0 and 1 of an AArch64 block are 0b01, those of a page 0b11.
+        let block = AArch64::block_descriptor(0x4000_0000, Mapping::ReadWrite, 1);
+        assert_eq!(block.map(|entry| entry & 0b11), Some(0b01));
+        assert_eq!(AArch64::block_descriptor(0, Mapping::ReadWrite, 0), None);
     }
 
     #[test]

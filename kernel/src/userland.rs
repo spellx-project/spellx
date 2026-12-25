@@ -4431,6 +4431,7 @@ pub fn warm_up() {
     // More than any test runs at the same time.
     const PROGRAMS: usize = 128;
     const CHANNELS_IN_USE: usize = 3200;
+    const OTHER_OBJECTS: usize = 1024;
     for id in 0..cpu::count().min(MAX_CPUS) {
         if let Some(scheduler) = cpu_scheduler(id) {
             let mut queue = scheduler.queue.lock();
@@ -4469,7 +4470,7 @@ pub fn warm_up() {
             }))
         })
         .collect::<Vec<_>>();
-    let memory_keys = (0..4)
+    let memory_keys = (0..OTHER_OBJECTS)
         .filter_map(|_| {
             MEMORIES.lock().insert(Arc::new(MemoryObject::new(
                 MemoryBacking::Static(&[]),
@@ -4484,7 +4485,7 @@ pub fn warm_up() {
                 .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
         })
         .collect::<Vec<_>>();
-    let event_keys = (0..4)
+    let event_keys = (0..OTHER_OBJECTS)
         .filter_map(|_| {
             EVENTS
                 .lock()
@@ -4499,7 +4500,7 @@ pub fn warm_up() {
             }))
         })
         .collect::<Vec<_>>();
-    let group_keys = (0..4)
+    let group_keys = (0..OTHER_OBJECTS)
         .filter_map(|_| GROUPS.lock().insert(GroupObject::new(None).ok()?))
         .collect::<Vec<_>>();
     let block_keys = (0..4)

@@ -4257,31 +4257,33 @@ pub fn init_trap_handler() {
 }
 
 pub fn warm_up() {
+    // More than any test runs at the same time.
+    const PROGRAMS: usize = 128;
     for id in 0..cpu::count().min(MAX_CPUS) {
         if let Some(scheduler) = cpu_scheduler(id) {
             let mut queue = scheduler.queue.lock();
-            for _ in 0..8 {
+            for _ in 0..PROGRAMS {
                 queue.push_back(SlabKey {
                     index: u32::MAX,
                     generation: 0,
                 });
             }
-            for _ in 0..8 {
+            for _ in 0..PROGRAMS {
                 let _ = queue.pop_front();
             }
         }
     }
-    let process_keys = (0..4)
+    let process_keys = (0..PROGRAMS)
         .filter_map(|_| {
             PROCESSES
                 .lock()
                 .insert(Arc::new(ProcessObject::new(0, None, false)))
         })
         .collect::<Vec<_>>();
-    let thread_keys = (0..4)
+    let thread_keys = (0..PROGRAMS)
         .filter_map(|_| THREADS.lock().insert(()))
         .collect::<Vec<_>>();
-    let space_keys = (0..4)
+    let space_keys = (0..PROGRAMS)
         .filter_map(|_| {
             let space = UserSpace::new().ok()?;
             SPACES.lock().insert(Arc::new(AddressSpaceObject {

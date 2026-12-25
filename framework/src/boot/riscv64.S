@@ -24,11 +24,21 @@ _start:
 2:
     lla t0, SPELLX_BOOT_HART_ID
     sd s2, 0(t0)
-    // Build a minimal Sv39 root with a 1 GiB identity gigapage at 0x80000000
-    // and a 1 GiB high mapping for the kernel window.
+    // Build a minimal Sv39 root. The lower half maps the first 256 GiB at their physical
+    // addresses with pages of 1 GiB, because the firmware can put the devicetree anywhere
+    // in RAM. One page in the upper half is for the kernel, which lies at 0x80000000.
     lla t0, __boot_root
+    li t1, 0xcf
+    li t2, 256
+    li t3, 1 << 28
+    mv t4, t0
+3:
+    sd t1, 0(t4)
+    add t1, t1, t3
+    addi t4, t4, 8
+    addi t2, t2, -1
+    bnez t2, 3b
     li t1, 0x200000cf
-    sd t1, 16(t0)
     li t2, 0x810
     add t3, t0, t2
     sd t1, 0(t3)

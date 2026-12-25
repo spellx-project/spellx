@@ -78,8 +78,9 @@ hands a `BootContext` to the kernel.
 
 - OpenSBI starts the kernel in S-mode at `0x80200000`, with the hart id in `a0` and
   the devicetree address in `a1`.
-- The early tables map one gigabyte at `0x80000000` twice: at its physical address
-  and in the kernel window.
+- The early tables map the first 256 GiB at their physical addresses, because the
+  devicetree can lie anywhere in RAM, and the gigabyte at `0x80000000` also in the kernel
+  window.
 
 ### Devicetree
 

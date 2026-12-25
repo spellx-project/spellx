@@ -42,6 +42,8 @@ fn main(arg: u64) -> ! {
         47 => run_limiter(),
         48 => run_taker(),
         49 => run_limited_starter(),
+        50 => run_crowds(),
+        _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
     }
 }
@@ -64,6 +66,8 @@ const NESTED: u64 = 44;
 const ENDING_ITSELF: u64 = 45;
 const TAKER: u64 = 48;
 const LIMITED_STARTER: u64 = 49;
+/// With a number for the random calls in the higher bits.
+const CROWD_MEMBER: u64 = 51;
 
 /// Computes, waits for a message, sleeps or waits in a ring, and never ends by itself.
 fn run_forever(kind: u64) -> ! {
@@ -1600,6 +1604,205 @@ fn run_abuse() -> ! {
         round += 1;
     }
     runtime::exit(0)
+}
+
+/// Starts groups of programs that do random things to each other, and ends each group in the
+/// middle of it.
+fn run_crowds() -> ! {
+    let mut random = Random(0x4352_4f57_4453);
+    for _ in 0..CROWDS {
+        if start_crowd(&mut random).is_err() {
+            runtime::exit(1);
+        }
+    }
+    runtime::exit(0)
+}
+
+const CROWDS: u32 = 25;
+
+fn start_crowd(random: &mut Random) -> Result<(), i64> {
+    let image = abi::initial_handle(0);
+    let group = runtime::group_create()?;
+    runtime::group_limit(group, abi::RESOURCE_MEMORY, 8 * 1024 * 1024)?;
+    runtime::group_limit(group, abi::RESOURCE_PROGRAMS, 12)?;
+    let (first, second) = runtime::channel_create()?;
+    let event = runtime::event_create()?;
+    let shared = [
+        (first, CHANNEL_RIGHTS),
+        (second, CHANNEL_RIGHTS),
+        (event, runtime::handle_rights(event)?),
+        (image, IMAGE_RIGHTS),
+        // Without the right to end the group or to change its limits.
+        (group, abi::RIGHT_WRITE | abi::RIGHT_DUPLICATE | abi::RIGHT_TRANSFER),
+    ];
+    for _ in 0..4 {
+        let mut handles = [0; 5];
+        for (slot, (handle, rights)) in handles.iter_mut().zip(shared) {
+            *slot = runtime::handle_duplicate(handle, rights)?;
+        }
+        let image = runtime::handle_duplicate(image, abi::RIGHT_EXECUTE)?;
+        let argument = CROWD_MEMBER | random.below(1 << 32) << 8;
+        match runtime::spawn_in(group, image, &handles, argument) {
+            Ok(member) => runtime::handle_close(member)?,
+            // The first ones have started so many others that the group is full.
+            Err(abi::ERR_NO_SPACE | abi::ERR_NO_MEMORY) => {
+                for handle in handles.into_iter().chain([image]) {
+                    runtime::handle_close(handle)?;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for handle in [first, second, event] {
+        runtime::handle_close(handle)?;
+    }
+    let time = 2_000_000 + random.below(15_000_000);
+    runtime::sleep_until(runtime::clock_read() + time, 0)?;
+    runtime::kill(group)?;
+    for _ in 0..2000 {
+        if runtime::group_usage(group, abi::RESOURCE_MEMORY) == Ok(0) {
+            return runtime::handle_close(group);
+        }
+        runtime::sleep_until(runtime::clock_read() + 1_000_000, 0)?;
+    }
+    // Something of the group is still there.
+    Err(abi::ERR_CANCELED)
+}
+
+const IMAGE_RIGHTS: u32 = abi::RIGHT_EXECUTE | abi::RIGHT_DUPLICATE | abi::RIGHT_TRANSFER;
+
+/// Does random things with all that it can reach, until somebody ends it or it gets stuck.
+fn run_crowd_member(seed: u64) -> ! {
+    let mut random = Random(seed);
+    let mut handles = [0; 24];
+    for (index, slot) in handles.iter_mut().enumerate().take(5) {
+        *slot = abi::initial_handle(index as u32);
+    }
+    let Ok(memory) = runtime::memory_create(8192) else {
+        runtime::exit(1);
+    };
+    let Ok(area) = runtime::memory_map(memory) else {
+        runtime::exit(1);
+    };
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        runtime::exit(1);
+    };
+    loop {
+        let mut pick = || {
+            let index = random.below(24) as usize;
+            handles.get(index).copied().unwrap_or(0)
+        };
+        let (first, second, third) = (pick(), pick(), pick());
+        let place = area + random.below(8192 - 256);
+        let mut found = [0; 2];
+        match random.below(40) {
+            0..=3 => {
+                if let Ok((one, two)) = runtime::channel_create() {
+                    found = [one, two];
+                }
+            }
+            4..=11 => {
+                let list = [first, second];
+                let count = random.below(3) as usize;
+                let list = list.get(..count).unwrap_or(&[]);
+                let _ = runtime::channel_write(third, b"crowd", list);
+            }
+            12..=15 => {
+                let _ = ring.push_read(1, first, place, 64);
+            }
+            16 => {
+                let _ = ring.push_event_wait(2, first);
+            }
+            17 => {
+                let _ = ring.push_process_wait(3, first);
+            }
+            18 => {
+                let deadline = runtime::clock_read() + random.below(300_000);
+                let _ = ring.push_wait_until(4, deadline, random.below(100_000));
+            }
+            19 => {
+                let _ = ring.push_cancel(5, random.below(6));
+            }
+            20..=22 => {
+                let _ = ring.enter(0);
+                while let Some(completion) = ring.pop_completion() {
+                    found = [completion.handles[0], completion.handles[1]];
+                }
+            }
+            23 | 24 => found[0] = runtime::event_create().unwrap_or(0),
+            25 | 26 => {
+                let _ = runtime::event_signal(first);
+            }
+            27 | 28 => {
+                let rights = runtime::handle_rights(first).unwrap_or(0);
+                found[0] = runtime::handle_duplicate(first, rights).unwrap_or(0);
+            }
+            29 => found[0] = runtime::memory_create(random.below(90_000) as usize).unwrap_or(0),
+            30 => {
+                if let Ok(address) = runtime::memory_map(first) {
+                    if random.below(2) == 0 {
+                        let _ = runtime::memory_unmap(address);
+                    }
+                }
+            }
+            31 | 32 => {
+                let image = runtime::handle_duplicate(abi::initial_handle(3), abi::RIGHT_EXECUTE);
+                let argument = match random.below(4) {
+                    0 => 39 + random.below(4),
+                    1 => 14,
+                    _ => CROWD_MEMBER | random.next() << 8,
+                };
+                let group = if random.below(3) == 0 { second } else { 0 };
+                if let Ok(image) = image {
+                    found[0] = runtime::spawn_in(group, image, &[first], argument).unwrap_or(0);
+                    let _ = runtime::handle_close(image);
+                }
+            }
+            33 => found[0] = runtime::group_create().unwrap_or(0),
+            34 if random.below(4) == 0 => {
+                let _ = runtime::kill(first);
+            }
+            // These can wait for ever.
+            35 if random.below(100) == 0 => {
+                let _ = runtime::event_wait(first);
+            }
+            36 if random.below(100) == 0 => {
+                let _ = runtime::process_wait(first);
+            }
+            37 if random.below(20) == 0 => {
+                let _ = runtime::syscall_raw(3, first, place, 64, 0, 0, 0);
+            }
+            38 => {
+                let mut near = [0; 8];
+                for (slot, handle) in near.iter_mut().zip(handles) {
+                    *slot = handle;
+                }
+                let number = 1 + random.below(24);
+                let mut args = [0; 6];
+                for slot in &mut args {
+                    *slot = random_argument(&mut random, &near, area);
+                }
+                let [a, b, c, d, e, f] = args;
+                // Waiting calls would stop most members soon.
+                if !matches!(number, 3 | 9 | 11 | 14 | 19) {
+                    let _ = runtime::syscall_raw(number, a, b, c, d, e, f);
+                }
+            }
+            _ => {
+                let _ = runtime::yield_now();
+            }
+        }
+        for handle in found {
+            let index = random.below(24) as usize;
+            // The first five are never forgotten, so that there is always something to do.
+            if let (true, Some(slot)) = (handle != 0 && index >= 5, handles.get_mut(index)) {
+                if *slot != ring_handle {
+                    let _ = runtime::handle_close(*slot);
+                }
+                *slot = handle;
+            }
+        }
+    }
 }
 
 fn run_ping(first: bool) -> ! {

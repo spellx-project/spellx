@@ -5354,6 +5354,12 @@ pub fn run_limits_scenario(child_image: &'static [u8]) -> (i64, bool) {
     run_with_image(child_image, 47)
 }
 
+/// Programs that do random things to each other until they are ended.
+#[cfg(feature = "selftest")]
+pub fn run_crowds_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 50)
+}
+
 /// Runs a program that gets its own image, and checks that the kernel has as many objects
 /// afterwards as before. Returns the exit code too.
 #[cfg(feature = "selftest")]

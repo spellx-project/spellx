@@ -778,6 +778,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: limits for groups code={limits_code} pass={limited}\n"
     ));
+    let (crowds_code, crowds) = userland::run_crowds_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: random programs code={crowds_code} pass={crowds}\n"
+    ));
     let damaged = userland::run_damaged_program_scenario(user_images::INIT_IMAGE);
     print_args(format_args!("selftest: damaged programs pass={damaged}\n"));
     let kernel_tasks = tasks::selftest();

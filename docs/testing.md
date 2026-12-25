@@ -58,7 +58,8 @@ kernel, starts it, checks what it prints and returns an error if a line is missi
 The feature `selftest` adds tests to the kernel that need a running machine: CPU start,
 interrupts, timers, stacks, memory for devices, kernel tasks, the scheduler, and programs
 that use every system call, crash, take all memory or call the kernel with random
-arguments. Each test prints one line, and the last line is the verdict:
+arguments. Groups of programs also do random things to each other and are ended in the
+middle of it, after which the kernel must have as many objects as before. Each test prints one line, and the last line is the verdict:
 
 ```
 selftest: channel ping across cpus pass=true

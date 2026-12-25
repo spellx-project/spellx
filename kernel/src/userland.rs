@@ -4401,6 +4401,7 @@ pub fn secondary_loop(cpu: usize) -> ! {
 
 /// What the first CPU does after init has ended. Programs that init has started go on, and
 /// so do the interrupts that come to this CPU.
+#[cfg(not(any(feature = "galaxy-a30s", feature = "auto-reboot")))]
 pub fn run_programs() -> ! {
     run_on(cpu::current_id())
 }

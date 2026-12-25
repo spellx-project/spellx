@@ -5,16 +5,21 @@
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
+use core::time::Duration;
 
 pub use class_irq::ControllerInfo;
 use class_irq::{InterruptSpecifier, IrqController, IrqError};
 
 use crate::spin::{IrqSpinLock, SpinLock};
+use crate::timer::{Sleep, Timer};
 
 const MAX_IRQ_SLOTS: usize = 1024;
 const MAX_CLAIMS_PER_TRAP: usize = 64;
+/// Interrupts without a reason in a row that a line may have before it has to pause.
+const USELESS_LIMIT: u32 = 100;
+const LONGEST_PAUSE: Duration = Duration::from_millis(100);
 
 struct ControllerHolder(Box<dyn IrqController>);
 
@@ -26,6 +31,8 @@ static CONTROLLER: SpinLock<Option<ControllerHolder>> = SpinLock::new(None);
 
 struct IrqSlot {
     pending: AtomicBool,
+    /// Interrupts in a row for which the driver found no reason.
+    useless: AtomicU32,
     waker: IrqSpinLock<Option<Waker>>,
 }
 
@@ -33,6 +40,7 @@ impl IrqSlot {
     const fn new() -> Self {
         Self {
             pending: AtomicBool::new(false),
+            useless: AtomicU32::new(0),
             waker: IrqSpinLock::new(None),
         }
     }
@@ -59,6 +67,29 @@ impl Irq {
         IrqWait {
             irq: self,
             activated: false,
+            pause: None,
+        }
+    }
+
+    /// Says whether the device had a reason for the last interrupt. A line that keeps
+    /// interrupting without one would take all the time of its CPU. After a hundred of
+    /// them in a row, `wait` enables it only after a pause that grows up to 100 ms. The
+    /// first interrupt with a reason ends this.
+    pub fn had_reason(&self, reason: bool) {
+        let Some(slot) = SLOTS.get(self.number as usize) else {
+            return;
+        };
+        if reason {
+            slot.useless.store(0, Ordering::Relaxed);
+            return;
+        }
+        let useless = slot.useless.load(Ordering::Relaxed).saturating_add(1);
+        slot.useless.store(useless, Ordering::Relaxed);
+        if useless == USELESS_LIMIT {
+            crate::log::global().error(format_args!(
+                "interrupt {}: {USELESS_LIMIT} in a row without a reason, slowed down",
+                self.number
+            ));
         }
     }
 
@@ -75,16 +106,27 @@ impl Irq {
     }
 }
 
+/// How long a line stays off after this many interrupts in a row without a reason.
+fn pause_after(useless: u32) -> Option<Duration> {
+    let over = useless.checked_sub(USELESS_LIMIT)?;
+    let pause = Duration::from_millis(1 << over.min(7));
+    Some(pause.min(LONGEST_PAUSE))
+}
+
 pub struct IrqWait<'a> {
     irq: &'a Irq,
     activated: bool,
+    pause: Option<Sleep>,
 }
 
 impl Future for IrqWait<'_> {
     type Output = Result<(), IrqError>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let slot = match SLOTS.get(self.irq.number as usize) {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: nothing moves out of the future. `pause` is only used pinned and is
+        // dropped in place.
+        let this = unsafe { self.get_unchecked_mut() };
+        let slot = match SLOTS.get(this.irq.number as usize) {
             Some(slot) => slot,
             None => return Poll::Ready(Err(IrqError::InvalidNumber)),
         };
@@ -97,9 +139,18 @@ impl Future for IrqWait<'_> {
             *slot.waker.lock() = None;
             return Poll::Ready(Ok(()));
         }
-        if !self.activated {
-            self.activated = true;
-            if let Err(error) = activate(self.irq.number) {
+        if !this.activated {
+            if this.pause.is_none() {
+                this.pause = pause_after(slot.useless.load(Ordering::Relaxed)).map(Timer::sleep);
+            }
+            if let Some(pause) = &mut this.pause {
+                // SAFETY: the future is pinned, and so is what lies in it.
+                if unsafe { Pin::new_unchecked(pause) }.poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+            this.activated = true;
+            if let Err(error) = activate(this.irq.number) {
                 *slot.waker.lock() = None;
                 return Poll::Ready(Err(error));
             }
@@ -232,5 +283,29 @@ pub(crate) fn dispatch() {
                 let _ = holder.0.as_mut().eoi(number);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_without_a_reason_pauses_until_it_has_one() {
+        let irq = Irq::new(1000);
+        let useless = || SLOTS[1000].useless.load(Ordering::Relaxed);
+        for _ in 0..USELESS_LIMIT - 1 {
+            irq.had_reason(false);
+        }
+        assert_eq!(pause_after(useless()), None);
+        irq.had_reason(false);
+        assert_eq!(pause_after(useless()), Some(Duration::from_millis(1)));
+        for _ in 0..3 {
+            irq.had_reason(false);
+        }
+        assert_eq!(pause_after(useless()), Some(Duration::from_millis(8)));
+        assert_eq!(pause_after(u32::MAX), Some(LONGEST_PAUSE));
+        irq.had_reason(true);
+        assert_eq!(pause_after(useless()), None);
     }
 }

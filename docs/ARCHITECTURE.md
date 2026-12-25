@@ -216,6 +216,10 @@ and completes the interrupt. The controller lock is held only for the claim and 
 the completion, never while other code runs. The timer and interrupts between CPUs
 are handled directly.
 
+Drivers say after each interrupt whether their device had a reason for it. A line that
+interrupts a hundred times in a row without one goes into the kernel log and is then
+enabled at most every 100 ms, so a broken device cannot take a CPU away from the rest.
+
 CPUs signal each other with interrupt 0 of the GIC or through SBI. The GICv2 driver
 sends it to all CPUs, because the devicetree does not say which CPU belongs to which
 target bit.

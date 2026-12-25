@@ -78,6 +78,7 @@ impl Serial for Pl011 {
                     UARTIMSC.write(&self.mmio, 0)?;
                     UARTICR.write(&self.mmio, TXIC)?;
                     result.map_err(|_| SerialError::Device)?;
+                    self.irq.had_reason(UARTFR.read(&self.mmio)? & TXFF == 0);
                 } else {
                     core::hint::spin_loop();
                 }
@@ -104,6 +105,7 @@ impl Serial for Pl011 {
                     UARTIMSC.write(&self.mmio, 0)?;
                     UARTICR.write(&self.mmio, RXIC)?;
                     result.map_err(|_| SerialError::Device)?;
+                    self.irq.had_reason(UARTFR.read(&self.mmio)? & RXFE == 0);
                 } else {
                     core::hint::spin_loop();
                 }

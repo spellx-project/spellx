@@ -174,6 +174,7 @@ impl Device {
     pub fn take_interrupt(&self) -> Result<Interrupt, DriverError> {
         let status = INTERRUPT_STATUS.read(&self.mmio)?;
         let known = status & (INTERRUPT_QUEUE | INTERRUPT_CONFIG);
+        self.irq.had_reason(known != 0);
         if known != 0 {
             INTERRUPT_ACK.write(&self.mmio, known)?;
         }

@@ -78,6 +78,10 @@ Then implement the trait. These rules keep a driver from taking the kernel down:
 - Wait with `self.irq.wait().await`. The line is enabled while something waits and is
   disabled again when the interrupt arrives. Clear the cause in the device before the next
   wait, or it arrives at once.
+- Call `self.irq.had_reason(...)` after each interrupt and say whether the device had one. A
+  line that is stuck, or shared with a device without a driver, would otherwise keep a CPU
+  busy for ever. After a hundred interrupts in a row without a reason, the line is enabled
+  only every 100 ms. The bus code does this for virtio drivers.
 - Put a limit on every loop that polls a register.
 - Expect wrong values from the device. Check a length or an index that it reports before
   using it.

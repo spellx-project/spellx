@@ -70,6 +70,7 @@ impl Serial for Ns16550 {
                     let result = self.irq.wait().await;
                     IER.write(&self.mmio, 0)?;
                     result.map_err(|_| SerialError::Device)?;
+                    self.irq.had_reason(LSR.read(&self.mmio)? & THRE != 0);
                 } else {
                     core::hint::spin_loop();
                 }
@@ -94,6 +95,7 @@ impl Serial for Ns16550 {
                     let result = self.irq.wait().await;
                     IER.write(&self.mmio, 0)?;
                     result.map_err(|_| SerialError::Device)?;
+                    self.irq.had_reason(LSR.read(&self.mmio)? & DR != 0);
                 } else {
                     core::hint::spin_loop();
                 }

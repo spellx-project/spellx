@@ -102,8 +102,11 @@ are handed out. `Frame`, `FrameRange` and `FrameSpan` own their memory and give 
 back when they are dropped.
 
 The kernel heap sits on top. Objects of up to 1024 bytes share pages in seven size
-classes, and larger ones take whole frames. A page goes back with its last object. When
-there is no memory left for the kernel itself, it writes a panic record and stops.
+classes, and larger ones take whole frames. Each CPU keeps up to 32 freed objects of
+every class, at most a page of memory per class, and reuses them without a lock that
+other CPUs want. A page goes back with its last object. An allocation that finds no
+memory first collects what the CPUs keep. When there is still none left for the kernel
+itself, it writes a panic record and stops.
 Programs are refused before that: the last 4 MiB belong to the kernel, see
 [Handles](handles.md).
 

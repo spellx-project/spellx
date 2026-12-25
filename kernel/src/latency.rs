@@ -4,6 +4,7 @@
 //! numbers are printed and not judged: they depend on the machine, and in QEMU they
 //! only show whether a change made something much slower.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +22,9 @@ const SYSCALLS: u32 = 20_000;
 /// Messages in each direction, see `PING_ROUNDS` in the child program.
 const ROUND_TRIPS: u32 = 1_000;
 const SAMPLES: usize = 101;
+/// Small objects that each CPU allocates and frees again, a few at a time.
+const HEAP_OBJECTS: u32 = 32_000;
+const HEAP_LIVE: usize = 16;
 const LIMIT: Duration = Duration::from_secs(5);
 
 pub struct Report {
@@ -31,6 +35,9 @@ pub struct Report {
     pub wake_idle: Spread,
     pub wake_busy: Spread,
     pub timer: Spread,
+    /// One small object allocated and freed, on one CPU and on all at the same time.
+    pub heap_one_cpu: Duration,
+    pub heap_all_cpus: Duration,
     pub complete: bool,
 }
 
@@ -143,6 +150,46 @@ fn timer_latency(target: usize) -> Option<Spread> {
         .flatten()
 }
 
+/// Allocates and frees small objects on the first `cpus` CPUs at the same time.
+/// Returns the time of the slowest CPU.
+fn heap_time(cpus: usize) -> Option<u64> {
+    let times: Arc<Vec<AtomicU64>> = Arc::new((0..cpus).map(|_| AtomicU64::new(0)).collect());
+    let ready = Arc::new(AtomicU64::new(0));
+    for target in 0..cpus {
+        let times = times.clone();
+        let ready = ready.clone();
+        spawn(target, Priority::Normal, async move {
+            let mut live = [const { None::<Box<[u8; 64]>> }; HEAP_LIVE];
+            ready.fetch_add(1, Ordering::AcqRel);
+            let start = timer_counter();
+            // The others may never come when the measurement has failed.
+            let limit = duration_to_ticks(Timer::frequency_hz(), LIMIT);
+            while ready.load(Ordering::Acquire) != cpus as u64 {
+                if timer_counter().wrapping_sub(start) > limit {
+                    return;
+                }
+                core::hint::spin_loop();
+            }
+            let start = timer_counter();
+            for _ in 0..HEAP_OBJECTS / HEAP_LIVE as u32 {
+                for slot in &mut live {
+                    *slot = core::hint::black_box(Some(Box::new([0; 64])));
+                }
+                live = [const { None }; HEAP_LIVE];
+            }
+            let elapsed = timer_counter().wrapping_sub(start);
+            if let Some(time) = times.get(target) {
+                time.store(elapsed.max(1), Ordering::Release);
+            }
+        })
+        .ok()?;
+    }
+    let measured = || times.iter().all(|time| time.load(Ordering::Acquire) != 0);
+    userland::run_until(LIMIT, measured)
+        .then(|| times.iter().map(|time| time.load(Ordering::Acquire)).max())
+        .flatten()
+}
+
 pub fn run(child_image: &'static [u8]) -> Report {
     let target = cpu::count() - 1;
     let here = cpu::current_id();
@@ -153,13 +200,17 @@ pub fn run(child_image: &'static [u8]) -> Report {
     let idle = wake_latency(target, false);
     let busy = wake_latency(target, true);
     let timer = timer_latency(target);
+    let heap_one = heap_time(1);
+    let heap_all = heap_time(cpu::count());
     let complete = process.is_some()
         && calls.is_some()
         && same.is_some()
         && other.is_some()
         && idle.is_some()
         && busy.is_some()
-        && timer.is_some();
+        && timer.is_some()
+        && heap_one.is_some()
+        && heap_all.is_some();
     let process = duration(process.unwrap_or(0));
     Report {
         process,
@@ -169,6 +220,8 @@ pub fn run(child_image: &'static [u8]) -> Report {
         wake_idle: idle.unwrap_or_default(),
         wake_busy: busy.unwrap_or_default(),
         timer: timer.unwrap_or_default(),
+        heap_one_cpu: duration(heap_one.unwrap_or(0)) / HEAP_OBJECTS,
+        heap_all_cpus: duration(heap_all.unwrap_or(0)) / HEAP_OBJECTS,
         complete,
     }
 }

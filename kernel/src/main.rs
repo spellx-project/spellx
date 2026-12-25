@@ -786,6 +786,11 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         latency.wake_idle, latency.wake_busy, latency.timer
     ));
     print_args(format_args!(
+        "latency: heap_ns={} heap_all_cpus_ns={}\n",
+        latency.heap_one_cpu.as_nanos(),
+        latency.heap_all_cpus.as_nanos()
+    ));
+    print_args(format_args!(
         "selftest: latency measured pass={}\n",
         latency.complete
     ));
@@ -831,6 +836,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     ));
     // Objects that stay may keep a page of each size class that was free before.
     let restored = || {
+        framework::mm::heap::release_cached();
         let frames = framework::mm::frame::GLOBAL.stats();
         framework::mm::heap::objects() == objects_before
             && frames.free + framework::mm::heap::CLASS_COUNT >= user_frames_before.free

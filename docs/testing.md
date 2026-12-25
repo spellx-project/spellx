@@ -97,14 +97,15 @@ The lines that start with `latency:` are measurements, not tests:
 | `wake_ns` | from waking an urgent task to its first instruction on a sleeping CPU |
 | `wake_busy_ns` | the same on a CPU that runs a normal task |
 | `timer_late_ns` | how late a sleep of one millisecond ends |
-
+| `heap_ns` | allocating a small object and freeing it again |
+| `heap_all_cpus_ns` | the same while every CPU does it |
 | `disk_read_us` | the median time to read 4 KiB from a disk |
 | `disk_mb_per_s` | reading a partition in requests of 1 MiB |
 | `file_mb_per_s` | reading a file, once from an image without compression and once with it |
 
-The three values with two numbers are the median and the worst of 101 samples. Compare only optimised builds
-from the same computer. QEMU translates code and has no real caches, so its numbers say
-nothing about a phone.
+The three values with two numbers are the median and the worst of 101 samples. Compare
+only optimised builds from the same computer. QEMU translates code and has no real
+caches, so its numbers say nothing about a phone.
 
 ## Writing a test
 

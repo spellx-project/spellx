@@ -1414,7 +1414,7 @@ fn kmain(context: framework::BootContext) -> ! {
                         #[cfg(not(feature = "auto-reboot"))]
                         {
                             let _ = ok;
-                            arch::halt()
+                            userland::run_programs()
                         }
                     }
                 }
@@ -1426,7 +1426,7 @@ fn kmain(context: framework::BootContext) -> ! {
                     auto_reboot("boot");
 
                     #[cfg(not(feature = "auto-reboot"))]
-                    arch::halt()
+                    userland::run_programs()
                 }
             }
         }

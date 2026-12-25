@@ -4319,7 +4319,7 @@ pub fn run_until(limit: Duration, done: impl Fn() -> bool) -> bool {
     }
 }
 
-fn secondary_loop_inner(cpu: usize) {
+fn run_on(cpu: usize) -> ! {
     loop {
         let epoch = wake_epoch();
         if run_next(cpu) {
@@ -4359,10 +4359,13 @@ fn secondary_loop_inner(cpu: usize) {
 
 pub fn secondary_loop(cpu: usize) -> ! {
     start_tasks();
-    secondary_loop_inner(cpu);
-    loop {
-        framework::arch::wait_for_interrupt();
-    }
+    run_on(cpu)
+}
+
+/// What the first CPU does after init has ended. Programs that init has started go on, and
+/// so do the interrupts that come to this CPU.
+pub fn run_programs() -> ! {
+    run_on(cpu::current_id())
 }
 
 /// Creates the task threads of this CPU. Without them the CPU still runs programs.

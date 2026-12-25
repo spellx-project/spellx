@@ -210,6 +210,7 @@ for expected in \
     "selftest: user registers pass=true" \
     "selftest: kernel tasks finished=" \
     "selftest: many sleeps polls=" \
+    "selftest: lock order kinds=" \
     "selftest: dma cache maintenance pass=true" \
     "latency: process_us=" \
     "selftest: latency measured pass=true" \

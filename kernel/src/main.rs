@@ -1282,6 +1282,11 @@ fn kmain(context: framework::BootContext) -> ! {
                     tasks::STACK_SIZE
                 ));
                 passed &= task_stacks_ok;
+                let (kinds, orders, all_checked) = framework::spin::orders_checked();
+                print_args(format_args!(
+                    "selftest: lock order kinds={kinds} orders={orders} pass={all_checked}\n"
+                ));
+                passed &= all_checked;
                 passed &= platform_ok;
                 passed &= boot_initramfs_ok;
                 #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]

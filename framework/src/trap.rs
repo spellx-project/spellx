@@ -353,12 +353,12 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame, kind: usize) {
     // the dedicated exception stack.
     let frame = unsafe { &mut *frame };
     if kind == 1 {
-        crate::irq::dispatch();
+        crate::lock_order::in_handler(crate::irq::dispatch);
         crate::thread::after_interrupt(frame);
         return;
     }
     if kind == 4 {
-        crate::irq::dispatch();
+        crate::lock_order::in_handler(crate::irq::dispatch);
         if frame.is_user() {
             dispatch_user_trap(frame, UserEvent::Interrupt);
         }
@@ -401,7 +401,7 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
     // dedicated exception stack.
     let frame = unsafe { &mut *frame };
     if is_interrupt {
-        match code {
+        crate::lock_order::in_handler(|| match code {
             1 => {
                 riscv64::clear_software_interrupt();
                 crate::ipi::handle();
@@ -409,7 +409,7 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
             5 => crate::timer::handle_timer_trap(),
             9 => crate::irq::dispatch(),
             _ => {}
-        }
+        });
         if frame.is_user() {
             dispatch_user_trap(frame, UserEvent::Interrupt);
         } else {

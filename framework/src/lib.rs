@@ -26,6 +26,11 @@ pub mod gicv3;
 pub mod initramfs;
 pub mod ipi;
 pub mod irq;
+#[cfg(all(debug_assertions, any(target_os = "none", test)))]
+mod lock_order;
+#[cfg(not(all(debug_assertions, any(target_os = "none", test))))]
+#[path = "lock_order_off.rs"]
+mod lock_order;
 pub mod log;
 pub mod mm;
 pub mod mmio;

@@ -326,6 +326,9 @@ Rules that keep the order free of cycles:
 - The backing of a memory object is locked before an address space.
 - No lock is held while a program runs.
 
+Builds with debug assertions check all of this while they run and panic before a CPU waits
+in a contradicting order, see [Tests](testing.md).
+
 Console output uses a lock of its own. A panic goes on without it after a while, so a
 report from inside a locked section still appears.
 

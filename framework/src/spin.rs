@@ -6,7 +6,14 @@ use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::lock_order::{self, Class};
+
+/// A lock that waits in a loop, for data that is only held for a short time.
+///
+/// Builds with debug assertions check the order in which locks are taken and panic if two
+/// CPUs could wait for each other.
 pub struct SpinLock<T> {
+    class: Class,
     locked: AtomicBool,
     value: UnsafeCell<T>,
 }
@@ -16,16 +23,20 @@ pub struct SpinLock<T> {
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
+    #[track_caller]
     pub const fn new(value: T) -> Self {
         Self {
+            class: Class::new(),
             locked: AtomicBool::new(false),
             value: UnsafeCell::new(value),
         }
     }
 
+    #[track_caller]
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         // A kernel thread must not lose the CPU from here until the release.
         crate::cpu::lock_taken();
+        lock_order::before_lock(&self.class, true);
         loop {
             if self
                 .locked
@@ -43,13 +54,16 @@ impl<T> SpinLock<T> {
         }
     }
 
+    #[track_caller]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         crate::cpu::lock_taken();
+        lock_order::before_lock(&self.class, false);
         if self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            lock_order::after_unlock(&self.class);
             crate::cpu::lock_released();
             return None;
         }
@@ -90,6 +104,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        lock_order::after_unlock(&self.lock.class);
         crate::cpu::lock_released();
     }
 }
@@ -104,12 +119,14 @@ pub struct IrqSpinLock<T> {
 }
 
 impl<T> IrqSpinLock<T> {
+    #[track_caller]
     pub const fn new(value: T) -> Self {
         Self {
             inner: SpinLock::new(value),
         }
     }
 
+    #[track_caller]
     pub fn lock(&self) -> IrqSpinLockGuard<'_, T> {
         let interrupts = crate::arch::disable_interrupts();
         IrqSpinLockGuard {
@@ -145,4 +162,10 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
         unsafe { ManuallyDrop::drop(&mut self.guard) };
         crate::arch::restore_interrupts(self.interrupts);
     }
+}
+
+/// How many kinds of locks and orders between them were checked so far, and whether there
+/// was room for all of them. Nothing is checked without debug assertions.
+pub fn orders_checked() -> (usize, usize, bool) {
+    lock_order::seen()
 }

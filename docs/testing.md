@@ -68,6 +68,22 @@ The script gives the kernel two disk images. The kernel and programs read and wr
 from all CPUs. The kernel also reads the files in two file systems and starts a program from
 there. The script then checks that what the kernel wrote is in the image.
 
+Search the output for `pass=false` to find what failed. If the output just stops, the test
+after the last line hangs. The same image runs on a phone, see
+[Galaxy A30s](devices/galaxy-a30s.md).
+
+The timer test compares 300 interrupts with the clock. It fails when the computer is so
+busy that QEMU does not get its share, and so it runs up to three times.
+
+### Locks
+
+Builds with debug assertions remember which locks were taken while another was held, and
+which ones interrupt handlers use. They panic with `locks can deadlock` when two orders
+contradict each other, even if no CPU had to wait. The panic names the places where the
+locks were made. A lock counts together with all others made at the same place, so two of
+them must not be held at once. The line `selftest: lock order` says how many kinds of locks
+and orders the run has seen. Only code that ran is checked, so a new path needs a test.
+
 ### Power cuts
 
 A disk may lose what nobody has flushed. To test this, a program on every CPU writes
@@ -76,13 +92,6 @@ every flush. After the run, `storage/examples/power_cuts.rs` goes through this l
 moment it builds eight disks that a power cut could have left behind, with some of the
 writes that came after the last flush and without the others. On each of them, the record
 with the last number has to be complete.
-
-Search the output for `pass=false` to find what failed. If the output just stops, the test
-after the last line hangs. The same image runs on a phone, see
-[Galaxy A30s](devices/galaxy-a30s.md).
-
-The timer test compares 300 interrupts with the clock. It fails when the computer is so
-busy that QEMU does not get its share, and so it runs up to three times.
 
 ### Latency
 

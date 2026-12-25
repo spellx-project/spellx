@@ -340,6 +340,22 @@ in a contradicting order, see [Tests](testing.md).
 Console output uses a lock of its own. A panic goes on without it after a while, so a
 report from inside a locked section still appears.
 
+### CPUs that are stuck
+
+Two CPUs check the others every 4 seconds, and less often while all of them sleep. A CPU
+that has not run an urgent task for 10 seconds although it was asked to is reported on the
+console and in ramoops, once, and again when it reacts:
+
+```
+cpu 2 has not reacted for 12004 ms, program 2, system call 2, locks made at kernel/src/userland.rs:879
+```
+
+The locks are those that the CPU holds or waits for, the last one at the end, and are only
+known with debug assertions. Usually several CPUs are reported, because they wait for a lock
+of the one that causes it: the one in a system call is the first to look at. The check runs
+in the timer interrupt and uses neither the heap nor a table of the kernel, so it still works
+when their locks are the problem. Nothing is stopped or reset.
+
 ## Drivers and boards
 
 The build combines `device.toml`, the devicetree and every `driver.toml` into a

@@ -28,7 +28,7 @@ use storage::Range;
 use crate::alarms::{self, Alarm, AlarmId};
 use crate::elf::{self, ElfError};
 use crate::transfers::{self, Action, Place, Transfer};
-use crate::{disks, tasks};
+use crate::{disks, stuck, tasks};
 
 const PROCESS_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const GROUP_ALLOWED_RIGHTS: u32 =
@@ -854,7 +854,13 @@ struct CpuScheduler {
     preempt: AtomicBool,
     /// Whether normal kernel tasks run before the next program.
     tasks_first: AtomicBool,
+    /// The number of the program, or 0, for `activity`.
+    program: AtomicU64,
+    /// The system call that the program is in, or `NO_CALL`.
+    call: AtomicU64,
 }
+
+const NO_CALL: u64 = u64::MAX;
 
 impl CpuScheduler {
     const fn new() -> Self {
@@ -864,6 +870,8 @@ impl CpuScheduler {
             idle: AtomicBool::new(true),
             preempt: AtomicBool::new(false),
             tasks_first: AtomicBool::new(false),
+            program: AtomicU64::new(0),
+            call: AtomicU64::new(NO_CALL),
         }
     }
 }
@@ -2467,7 +2475,7 @@ fn user_trap_handler(frame: &mut TrapFrame, event: UserEvent) -> UserAction {
             UserAction::Leave
         }
         UserEvent::Interrupt => continue_or_leave(cpu, frame),
-        UserEvent::Syscall => match dispatch_syscall(cpu, frame) {
+        UserEvent::Syscall => match note_call(cpu, frame, dispatch_syscall) {
             DispatchOutcome::Return(result) => {
                 frame.set_result(result.value as usize, result.extra as usize);
                 continue_or_leave(cpu, frame)
@@ -2547,6 +2555,33 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         framework::user::switch_to_kernel_page_tables();
     }
     enqueue_on_cpu(target, key, &process);
+}
+
+/// Remembers which system call this CPU is in while it runs.
+fn note_call<T>(cpu: usize, frame: &mut TrapFrame, call: fn(usize, &mut TrapFrame) -> T) -> T {
+    let Some(scheduler) = cpu_scheduler(cpu) else {
+        return call(cpu, frame);
+    };
+    let number = frame.syscall_number() as u64;
+    scheduler.call.store(number, Ordering::Relaxed);
+    let result = call(cpu, frame);
+    scheduler.call.store(NO_CALL, Ordering::Relaxed);
+    result
+}
+
+/// The number of the program that a CPU runs, or 0, and the system call that it is in. Takes
+/// no locks.
+pub fn activity(cpu: usize) -> (u64, Option<u64>) {
+    let Some(scheduler) = cpu_scheduler(cpu) else {
+        return (0, None);
+    };
+    let call = scheduler.call.load(Ordering::Relaxed);
+    let program = scheduler.program.load(Ordering::Relaxed);
+    (program, (call != NO_CALL).then_some(call))
+}
+
+pub fn is_idle(cpu: usize) -> bool {
+    cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.idle.load(Ordering::Acquire))
 }
 
 fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
@@ -4234,7 +4269,9 @@ fn run_process(cpu: usize, key: SlabKey) {
         enqueue_on_cpu(cpu, key, &process);
         return;
     }
+    scheduler.program.store(process.pid, Ordering::Relaxed);
     let _ = user::enter_user(root, &frame);
+    scheduler.program.store(0, Ordering::Relaxed);
     #[cfg(feature = "selftest")]
     if let Some(cpus) =
         PROTECTION_CHECKS.get(usize::from(framework::mm::kernel::cpu_protections_active()))
@@ -4376,6 +4413,12 @@ pub fn start_tasks() {
     let cpu = cpu::current_id();
     if framework::task::spawn(cpu, Priority::Urgent, alarms::serve()).is_err() {
         framework::console::write(b"tasks: programs have no timers on this cpu\n");
+    }
+    // Nothing is lost without them but the report about a CPU that is stuck.
+    let _ = framework::task::spawn(cpu, Priority::Urgent, stuck::answer(cpu));
+    #[cfg(not(feature = "selftest"))]
+    if cpu < 2 {
+        stuck::start_watching();
     }
 }
 

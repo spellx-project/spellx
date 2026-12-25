@@ -7,8 +7,8 @@ use crate::spin::SpinLock;
 
 const EARLY_CAPACITY: usize = 12288;
 
-/// Attempts to take the console lock during a panic before going on without it.
-const PANIC_LOCK_ATTEMPTS: usize = 1_000_000;
+/// Attempts to take the console lock for a report before going on without it.
+const REPORT_LOCK_ATTEMPTS: usize = 1_000_000;
 
 static EARLY_LOG: AppendLog<EARLY_CAPACITY> = AppendLog::new();
 
@@ -37,6 +37,16 @@ pub fn early_log() -> &'static [u8] {
 }
 
 pub fn write(bytes: &[u8]) {
+    write_with(bytes, in_panic);
+}
+
+/// Writes although another CPU may never give the console back. The lines of both can mix.
+pub fn write_report(bytes: &[u8]) {
+    write_with(bytes, || true);
+}
+
+/// Goes on without the lock after a while if `impatient` says so.
+fn write_with(bytes: &[u8], impatient: fn() -> bool) {
     crate::arch::without_interrupts(|| {
         let mut attempts = 0usize;
         // The code that failed may hold the lock itself, and its report matters
@@ -45,9 +55,9 @@ pub fn write(bytes: &[u8]) {
             if let Some(guard) = WRITE_LOCK.try_lock() {
                 break Some(guard);
             }
-            if in_panic() {
+            if impatient() {
                 attempts += 1;
-                if attempts > PANIC_LOCK_ATTEMPTS {
+                if attempts > REPORT_LOCK_ATTEMPTS {
                     break None;
                 }
             }

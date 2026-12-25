@@ -2,6 +2,8 @@
 
 //! What takes the place of `lock_order` in builds that do not check locks.
 
+use core::panic::Location;
+
 pub(crate) struct Class;
 
 impl Class {
@@ -21,4 +23,8 @@ pub(crate) fn in_handler(handler: impl FnOnce()) {
 
 pub(crate) fn seen() -> (usize, usize, bool) {
     (0, 0, true)
+}
+
+pub(crate) fn held(_: usize) -> impl Iterator<Item = &'static Location<'static>> {
+    core::iter::empty()
 }

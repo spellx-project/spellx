@@ -164,6 +164,12 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
     }
 }
 
+/// Where the locks were made that a CPU holds or waits for, the last one at the end. Only
+/// known with debug assertions.
+pub fn locks_of(cpu: usize) -> impl Iterator<Item = &'static core::panic::Location<'static>> {
+    lock_order::held(cpu)
+}
+
 /// How many kinds of locks and orders between them were checked so far, and whether there
 /// was room for all of them. Nothing is checked without debug assertions.
 pub fn orders_checked() -> (usize, usize, bool) {

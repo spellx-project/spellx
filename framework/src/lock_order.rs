@@ -310,6 +310,19 @@ pub(crate) fn after_unlock(class: &Class) {
     });
 }
 
+/// Where the locks were made that a CPU holds or waits for, the last one at the end. The CPU
+/// may change them at the same time.
+pub(crate) fn held(cpu: usize) -> impl Iterator<Item = &'static Location<'static>> {
+    let cpu = HELD.get(cpu);
+    let count = cpu.map_or(0, |cpu| cpu.count.load(Ordering::Relaxed));
+    let classes = cpu.map_or(&[][..], |cpu| &cpu.classes);
+    classes.iter().take(count).filter_map(|class| {
+        let place = PLACES.get(usize::from(class.load(Ordering::Relaxed)))?;
+        // SAFETY: the table only holds places that live forever.
+        unsafe { place.load(Ordering::Relaxed).as_ref() }
+    })
+}
+
 /// Marks the time that this CPU spends in an interrupt handler.
 #[cfg(target_os = "none")]
 pub(crate) fn in_handler(handler: impl FnOnce()) {

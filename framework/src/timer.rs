@@ -25,11 +25,14 @@ static TIMER_IRQ: AtomicU32 = AtomicU32::new(INVALID_IRQ);
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 static TICK_HOOK: IrqSpinLock<Option<fn(usize)>> = IrqSpinLock::new(None);
+pub type WatchHook = fn(usize) -> Duration;
+static WATCH_HOOK: IrqSpinLock<Option<WatchHook>> = IrqSpinLock::new(None);
 
 struct CpuTimer {
     programmed: AtomicU64,
     interrupt_count: AtomicU64,
     tick_deadline: AtomicU64,
+    watch_deadline: AtomicU64,
     sleeps: IrqSpinLock<SleepQueue>,
     interval: IrqSpinLock<IntervalState>,
 }
@@ -40,6 +43,7 @@ impl CpuTimer {
             programmed: AtomicU64::new(u64::MAX),
             interrupt_count: AtomicU64::new(0),
             tick_deadline: AtomicU64::new(u64::MAX),
+            watch_deadline: AtomicU64::new(u64::MAX),
             sleeps: IrqSpinLock::new(SleepQueue::new()),
             interval: IrqSpinLock::new(IntervalState::new()),
         }
@@ -342,6 +346,17 @@ pub fn set_tick_deadline(cpu: usize, deadline: Option<u64>) {
         timer
             .tick_deadline
             .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+        reprogram_cpu(cpu);
+    }
+}
+
+/// Calls `hook` in the timer interrupt of this CPU, now and then again each time after as
+/// long as it returned. Unlike a task, it also runs while the CPU waits for a lock.
+pub fn watch(hook: WatchHook) {
+    *WATCH_HOOK.lock() = Some(hook);
+    let cpu = cpu::current_id();
+    if let Some(timer) = cpu_timer(cpu) {
+        timer.watch_deadline.store(counter(), Ordering::Release);
         reprogram_cpu(cpu);
     }
 }
@@ -761,6 +776,7 @@ fn reprogram_cpu(cpu: usize) {
 fn earliest_deadline(timer: &CpuTimer) -> Option<u64> {
     // A deadline that has come stays here until its interrupt has served it.
     let tick = timer.tick_deadline.load(Ordering::Acquire);
+    let tick = tick.min(timer.watch_deadline.load(Ordering::Acquire));
     let tick = (tick != u64::MAX).then_some(tick);
     let sleep = timer.sleeps.lock().first_deadline();
     match (tick, sleep) {
@@ -873,6 +889,12 @@ pub(crate) fn timer_expired(cpu: usize) {
             hook(cpu);
         }
     }
+    if now >= timer.watch_deadline.load(Ordering::Acquire) {
+        let hook = *WATCH_HOOK.lock();
+        let next = hook.map(|hook| duration_to_ticks(frequency(), hook(cpu)));
+        let next = next.map_or(u64::MAX, |ticks| counter().saturating_add(ticks.max(1)));
+        timer.watch_deadline.store(next, Ordering::Release);
+    }
     // The interrupt is here, so the hardware is armed whatever `programmed` says.
     // Trusting it could leave the timer asserted and this handler running forever.
     reprogram_masked(cpu, true);
@@ -905,6 +927,8 @@ mod tests {
         assert_eq!(earliest_deadline(&timer), Some(100));
         assert!(timer.sleeps.lock().pop_reached(100).is_some());
         assert_eq!(earliest_deadline(&timer), Some(170));
+        timer.watch_deadline.store(130, Ordering::Release);
+        assert_eq!(earliest_deadline(&timer), Some(130));
     }
 
     #[test]

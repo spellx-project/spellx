@@ -40,6 +40,8 @@ mod disks;
 mod elf;
 #[cfg(feature = "selftest")]
 mod latency;
+#[cfg_attr(any(feature = "selftest-wx", feature = "a30s-probe"), allow(dead_code))]
+mod stuck;
 mod tasks;
 mod transfers;
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
@@ -793,6 +795,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         kernel_tasks.program_us,
         kernel_tasks.pass
     ));
+    let (stuck_ms, stuck_ok) = stuck::selftest();
+    print_args(format_args!(
+        "selftest: stuck cpu found_ms={stuck_ms} pass={stuck_ok}\n"
+    ));
     let (sleep_polls, sleeps_ok) = tasks::many_sleeps();
     print_args(format_args!(
         "selftest: many sleeps polls={sleep_polls} pass={sleeps_ok}\n"
@@ -922,6 +928,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && registers
         && kernel_tasks.pass
         && sleeps_ok
+        && stuck_ok
         && dma
         && latency.complete
         && abuse

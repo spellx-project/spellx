@@ -152,6 +152,23 @@ impl UserSpace {
         UserRoot(self.table.root())
     }
 
+    /// Frames that hold the page tables. They stay in use until the space is dropped.
+    pub fn table_frames(&self) -> usize {
+        self.table.storage().tables.len()
+    }
+
+    /// The most frames that mapping `len` bytes can take for tables.
+    pub fn table_frames_for(len: usize) -> usize {
+        let mut frames = 0;
+        let mut covered = PAGE_SIZE;
+        for _ in 0..Platform::ROOT_LEVEL.abs_diff(Platform::LEAF_LEVEL) {
+            covered = covered.saturating_mul(Platform::ENTRY_COUNT);
+            // The range can begin and end in the middle of a table.
+            frames += len / covered + 2;
+        }
+        frames
+    }
+
     /// Maps all of `span`. The caller keeps the span alive until the mapping is
     /// gone from every CPU.
     pub fn map_span(

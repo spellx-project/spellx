@@ -774,6 +774,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: channels in channels code={nesting_code} pass={nested}\n"
     ));
+    let (limits_code, limited) = userland::run_limits_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: limits for groups code={limits_code} pass={limited}\n"
+    ));
     let damaged = userland::run_damaged_program_scenario(user_images::INIT_IMAGE);
     print_args(format_args!("selftest: damaged programs pass={damaged}\n"));
     let kernel_tasks = tasks::selftest();

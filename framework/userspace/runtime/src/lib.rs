@@ -235,6 +235,17 @@ pub fn group_create() -> Result<u64, i64> {
     result(syscall_raw(abi::SYSCALL_GROUP_CREATE, 0, 0, 0, 0, 0, 0).0)
 }
 
+/// Limits what the programs of a group and of the groups inside can use together:
+/// `RESOURCE_MEMORY` in bytes or `RESOURCE_PROGRAMS`. Needs KILL. `u64::MAX` is no limit.
+pub fn group_limit(group: u64, resource: u64, limit: u64) -> Result<(), i64> {
+    result(syscall_raw(abi::SYSCALL_GROUP_LIMIT, group, resource, limit, 0, 0, 0).0).map(|_| ())
+}
+
+/// How much of a resource a group uses now. Needs READ.
+pub fn group_usage(group: u64, resource: u64) -> Result<u64, i64> {
+    result(syscall_raw(abi::SYSCALL_GROUP_USAGE, group, resource, 0, 0, 0, 0).0)
+}
+
 /// Ends a process, or every process of a group. They report `EXIT_KILLED`.
 pub fn kill(target: u64) -> Result<(), i64> {
     result(syscall_raw(abi::SYSCALL_KILL, target, 0, 0, 0, 0, 0).0).map(|_| ())

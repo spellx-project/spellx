@@ -79,7 +79,15 @@ fn usize_from_u64(value: u64) -> Option<usize> {
     usize::try_from(value).ok()
 }
 
-pub fn load_image(image: &[u8]) -> Result<LoadedImage, ElfError> {
+/// Asks `reserve` before it takes this many bytes for the program.
+pub fn load_image(
+    image: &[u8],
+    mut reserve: impl FnMut(usize) -> bool,
+) -> Result<LoadedImage, ElfError> {
+    let mut allocate = |pages: usize| {
+        let bytes = pages.checked_mul(PAGE_SIZE)?;
+        reserve(bytes).then(|| FrameSpan::allocate(pages))?
+    };
     let ident = image.get(..16).ok_or(ElfError::InvalidHeader)?;
     if ident.get(..4) != Some(b"\x7fELF".as_slice())
         || ident.get(4) != Some(&2)
@@ -185,7 +193,7 @@ pub fn load_image(image: &[u8]) -> Result<LoadedImage, ElfError> {
                 }
             }
 
-            let mut span = FrameSpan::allocate(pages).ok_or(ElfError::OutOfMemory)?;
+            let mut span = allocate(pages).ok_or(ElfError::OutOfMemory)?;
             if filesz > 0 {
                 let source = image
                     .get(offset..file_end)
@@ -213,7 +221,7 @@ pub fn load_image(image: &[u8]) -> Result<LoadedImage, ElfError> {
         return Err(ElfError::EntryNotExecutable);
     }
 
-    let stack_span = FrameSpan::allocate(USER_STACK_PAGES).ok_or(ElfError::OutOfMemory)?;
+    let stack_span = allocate(USER_STACK_PAGES).ok_or(ElfError::OutOfMemory)?;
     space
         .map_span(stack_bottom, &stack_span, Mapping::UserReadWrite)
         .map_err(ElfError::User)?;

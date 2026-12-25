@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod arch;
 pub mod boot;
+pub mod budget;
 pub mod console;
 pub mod cpu;
 pub mod dma;

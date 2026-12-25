@@ -59,7 +59,7 @@ Rights bits:
 | Object type | Allowed rights |
 |---|---|
 | Process | DUPLICATE, TRANSFER, WAIT, KILL |
-| Group | WRITE, DUPLICATE, TRANSFER, KILL |
+| Group | READ, WRITE, DUPLICATE, TRANSFER, KILL |
 | Thread | DUPLICATE, TRANSFER, WAIT |
 | AddressSpace | DUPLICATE, TRANSFER, MAP |
 | MemoryObject | READ, WRITE, DUPLICATE, TRANSFER, MAP, EXECUTE |
@@ -178,6 +178,8 @@ the second return register sets it to 0.
 | 21 | `block_size` | `block` | first: number of blocks, second: bytes in a block | `ERR_BAD_HANDLE` |
 | 22 | `kill` | `target` | 0 | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED` |
 | 23 | `group_create` | none | Group handle | `ERR_NO_MEMORY`, `ERR_NO_SPACE`, `ERR_CANCELED` |
+| 24 | `group_limit` | `group`, `resource`, `limit` | 0 | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT` |
+| 25 | `group_usage` | `group`, `resource` | how much is in use | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT` |
 
 Details:
 
@@ -244,6 +246,11 @@ Details:
 - `group_create` creates a group inside that of the caller. After `kill`, a group stays ended,
   and `spawn` and `group_create` fail in it with `ERR_CANCELED`. Closing its handles ends
   nothing. RFC 0008 gives the reasons.
+- `group_limit` limits what the programs of a group and of the groups inside use together:
+  resource 0 is memory in bytes and 1 the number of programs that run. It needs KILL. The
+  largest number means no limit. Calls that would use more memory then fail with
+  `ERR_NO_MEMORY`, and `spawn` fails with `ERR_NO_SPACE` when there are too many programs. A
+  limit below what is in use ends nothing. `group_usage` needs READ. RFC 0009 says what counts.
 - `yield` gives up the CPU to another runnable process.
 - `clock_read` returns nanoseconds from about the start of the machine, the same for all
   programs. The clock never goes back and knows nothing about the date.

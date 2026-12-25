@@ -26,6 +26,12 @@ pub const SYSCALL_PARTITION_OPEN: u64 = 20;
 pub const SYSCALL_BLOCK_SIZE: u64 = 21;
 pub const SYSCALL_KILL: u64 = 22;
 pub const SYSCALL_GROUP_CREATE: u64 = 23;
+pub const SYSCALL_GROUP_LIMIT: u64 = 24;
+pub const SYSCALL_GROUP_USAGE: u64 = 25;
+
+/// What `group_limit` and `group_usage` speak of: bytes of memory, and programs that run.
+pub const RESOURCE_MEMORY: u64 = 0;
+pub const RESOURCE_PROGRAMS: u64 = 1;
 
 pub const RIGHT_READ: u32 = 1 << 0;
 pub const RIGHT_WRITE: u32 = 1 << 1;

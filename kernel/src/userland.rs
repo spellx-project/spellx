@@ -10,6 +10,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, O
 use core::time::Duration;
 
 use framework::boot;
+use framework::budget::{Budget, Charge, Resource};
 use framework::cpu::{self, MAX_CPUS};
 use framework::framebuffer::{DamageRect, Framebuffer};
 use framework::initramfs;
@@ -20,7 +21,7 @@ use framework::spin::SpinLock;
 use framework::task::Priority;
 use framework::timer::{self, Timer};
 use framework::trap::{self, TrapFrame, UserAction, UserEvent};
-use framework::user::{self, UserSpace};
+use framework::user::{self, UserError, UserSpace};
 use framework::user_abi::*;
 use storage::Range;
 
@@ -30,7 +31,8 @@ use crate::transfers::{self, Action, Place, Transfer};
 use crate::{disks, tasks};
 
 const PROCESS_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
-const GROUP_ALLOWED_RIGHTS: u32 = RIGHT_WRITE | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+const GROUP_ALLOWED_RIGHTS: u32 =
+    RIGHT_READ | RIGHT_WRITE | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const THREAD_ALLOWED_RIGHTS: u32 = RIGHT_WAIT | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const SPACE_ALLOWED_RIGHTS: u32 = RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const CHANNEL_DEFAULT_RIGHTS: u32 = RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
@@ -391,10 +393,27 @@ impl Waiters {
     }
 }
 
-#[derive(Clone)]
 struct Message {
     bytes: Vec<u8>,
     handles: Vec<HandleEntry>,
+    /// Belongs to the sender until somebody reads the message.
+    _charge: Charge,
+}
+
+impl Message {
+    fn from_kernel(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            handles: Vec::new(),
+            _charge: Charge::none(),
+        }
+    }
+}
+
+/// About what an object takes in the kernel, with its place in the table and the memory
+/// that the heap adds.
+const fn object_cost<T>() -> usize {
+    size_of::<T>() + 64
 }
 
 struct ChannelEndpointObject {
@@ -407,6 +426,40 @@ struct ChannelEndpointObject {
     dropped: AtomicU32,
     kernel_owned: bool,
     waiters: Waiters,
+    _charge: Charge,
+}
+
+impl ChannelEndpointObject {
+    fn new(charge: Charge) -> Self {
+        Self {
+            peer: SpinLock::new(None),
+            peer_closed: AtomicBool::new(false),
+            queue: SpinLock::new(VecDeque::new()),
+            refs: AtomicU32::new(1),
+            log_sink: false,
+            display_server: false,
+            dropped: AtomicU32::new(0),
+            kernel_owned: false,
+            waiters: Waiters::new(),
+            _charge: charge,
+        }
+    }
+
+    fn log_sink() -> Self {
+        Self {
+            log_sink: true,
+            kernel_owned: true,
+            ..Self::new(Charge::none())
+        }
+    }
+
+    fn display_server() -> Self {
+        Self {
+            display_server: true,
+            kernel_owned: true,
+            ..Self::new(Charge::none())
+        }
+    }
 }
 
 enum MemoryBacking {
@@ -420,12 +473,36 @@ struct MemoryObject {
     refs: AtomicU32,
     /// Processes with results that find no room in the ring here.
     waiters: Waiters,
+    _charge: Charge,
+}
+
+impl MemoryObject {
+    fn new(backing: MemoryBacking, charge: Charge) -> Self {
+        Self {
+            backing: SpinLock::new(backing),
+            refs: AtomicU32::new(1),
+            waiters: Waiters::new(),
+            _charge: charge,
+        }
+    }
 }
 
 struct EventObject {
     signaled: AtomicU32,
     refs: AtomicU32,
     waiters: Waiters,
+    _charge: Charge,
+}
+
+impl EventObject {
+    fn new(charge: Charge) -> Self {
+        Self {
+            signaled: AtomicU32::new(0),
+            refs: AtomicU32::new(1),
+            waiters: Waiters::new(),
+            _charge: charge,
+        }
+    }
 }
 
 struct InitramfsObject {
@@ -436,6 +513,7 @@ struct InitramfsObject {
 struct BlockObject {
     range: Range,
     refs: AtomicU32,
+    _charge: Charge,
 }
 
 /// There is only one object of this kind, and it exists all the time.
@@ -459,6 +537,10 @@ struct AddressSpaceInner {
     _owned: Vec<FrameSpan>,
     /// Sorted by address.
     mapped_memories: Vec<MappedMemory>,
+    /// Memory of the program, its page tables and the records of its mappings.
+    charge: Charge,
+    /// Counts the program until its memory is gone.
+    _program: Charge,
 }
 
 impl AddressSpaceInner {
@@ -477,6 +559,24 @@ impl AddressSpaceInner {
                 .checked_add(PAGE_SIZE)?;
         }
         (start.checked_add(len)? <= USER_MMAP_END).then_some((start, self.mapped_memories.len()))
+    }
+
+    /// Maps a span and pays for its record and for the tables. How many tables it takes is
+    /// only known afterwards, so there has to be room for the most that it can be.
+    fn map(&mut self, va: usize, span: &FrameSpan, mapping: Mapping) -> Result<(), UserError> {
+        let record = size_of::<MappedMemory>();
+        let most = UserSpace::table_frames_for(span.len());
+        if !self.charge.grow(record + most * PAGE_SIZE) {
+            return Err(UserError::OutOfMemory);
+        }
+        let before = self.space.table_frames();
+        let result = self.space.map_span(va, span, mapping);
+        let taken = self.space.table_frames() - before;
+        self.charge.shrink(most.saturating_sub(taken) * PAGE_SIZE);
+        if result.is_err() {
+            self.charge.shrink(record);
+        }
+        result
     }
 }
 
@@ -594,12 +694,16 @@ struct ProcessStateData {
     promoted: bool,
 }
 
-/// Processes that can be ended together, see RFC 0008.
+/// Processes that can be ended together, see RFC 0008, and that share limits, see RFC 0009.
 struct GroupObject {
     /// Keeps the groups around this one reachable from the outermost.
     parent: Option<Arc<GroupObject>>,
     depth: usize,
     members: SpinLock<GroupMembers>,
+    /// What the processes and the groups inside use.
+    budget: Arc<Budget>,
+    /// What the group itself takes from the one around it.
+    _charge: Charge,
     refs: AtomicU32,
 }
 
@@ -617,7 +721,12 @@ impl GroupObject {
         if depth > MAX_GROUP_DEPTH {
             return Err(ERR_NO_SPACE);
         }
+        let around = parent.as_ref().map(|parent| &parent.budget);
+        let charge =
+            Charge::new(around, Resource::Memory, object_cost::<Self>()).ok_or(ERR_NO_MEMORY)?;
         let group = Arc::new(Self {
+            budget: Arc::new(Budget::new(around.cloned())),
+            _charge: charge,
             parent,
             depth,
             members: SpinLock::new(GroupMembers {
@@ -656,6 +765,10 @@ impl GroupObject {
     }
 }
 
+fn charge_group(group: Option<&GroupObject>, resource: Resource, amount: usize) -> Option<Charge> {
+    Charge::new(group.map(|group| &group.budget), resource, amount)
+}
+
 struct ProcessObject {
     pid: u64,
     /// The processes that the kernel starts itself have none.
@@ -671,10 +784,17 @@ struct ProcessObject {
     refs: AtomicU32,
     pinned: bool,
     resources_cleaned: AtomicBool,
+    _charge: Charge,
 }
 
 impl ProcessObject {
-    fn new(pid: u64, group: Option<Arc<GroupObject>>, pinned: bool) -> Self {
+    /// What a process takes in the kernel with all the handles and pending operations that
+    /// it can have.
+    const COST: usize = object_cost::<Self>()
+        + MAX_HANDLE_TABLE * (size_of::<HandleSlot>() + size_of::<u32>())
+        + MAX_RING_PENDING * size_of::<RingPending>();
+
+    fn new(pid: u64, group: Option<Arc<GroupObject>>, pinned: bool, charge: Charge) -> Self {
         Self {
             pid,
             group,
@@ -700,7 +820,13 @@ impl ProcessObject {
             refs: AtomicU32::new(0),
             pinned,
             resources_cleaned: AtomicBool::new(false),
+            _charge: charge,
         }
+    }
+
+    /// Takes memory from the limits of its group.
+    fn charge(&self, bytes: usize) -> Result<Charge, i64> {
+        charge_group(self.group.as_deref(), Resource::Memory, bytes).ok_or(ERR_NO_MEMORY)
     }
 
     fn key(&self) -> SlabKey {
@@ -1366,10 +1492,7 @@ fn channel_write_internal(
             if queue.len() >= MAX_CHANNEL_QUEUE {
                 return Err(ERR_NO_SPACE);
             }
-            queue.push_back(Message {
-                bytes: response,
-                handles: Vec::new(),
-            });
+            queue.push_back(Message::from_kernel(response));
         }
         drop(peer);
         drop(endpoint);
@@ -1392,11 +1515,14 @@ fn channel_write_internal(
     if queue.len() >= MAX_CHANNEL_QUEUE {
         return Err(ERR_NO_SPACE);
     }
-    let removed = move_out_handles(process, &handle_ids)?;
     let length = bytes.len();
+    let handles_size = handle_ids.len() * size_of::<HandleEntry>();
+    let charge = process.charge(object_cost::<Message>() + length + handles_size)?;
+    let removed = move_out_handles(process, &handle_ids)?;
     queue.push_back(Message {
         bytes,
         handles: removed,
+        _charge: charge,
     });
     drop(queue);
     drop(peer);
@@ -2500,43 +2626,36 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         SYSCALL_PARTITION_OPEN => syscall_partition_open(&process, args),
         SYSCALL_KILL => syscall_kill(&process, args),
         SYSCALL_GROUP_CREATE => syscall_group_create(&process),
+        SYSCALL_GROUP_LIMIT => DispatchOutcome::Return(match limit_group(&process, args) {
+            Ok(()) => SyscallReturn::ok(0),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_GROUP_USAGE => DispatchOutcome::Return(match group_usage(&process, args) {
+            Ok(used) => SyscallReturn::ok(used),
+            Err(error) => SyscallReturn::error(error),
+        }),
         SYSCALL_BLOCK_SIZE => syscall_block_size(&process, args),
         _ => DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
     }
 }
 
 fn syscall_channel_create(process: &ProcessObject) -> DispatchOutcome {
-    let first_key = match CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-        peer: SpinLock::new(None),
-        peer_closed: AtomicBool::new(false),
-        queue: SpinLock::new(VecDeque::new()),
-        refs: AtomicU32::new(1),
-        log_sink: false,
-        display_server: false,
-        dropped: AtomicU32::new(0),
-        kernel_owned: false,
-        waiters: Waiters::new(),
-    })) {
-        Some(key) => key,
-        None => return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY)),
-    };
-    let second_key = match CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-        peer: SpinLock::new(None),
-        peer_closed: AtomicBool::new(false),
-        queue: SpinLock::new(VecDeque::new()),
-        refs: AtomicU32::new(1),
-        log_sink: false,
-        display_server: false,
-        dropped: AtomicU32::new(0),
-        kernel_owned: false,
-        waiters: Waiters::new(),
-    })) {
-        Some(key) => key,
-        None => {
-            let removed = CHANNELS.lock().remove(first_key);
-            drop(removed);
-            return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
+    let cost = object_cost::<ChannelEndpointObject>();
+    let (first_charge, second_charge) = match (process.charge(cost), process.charge(cost)) {
+        (Ok(first), Ok(second)) => (first, second),
+        (Err(error), _) | (_, Err(error)) => {
+            return DispatchOutcome::Return(SyscallReturn::error(error));
         }
+    };
+    let first = Arc::new(ChannelEndpointObject::new(first_charge));
+    let Some(first_key) = CHANNELS.lock().insert(first) else {
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
+    };
+    let second = Arc::new(ChannelEndpointObject::new(second_charge));
+    let Some(second_key) = CHANNELS.lock().insert(second) else {
+        let removed = CHANNELS.lock().remove(first_key);
+        drop(removed);
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let first_object = ObjectKey::new(ObjectKind::Channel, first_key);
     let second_object = ObjectKey::new(ObjectKind::Channel, second_key);
@@ -2687,14 +2806,15 @@ fn syscall_memory_create(process: &ProcessObject, args: [usize; 6]) -> DispatchO
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
     }
     let pages = size.div_ceil(PAGE_SIZE);
+    let charge = match process.charge(object_cost::<MemoryObject>() + pages * PAGE_SIZE) {
+        Ok(charge) => charge,
+        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
+    };
     let Some(span) = FrameSpan::allocate(pages) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
-    let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
-        backing: SpinLock::new(MemoryBacking::Frames(Arc::new(span))),
-        refs: AtomicU32::new(1),
-        waiters: Waiters::new(),
-    })) else {
+    let object = MemoryObject::new(MemoryBacking::Frames(Arc::new(span)), charge);
+    let Some(slot) = MEMORIES.lock().insert(Arc::new(object)) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let object = ObjectKey::new(ObjectKind::Memory, slot);
@@ -2746,9 +2866,10 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
         let Some((va, position)) = inner.find_range(len) else {
             return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
         };
-        if let Err(error) = inner.space.map_span(va, span, mapping) {
+        if let Err(error) = inner.map(va, span, mapping) {
             let code = match error {
-                framework::user::UserError::PageTable(_) => ERR_NO_SPACE,
+                UserError::PageTable(_) => ERR_NO_SPACE,
+                UserError::OutOfMemory => ERR_NO_MEMORY,
                 _ => ERR_INVALID_ARGUMENT,
             };
             return DispatchOutcome::Return(SyscallReturn::error(code));
@@ -2803,6 +2924,7 @@ fn syscall_memory_unmap(process: &ProcessObject, args: [usize; 6]) -> DispatchOu
             .position(|mapping| mapping.va == record.va)
         {
             inner.mapped_memories.remove(position);
+            inner.charge.shrink(size_of::<MappedMemory>());
         }
     }
     let sequence = shootdown_user_tlb();
@@ -2842,11 +2964,12 @@ fn syscall_initramfs_open(process: &ProcessObject, args: [usize; 6]) -> Dispatch
     let Some(file) = archive.lookup(path) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NOT_FOUND));
     };
-    let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
-        backing: SpinLock::new(MemoryBacking::Static(file.data)),
-        refs: AtomicU32::new(1),
-        waiters: Waiters::new(),
-    })) else {
+    let charge = match process.charge(object_cost::<MemoryObject>()) {
+        Ok(charge) => charge,
+        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
+    };
+    let object = MemoryObject::new(MemoryBacking::Static(file.data), charge);
+    let Some(slot) = MEMORIES.lock().insert(Arc::new(object)) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let memory = ObjectKey::new(ObjectKind::Memory, slot);
@@ -2905,6 +3028,7 @@ fn open_partition(
     let object = BlockObject {
         range: partition.range,
         refs: AtomicU32::new(1),
+        _charge: process.charge(object_cost::<BlockObject>())?,
     };
     let slot = BLOCKS.lock().insert(Arc::new(object));
     let object = ObjectKey::new(ObjectKind::Block, slot.ok_or(ERR_NO_MEMORY)?);
@@ -2930,11 +3054,11 @@ fn find_block(process: &ProcessObject, handle: u64, right: u32) -> Result<Range,
 }
 
 fn syscall_event_create(process: &ProcessObject) -> DispatchOutcome {
-    let Some(slot) = EVENTS.lock().insert(Arc::new(EventObject {
-        signaled: AtomicU32::new(0),
-        refs: AtomicU32::new(1),
-        waiters: Waiters::new(),
-    })) else {
+    let charge = match process.charge(object_cost::<EventObject>()) {
+        Ok(charge) => charge,
+        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
+    };
+    let Some(slot) = EVENTS.lock().insert(Arc::new(EventObject::new(charge))) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let object = ObjectKey::new(ObjectKind::Event, slot);
@@ -3323,6 +3447,35 @@ fn syscall_group_create(process: &ProcessObject) -> DispatchOutcome {
     }
 }
 
+fn find_budget(process: &ProcessObject, handle: u64, rights: u32) -> Result<Arc<Budget>, i64> {
+    let object = lookup_handle(process, handle, rights)?.object;
+    if object.kind != ObjectKind::Group {
+        return Err(ERR_BAD_HANDLE);
+    }
+    let group = get_group(object.slot).ok_or(ERR_BAD_HANDLE)?;
+    Ok(Arc::clone(&group.budget))
+}
+
+fn find_resource(number: usize) -> Result<Resource, i64> {
+    match number as u64 {
+        RESOURCE_MEMORY => Ok(Resource::Memory),
+        RESOURCE_PROGRAMS => Ok(Resource::Programs),
+        _ => Err(ERR_INVALID_ARGUMENT),
+    }
+}
+
+/// Needs the right to end the group, because a limit can stop it just as well.
+fn limit_group(process: &ProcessObject, args: [usize; 6]) -> Result<(), i64> {
+    let budget = find_budget(process, args[0] as u64, RIGHT_KILL)?;
+    budget.set_limit(find_resource(args[1])?, args[2]);
+    Ok(())
+}
+
+fn group_usage(process: &ProcessObject, args: [usize; 6]) -> Result<i64, i64> {
+    let budget = find_budget(process, args[0] as u64, RIGHT_READ)?;
+    Ok(budget.used(find_resource(args[1])?) as i64)
+}
+
 fn syscall_process_wait(
     process: &ProcessObject,
     frame: &TrapFrame,
@@ -3364,19 +3517,30 @@ fn syscall_process_wait(
     DispatchOutcome::Block
 }
 
-fn load_user_space(image: &[u8]) -> Result<(AddressSpaceObject, usize, usize), i64> {
-    let loaded = elf::load_image(image).map_err(|error| match error {
-        ElfError::OutOfMemory => ERR_NO_MEMORY,
-        ElfError::User(framework::user::UserError::OutOfMemory) => ERR_NO_MEMORY,
-        ElfError::User(framework::user::UserError::PageTable(_)) => ERR_NO_SPACE,
-        _ => ERR_INVALID_ARGUMENT,
-    })?;
+fn load_user_space(
+    image: &[u8],
+    group: Option<&GroupObject>,
+) -> Result<(AddressSpaceObject, usize, usize), i64> {
+    let program = charge_group(group, Resource::Programs, 1).ok_or(ERR_NO_SPACE)?;
+    let mut charge = charge_group(group, Resource::Memory, 0).ok_or(ERR_NO_MEMORY)?;
+    let loaded =
+        elf::load_image(image, |bytes| charge.grow(bytes)).map_err(|error| match error {
+            ElfError::OutOfMemory => ERR_NO_MEMORY,
+            ElfError::User(framework::user::UserError::OutOfMemory) => ERR_NO_MEMORY,
+            ElfError::User(framework::user::UserError::PageTable(_)) => ERR_NO_SPACE,
+            _ => ERR_INVALID_ARGUMENT,
+        })?;
+    if !charge.grow(loaded.space.table_frames() * PAGE_SIZE) {
+        return Err(ERR_NO_MEMORY);
+    }
     Ok((
         AddressSpaceObject {
             inner: SpinLock::new(AddressSpaceInner {
                 space: loaded.space,
                 _owned: loaded.frames,
                 mapped_memories: Vec::new(),
+                charge,
+                _program: program,
             }),
         },
         loaded.entry,
@@ -3390,7 +3554,9 @@ fn create_process_suspended(
     group: Option<Arc<GroupObject>>,
     pinned: bool,
 ) -> Result<(ObjectKey, Arc<ProcessObject>), i64> {
-    let (address_space, entry, stack) = load_user_space(image)?;
+    let (address_space, entry, stack) = load_user_space(image, group.as_deref())?;
+    let charge = charge_group(group.as_deref(), Resource::Memory, ProcessObject::COST)
+        .ok_or(ERR_NO_MEMORY)?;
     let Some(space_slot) = SPACES.lock().insert(Arc::new(address_space)) else {
         return Err(ERR_NO_MEMORY);
     };
@@ -3400,7 +3566,7 @@ fn create_process_suspended(
         return Err(ERR_NO_MEMORY);
     };
     let pid = NEXT_PID.fetch_add(1, Ordering::AcqRel);
-    let process = Arc::new(ProcessObject::new(pid, group, pinned));
+    let process = Arc::new(ProcessObject::new(pid, group, pinned, charge));
     *process.space.lock() = Some(ObjectKey::new(ObjectKind::AddressSpace, space_slot));
     *process.thread.lock() = Some(ObjectKey::new(ObjectKind::Thread, thread_slot));
     {
@@ -3490,30 +3656,16 @@ fn spawn_kernel_process(
 }
 
 fn create_log_channel(process: &ProcessObject) -> Result<u64, i64> {
-    let Some(sink_slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-        peer: SpinLock::new(None),
-        peer_closed: AtomicBool::new(false),
-        queue: SpinLock::new(VecDeque::new()),
-        refs: AtomicU32::new(1),
-        log_sink: true,
-        display_server: false,
-        dropped: AtomicU32::new(0),
-        kernel_owned: true,
-        waiters: Waiters::new(),
-    })) else {
+    let Some(sink_slot) = CHANNELS
+        .lock()
+        .insert(Arc::new(ChannelEndpointObject::log_sink()))
+    else {
         return Err(ERR_NO_MEMORY);
     };
-    let Some(user_slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-        peer: SpinLock::new(None),
-        peer_closed: AtomicBool::new(false),
-        queue: SpinLock::new(VecDeque::new()),
-        refs: AtomicU32::new(1),
-        log_sink: false,
-        display_server: false,
-        dropped: AtomicU32::new(0),
-        kernel_owned: false,
-        waiters: Waiters::new(),
-    })) else {
+    let Some(user_slot) = CHANNELS
+        .lock()
+        .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
+    else {
         let removed = CHANNELS.lock().remove(sink_slot);
         drop(removed);
         return Err(ERR_NO_MEMORY);
@@ -3556,30 +3708,16 @@ fn create_initramfs_handle(process: &ProcessObject, bytes: &'static [u8]) -> Res
 }
 
 fn create_display_channel(process: &ProcessObject) -> Result<u64, i64> {
-    let Some(client_slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-        peer: SpinLock::new(None),
-        peer_closed: AtomicBool::new(false),
-        queue: SpinLock::new(VecDeque::new()),
-        refs: AtomicU32::new(1),
-        log_sink: false,
-        display_server: false,
-        dropped: AtomicU32::new(0),
-        kernel_owned: false,
-        waiters: Waiters::new(),
-    })) else {
+    let Some(client_slot) = CHANNELS
+        .lock()
+        .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
+    else {
         return Err(ERR_NO_MEMORY);
     };
-    let Some(server_slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-        peer: SpinLock::new(None),
-        peer_closed: AtomicBool::new(false),
-        queue: SpinLock::new(VecDeque::new()),
-        refs: AtomicU32::new(1),
-        log_sink: false,
-        display_server: true,
-        dropped: AtomicU32::new(0),
-        kernel_owned: true,
-        waiters: Waiters::new(),
-    })) else {
+    let Some(server_slot) = CHANNELS
+        .lock()
+        .insert(Arc::new(ChannelEndpointObject::display_server()))
+    else {
         let removed = CHANNELS.lock().remove(client_slot);
         drop(removed);
         return Err(ERR_NO_MEMORY);
@@ -3604,17 +3742,10 @@ fn create_display_channel(process: &ProcessObject) -> Result<u64, i64> {
 }
 
 fn create_input_channel(process: &ProcessObject) -> Result<u64, i64> {
-    let Some(slot) = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-        peer: SpinLock::new(None),
-        peer_closed: AtomicBool::new(false),
-        queue: SpinLock::new(VecDeque::new()),
-        refs: AtomicU32::new(1),
-        log_sink: false,
-        display_server: false,
-        dropped: AtomicU32::new(0),
-        kernel_owned: false,
-        waiters: Waiters::new(),
-    })) else {
+    let Some(slot) = CHANNELS
+        .lock()
+        .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
+    else {
         return Err(ERR_NO_MEMORY);
     };
     let key = ObjectKey::new(ObjectKind::Channel, slot);
@@ -3662,10 +3793,7 @@ fn maybe_queue_loss(endpoint: &ChannelEndpointObject, queue: &mut VecDeque<Messa
     match event.encode(&mut buffer) {
         Ok(length) => {
             if let Some(bytes) = buffer.get(..length) {
-                queue.push_front(Message {
-                    bytes: bytes.to_vec(),
-                    handles: Vec::new(),
-                });
+                queue.push_front(Message::from_kernel(bytes.to_vec()));
             } else {
                 endpoint.dropped.fetch_add(dropped, Ordering::AcqRel);
             }
@@ -3686,10 +3814,7 @@ fn push_input_message(endpoint_key: ObjectKey, bytes: Vec<u8>) -> bool {
             endpoint.dropped.fetch_add(1, Ordering::AcqRel);
             false
         } else {
-            queue.push_back(Message {
-                bytes,
-                handles: Vec::new(),
-            });
+            queue.push_back(Message::from_kernel(bytes));
             true
         }
     };
@@ -4324,7 +4449,7 @@ pub fn warm_up() {
         .filter_map(|_| {
             PROCESSES
                 .lock()
-                .insert(Arc::new(ProcessObject::new(0, None, false)))
+                .insert(Arc::new(ProcessObject::new(0, None, false, Charge::none())))
         })
         .collect::<Vec<_>>();
     let thread_keys = (0..PROGRAMS)
@@ -4338,41 +4463,32 @@ pub fn warm_up() {
                     space,
                     _owned: Vec::new(),
                     mapped_memories: Vec::new(),
+                    charge: Charge::none(),
+                    _program: Charge::none(),
                 }),
             }))
         })
         .collect::<Vec<_>>();
     let memory_keys = (0..4)
         .filter_map(|_| {
-            MEMORIES.lock().insert(Arc::new(MemoryObject {
-                backing: SpinLock::new(MemoryBacking::Static(&[])),
-                refs: AtomicU32::new(1),
-                waiters: Waiters::new(),
-            }))
+            MEMORIES.lock().insert(Arc::new(MemoryObject::new(
+                MemoryBacking::Static(&[]),
+                Charge::none(),
+            )))
         })
         .collect::<Vec<_>>();
     let channel_keys = (0..CHANNELS_IN_USE)
         .filter_map(|_| {
-            CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-                peer: SpinLock::new(None),
-                peer_closed: AtomicBool::new(false),
-                queue: SpinLock::new(VecDeque::new()),
-                refs: AtomicU32::new(1),
-                log_sink: false,
-                display_server: false,
-                dropped: AtomicU32::new(0),
-                kernel_owned: false,
-                waiters: Waiters::new(),
-            }))
+            CHANNELS
+                .lock()
+                .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
         })
         .collect::<Vec<_>>();
     let event_keys = (0..4)
         .filter_map(|_| {
-            EVENTS.lock().insert(Arc::new(EventObject {
-                signaled: AtomicU32::new(0),
-                refs: AtomicU32::new(1),
-                waiters: Waiters::new(),
-            }))
+            EVENTS
+                .lock()
+                .insert(Arc::new(EventObject::new(Charge::none())))
         })
         .collect::<Vec<_>>();
     let initramfs_keys = (0..4)
@@ -4392,6 +4508,7 @@ pub fn warm_up() {
             BLOCKS.lock().insert(Arc::new(BlockObject {
                 range: partition.range,
                 refs: AtomicU32::new(1),
+                _charge: Charge::none(),
             }))
         })
         .collect::<Vec<_>>();
@@ -4507,7 +4624,7 @@ pub fn init_image_from_bytes(bytes: &'static [u8]) -> Result<&'static [u8], Init
 }
 
 pub fn load_init_elf(image: &[u8]) -> Result<(), ElfError> {
-    crate::elf::load_image(image).map(|_| ())
+    crate::elf::load_image(image, |_| true).map(|_| ())
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -4699,17 +4816,9 @@ pub struct InputSelftest {
 }
 
 fn make_input_endpoint() -> Option<(SlabKey, ObjectKey)> {
-    let slot = CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
-        peer: SpinLock::new(None),
-        peer_closed: AtomicBool::new(false),
-        queue: SpinLock::new(VecDeque::new()),
-        refs: AtomicU32::new(1),
-        log_sink: false,
-        display_server: false,
-        dropped: AtomicU32::new(0),
-        kernel_owned: false,
-        waiters: Waiters::new(),
-    }))?;
+    let slot = CHANNELS
+        .lock()
+        .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))?;
     Some((slot, ObjectKey::new(ObjectKind::Channel, slot)))
 }
 
@@ -4762,7 +4871,7 @@ pub fn selftest_input_queue() -> InputSelftest {
     }
     let removed = CHANNELS.lock().remove(slot);
     drop(removed);
-    let fake = ProcessObject::new(0, None, false);
+    let fake = ProcessObject::new(0, None, false, Charge::none());
     let handle = initial_handle(0);
     result.scope = matches!(lookup_handle(&fake, handle, 0), Err(ERR_BAD_HANDLE));
     result.pass =
@@ -4873,10 +4982,18 @@ pub fn selftest_init_loader() -> InitLoaderSelftest {
     let malformed_elf = initramfs::parse(&bad_init)
         .ok()
         .and_then(|archive| archive.lookup("/init").map(|entry| entry.data))
-        .is_some_and(|data| matches!(elf::load_image(data), Err(ElfError::InvalidHeader)));
+        .is_some_and(|data| {
+            matches!(
+                elf::load_image(data, |_| true),
+                Err(ElfError::InvalidHeader)
+            )
+        });
 
     let wx_elf = test_elf(true);
-    let write_execute = matches!(elf::load_image(&wx_elf), Err(ElfError::WriteExecuteSegment));
+    let write_execute = matches!(
+        elf::load_image(&wx_elf, |_| true),
+        Err(ElfError::WriteExecuteSegment)
+    );
     InitLoaderSelftest {
         missing,
         malformed: malformed && malformed_elf,
@@ -4906,6 +5023,7 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
         backing: SpinLock::new(MemoryBacking::Frames(Arc::new(span))),
         refs: AtomicU32::new(2),
         waiters: Waiters::new(),
+        _charge: Charge::none(),
     })) else {
         return report;
     };
@@ -5118,7 +5236,7 @@ pub fn run_timer_scenario(child_image: &'static [u8]) -> bool {
 /// Runs the child program twice, with these arguments and on these CPUs. Each of the two
 /// gets one end of a channel. Returns how long it took, or `None` when one failed.
 fn time_pair(child_image: &'static [u8], programs: [(u64, usize); 2]) -> Option<u64> {
-    let owner = ProcessObject::new(0, None, false);
+    let owner = ProcessObject::new(0, None, false, Charge::none());
     if !matches!(
         syscall_channel_create(&owner),
         DispatchOutcome::Return(result) if result.value > 0
@@ -5230,6 +5348,12 @@ pub fn run_nesting_scenario(child_image: &'static [u8]) -> (i64, bool) {
     run_with_image(child_image, 46)
 }
 
+/// A program that limits groups and starts others in them that want more.
+#[cfg(feature = "selftest")]
+pub fn run_limits_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 47)
+}
+
 /// Runs a program that gets its own image, and checks that the kernel has as many objects
 /// afterwards as before. Returns the exit code too.
 #[cfg(feature = "selftest")]
@@ -5242,11 +5366,10 @@ fn run_with_image(child_image: &'static [u8], argument: u64) -> (i64, bool) {
         )
     };
     let before = count();
-    let Some(image) = MEMORIES.lock().insert(Arc::new(MemoryObject {
-        backing: SpinLock::new(MemoryBacking::Static(child_image)),
-        refs: AtomicU32::new(1),
-        waiters: Waiters::new(),
-    })) else {
+    let Some(image) = MEMORIES.lock().insert(Arc::new(MemoryObject::new(
+        MemoryBacking::Static(child_image),
+        Charge::none(),
+    ))) else {
         return (-1, false);
     };
     let entry = HandleEntry {
@@ -5331,7 +5454,7 @@ fn load_damaged_programs(image: &'static [u8]) -> bool {
             if let Some(byte) = damaged.get_mut(index) {
                 *byte = value;
             }
-            rejected += usize::from(elf::load_image(&damaged).is_err());
+            rejected += usize::from(elf::load_image(&damaged, |_| true).is_err());
             if let Some(byte) = damaged.get_mut(index) {
                 *byte = original;
             }
@@ -5340,12 +5463,12 @@ fn load_damaged_programs(image: &'static [u8]) -> bool {
     let short_rejected = [0, 15, 63, 64, 100, HEADERS].iter().all(|len| {
         image
             .get(..*len)
-            .is_some_and(|short| elf::load_image(short).is_err())
+            .is_some_and(|short| elf::load_image(short, |_| true).is_err())
     });
     drop(damaged);
     rejected > 0
         && short_rejected
-        && elf::load_image(image).is_ok()
+        && elf::load_image(image, |_| true).is_ok()
         && framework::mm::frame::GLOBAL.stats().free == free
 }
 

@@ -413,6 +413,7 @@ A process ends when it exits, faults, or when somebody with the right to do so e
 Processes form groups, which can be ended as a whole together with everything that their
 members have started (RFC 0008). A process that is ended from outside releases its resources
 itself: it is woken or interrupted and ends where it would have entered its program again.
+The memory that a group uses and the number of its programs can be limited (RFC 0009).
 
 ### Initramfs
 

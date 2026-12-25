@@ -39,6 +39,9 @@ fn main(arg: u64) -> ! {
         44 => run_nested(),
         45 => run_ending_itself(),
         46 => run_nesting(),
+        47 => run_limiter(),
+        48 => run_taker(),
+        49 => run_limited_starter(),
         _ => runtime::exit(2),
     }
 }
@@ -59,6 +62,8 @@ const ENDLESS: core::ops::RangeInclusive<u64> = 39..=42;
 const STARTER: u64 = 43;
 const NESTED: u64 = 44;
 const ENDING_ITSELF: u64 = 45;
+const TAKER: u64 = 48;
+const LIMITED_STARTER: u64 = 49;
 
 /// Computes, waits for a message, sleeps or waits in a ring, and never ends by itself.
 fn run_forever(kind: u64) -> ! {
@@ -280,6 +285,181 @@ fn nest_channels() -> Result<bool, i64> {
     runtime::handle_close(reader)?;
     runtime::handle_close(writer)?;
     Ok(pass)
+}
+
+const TAKER_LIMIT: u64 = 1024 * 1024;
+
+/// Takes all that `TAKER_LIMIT` allows, in several ways, and gives it back.
+fn run_taker() -> ! {
+    let result = take_memory().and_then(|first| {
+        let channels = take_channels()?;
+        let second = take_memory()?;
+        // The page tables stay, so there can be a little less room the second time.
+        Ok(first < 16 && first >= 12 && second + 1 >= first && channels > 500)
+    });
+    runtime::exit(match result {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => 2,
+    })
+}
+
+/// Returns how many pieces of 64 KiB were possible.
+fn take_memory() -> Result<usize, i64> {
+    let mut taken = [(0, 0); 32];
+    let mut count = 0;
+    for slot in &mut taken {
+        let handle = match runtime::memory_create(64 * 1024) {
+            Err(abi::ERR_NO_MEMORY) => break,
+            handle => handle?,
+        };
+        let address = match runtime::memory_map(handle) {
+            Err(abi::ERR_NO_MEMORY) => 0,
+            address => address?,
+        };
+        *slot = (handle, address);
+        count += 1;
+    }
+    for (handle, address) in taken.into_iter().take(count) {
+        if address != 0 {
+            runtime::memory_unmap(address)?;
+        }
+        runtime::handle_close(handle)?;
+    }
+    Ok(count)
+}
+
+/// Hides channels in each other, where they take no place in the handle table. Returns how
+/// many were possible.
+fn take_channels() -> Result<usize, i64> {
+    let (mut last, first) = runtime::channel_create()?;
+    let mut count = 1;
+    loop {
+        let (writer, reader) = match runtime::channel_create() {
+            Err(abi::ERR_NO_MEMORY) => break,
+            pair => pair?,
+        };
+        let written = runtime::channel_write(last, b"", &[reader]);
+        if written == Err(abi::ERR_NO_MEMORY) {
+            runtime::handle_close(writer)?;
+            runtime::handle_close(reader)?;
+            break;
+        }
+        written?;
+        runtime::handle_close(last)?;
+        last = writer;
+        count += 1;
+    }
+    runtime::handle_close(last)?;
+    runtime::handle_close(first)?;
+    Ok(count)
+}
+
+/// Tries to get out of its limits with a group of its own that has none.
+fn run_limited_starter() -> ! {
+    let image = Some(abi::initial_handle(0));
+    let refused = runtime::group_create().and_then(|group| {
+        runtime::group_limit(group, abi::RESOURCE_PROGRAMS, u64::MAX)?;
+        let first = start_with(group, image, 40)?;
+        let second = start_with(group, image, 40);
+        runtime::kill(first)?;
+        Ok(second == Err(abi::ERR_NO_SPACE))
+    });
+    runtime::exit(i64::from(refused != Ok(true)))
+}
+
+/// Limits groups and starts programs in them that want more.
+fn run_limiter() -> ! {
+    let mut failed = 0;
+    let mut check = |number, pass: bool| {
+        if !pass && failed == 0 {
+            failed = number;
+        }
+    };
+    if check_limits(&mut check).is_err() {
+        check(100, false);
+    }
+    runtime::exit(failed)
+}
+
+fn check_limits(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    const MEMORY: u64 = abi::RESOURCE_MEMORY;
+    const PROGRAMS: u64 = abi::RESOURCE_PROGRAMS;
+    let image = abi::initial_handle(0);
+    let start = |group, argument| start_with(group, Some(image), argument);
+    let used = runtime::group_usage;
+    // The last bit of a program goes just after its end can be seen.
+    let empty = |group| {
+        for _ in 0..1000 {
+            if used(group, MEMORY) == Ok(0) && used(group, PROGRAMS) == Ok(0) {
+                return true;
+            }
+            let _ = runtime::sleep_until(runtime::clock_read() + 1_000_000, 0);
+        }
+        false
+    };
+
+    let group = runtime::group_create()?;
+    check(1, empty(group));
+    runtime::group_limit(group, MEMORY, TAKER_LIMIT)?;
+    let taker = start_with(group, None, TAKER)?;
+    check(2, runtime::process_wait(taker) == Ok(0));
+    // What is left of a program is freed with its last handle.
+    check(3, used(group, PROGRAMS) == Ok(0) && used(group, MEMORY)? > 0);
+    runtime::handle_close(taker)?;
+    check(4, empty(group));
+
+    runtime::group_limit(group, PROGRAMS, 2)?;
+    let first = start(group, 40)?;
+    let second = start(group, 41)?;
+    check(5, start(group, 14) == Err(abi::ERR_NO_SPACE));
+    check(6, used(group, PROGRAMS) == Ok(2));
+    runtime::kill(first)?;
+    runtime::process_wait(first)?;
+    runtime::handle_close(first)?;
+    // Lower than what is in use: nothing ends, and nothing can start.
+    runtime::group_limit(group, PROGRAMS, 0)?;
+    check(7, used(group, PROGRAMS) == Ok(1));
+    check(8, start(group, 14) == Err(abi::ERR_NO_SPACE));
+    runtime::kill(second)?;
+    runtime::process_wait(second)?;
+    runtime::handle_close(second)?;
+
+    runtime::group_limit(group, PROGRAMS, 2)?;
+    let starter = start(group, LIMITED_STARTER)?;
+    check(9, runtime::process_wait(starter) == Ok(0));
+    runtime::handle_close(starter)?;
+    runtime::group_limit(group, MEMORY, 16 * 1024)?;
+    check(10, start(group, 14) == Err(abi::ERR_NO_MEMORY));
+    check(11, empty(group));
+
+    let weak = runtime::handle_duplicate(group, abi::RIGHT_WRITE)?;
+    check(12, runtime::group_limit(weak, MEMORY, 0) == Err(abi::ERR_ACCESS_DENIED));
+    check(13, used(weak, MEMORY) == Err(abi::ERR_ACCESS_DENIED));
+    check(14, runtime::group_limit(group, 2, 0) == Err(abi::ERR_INVALID_ARGUMENT));
+    check(15, used(group, 2) == Err(abi::ERR_INVALID_ARGUMENT));
+    check(16, used(image, MEMORY).is_err());
+    runtime::handle_close(weak)?;
+
+    // Programs that start others without an end.
+    const ROOM: u64 = 4 * 1024 * 1024;
+    runtime::group_limit(group, MEMORY, ROOM)?;
+    runtime::group_limit(group, PROGRAMS, 8)?;
+    let starters = [start(group, STARTER)?, start(group, STARTER)?];
+    let mut most = 0;
+    for _ in 0..30 {
+        most = most.max(used(group, PROGRAMS)?);
+        check(17, used(group, MEMORY)? <= ROOM);
+        runtime::sleep_until(runtime::clock_read() + 1_000_000, 0)?;
+    }
+    check(18, most > 2 && most <= 8);
+    runtime::kill(group)?;
+    for starter in starters {
+        check(19, runtime::process_wait(starter) == Ok(abi::EXIT_KILLED));
+        runtime::handle_close(starter)?;
+    }
+    check(20, empty(group));
+    Ok(())
 }
 
 fn run_yielding() -> ! {

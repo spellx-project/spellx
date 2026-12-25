@@ -26,11 +26,12 @@ These parts work and are tested in QEMU on AArch64 and RISC-V with every change:
 - they talk through channels, handles and asynchronous rings
 - a small text console runs as a user program, started from an initramfs
 - the kernel hands devices memory for DMA and runs its own work in asynchronous tasks
-- in QEMU, it reads and writes virtio disks and reads EROFS images, also compressed ones
+- in QEMU, the kernel and programs read and write the partitions of virtio disks, and the
+  kernel reads EROFS images, also compressed ones
 
 The kernel's tests also pass on a real phone, the Samsung Galaxy A30s, on all eight cores.
 
-Missing so far: storage, networking, USB, graphics beyond a text screen, power management and running Linux programs.
+Missing so far: storage on real devices, a writable file system, networking, USB, graphics beyond a text screen, power management and running Linux programs.
 
 ## Try it
 

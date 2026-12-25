@@ -773,6 +773,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         kernel_tasks.program_us,
         kernel_tasks.pass
     ));
+    let (sleep_polls, sleeps_ok) = tasks::many_sleeps();
+    print_args(format_args!(
+        "selftest: many sleeps polls={sleep_polls} pass={sleeps_ok}\n"
+    ));
     let latency = latency::run(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "latency: process_us={} syscall_ns={} message_ns={} message_other_cpu_ns={}\n",
@@ -897,6 +901,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && user_preempt_ok
         && registers
         && kernel_tasks.pass
+        && sleeps_ok
         && dma
         && latency.complete
         && abuse

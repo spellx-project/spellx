@@ -14,7 +14,7 @@ use framework::task::{self, Priority};
 use framework::thread::{self, KernelThread, Stop};
 
 #[cfg(feature = "selftest")]
-pub use selftest::run as selftest;
+pub use selftest::{many_sleeps, run as selftest};
 
 /// Reading a compressed file takes about 20 KiB in a build with little optimisation.
 pub const STACK_SIZE: usize = 64 * 1024;
@@ -114,8 +114,12 @@ fn must_stop() -> bool {
 
 #[cfg(feature = "selftest")]
 mod selftest {
+    use alloc::boxed::Box;
     use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::future::{poll_fn, Future};
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use core::task::Poll;
     use core::time::Duration;
 
     use framework::arch::timer_counter;
@@ -130,6 +134,7 @@ mod selftest {
     const TASKS: usize = 16;
     const ROUNDS: usize = 200;
     const LIMIT: Duration = Duration::from_secs(10);
+    const SLEEPS: u32 = 200;
 
     #[derive(Default)]
     pub struct Report {
@@ -169,6 +174,72 @@ mod selftest {
 
     fn microseconds(from: u64, to: u64) -> u128 {
         ticks_to_duration(to.saturating_sub(from), Timer::frequency_hz()).as_micros()
+    }
+
+    /// What a CPU saw of `SLEEPS` sleeps in one task.
+    #[derive(Default)]
+    pub struct Sleeps {
+        early: AtomicUsize,
+        polls: AtomicUsize,
+        finished: AtomicUsize,
+    }
+
+    async fn sleep_in_parallel(seen: Arc<Sleeps>) {
+        let start = timer_counter();
+        // In a mixed order, two at a time with the same deadline.
+        let mut sleeps: Vec<_> = (0..SLEEPS)
+            .map(|index| {
+                let delay = Duration::from_micros(u64::from(index * 77 % SLEEPS / 2) * 200);
+                let deadline = start + duration_to_ticks(Timer::frequency_hz(), delay);
+                (deadline, Box::pin(Timer::sleep_until(deadline)))
+            })
+            .collect();
+        let mut first = true;
+        poll_fn(|context| {
+            seen.polls.fetch_add(1, Ordering::Relaxed);
+            sleeps.retain_mut(|(deadline, sleep)| {
+                let pending = sleep.as_mut().poll(context).is_pending();
+                if !pending && timer_counter() < *deadline {
+                    seen.early.fetch_add(1, Ordering::Relaxed);
+                }
+                pending
+            });
+            if core::mem::take(&mut first) {
+                // Some leave the middle of the queue.
+                let mut index = 0u32;
+                sleeps.retain(|_| {
+                    index += 1;
+                    !index.is_multiple_of(4)
+                });
+            }
+            if sleeps.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        seen.finished.store(1, Ordering::Release);
+    }
+
+    /// Many sleeps on every CPU at once. Returns the most polls that one CPU needed.
+    pub fn many_sleeps() -> (usize, bool) {
+        let seen: Vec<Arc<Sleeps>> = (0..cpu::count()).map(|_| Arc::default()).collect();
+        let spawned = seen.iter().enumerate().all(|(cpu, seen)| {
+            spawn(cpu, Priority::Urgent, sleep_in_parallel(seen.clone())).is_ok()
+        });
+        let all = |count: fn(&Sleeps) -> usize| seen.iter().map(move |seen| count(seen));
+        let finished = userland::run_until(LIMIT, || {
+            all(|seen| seen.finished.load(Ordering::Acquire)).sum::<usize>() == seen.len()
+        });
+        let early: usize = all(|seen| seen.early.load(Ordering::Relaxed)).sum();
+        let polls = all(|seen| seen.polls.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0);
+        // One poll at the start and at most one for each deadline. More would mean that
+        // the task asks for the time instead of waiting.
+        let pass = spawned && finished && early == 0 && polls <= SLEEPS as usize / 2 + 1;
+        (polls, pass)
     }
 
     pub fn run() -> Report {

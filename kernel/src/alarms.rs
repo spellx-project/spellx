@@ -8,7 +8,7 @@
 
 use alloc::collections::BTreeMap;
 use core::future::{poll_fn, Future};
-use core::pin::Pin;
+use core::pin::pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -121,25 +121,37 @@ pub fn serve() -> impl Future<Output = ()> {
     cancel(alarm.id);
 
     let queue = QUEUES.get(alarm.id.cpu);
-    let mut sleep = None;
-    poll_fn(move |context: &mut Context<'_>| {
+    async move {
         let Some(queue) = queue else {
-            return Poll::Ready(());
+            return;
         };
         loop {
             while let Some((id, process)) = take_reached(queue) {
                 crate::userland::alarm_reached(process, id);
             }
-            *queue.task.lock() = Some(context.waker().clone());
-            let first = queue.alarms.lock().first_key_value().map(|(id, _)| *id);
-            let Some(first) = first else {
-                sleep = None;
-                return Poll::Pending;
-            };
-            let sleep = sleep.insert(Timer::sleep_until(first.latest));
-            if Pin::new(sleep).poll(context).is_pending() {
-                return Poll::Pending;
-            }
+            wait_for_front(queue).await;
+        }
+    }
+}
+
+/// Waits until the first deadline is due or another one takes its place.
+async fn wait_for_front(queue: &Queue) {
+    let front = poll_fn(|context: &mut Context<'_>| {
+        // First the waker, so that no change after the look at the queue is missed.
+        *queue.task.lock() = Some(context.waker().clone());
+        Poll::Ready(queue.alarms.lock().first_key_value().map(|(id, _)| *id))
+    })
+    .await;
+    let mut sleep = pin!(front.map(|first| Timer::sleep_until(first.latest)));
+    poll_fn(|context| {
+        let sleep = sleep.as_mut().as_pin_mut();
+        let due = sleep.is_some_and(|sleep| sleep.poll(context).is_ready());
+        // `set` takes the waker when the front changes.
+        if due || queue.task.lock().is_none() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
     })
+    .await;
 }

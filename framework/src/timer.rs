@@ -4,15 +4,15 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use crate::cpu::{self, MAX_CPUS};
 use crate::fdt::Fdt;
+use crate::sleep_queue::{Entry, SleepQueue};
 use crate::spin::IrqSpinLock;
 
-const MAX_TIMER_WAITERS: usize = 32;
 const INVALID_IRQ: u32 = u32::MAX;
 // Pass tolerance: an interval may be within one quarter of the programmed
 // period. A tick is counted as late when it exceeds the period by more than
@@ -26,27 +26,11 @@ static FREQUENCY: AtomicU64 = AtomicU64::new(0);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 static TICK_HOOK: IrqSpinLock<Option<fn(usize)>> = IrqSpinLock::new(None);
 
-struct Waiter {
-    active: AtomicBool,
-    deadline: AtomicU64,
-    waker: IrqSpinLock<Option<Waker>>,
-}
-
-impl Waiter {
-    const fn new() -> Self {
-        Self {
-            active: AtomicBool::new(false),
-            deadline: AtomicU64::new(0),
-            waker: IrqSpinLock::new(None),
-        }
-    }
-}
-
 struct CpuTimer {
     programmed: AtomicU64,
     interrupt_count: AtomicU64,
     tick_deadline: AtomicU64,
-    waiters: [Waiter; MAX_TIMER_WAITERS],
+    sleeps: IrqSpinLock<SleepQueue>,
     interval: IrqSpinLock<IntervalState>,
 }
 
@@ -56,7 +40,7 @@ impl CpuTimer {
             programmed: AtomicU64::new(u64::MAX),
             interrupt_count: AtomicU64::new(0),
             tick_deadline: AtomicU64::new(u64::MAX),
-            waiters: [const { Waiter::new() }; MAX_TIMER_WAITERS],
+            sleeps: IrqSpinLock::new(SleepQueue::new()),
             interval: IrqSpinLock::new(IntervalState::new()),
         }
     }
@@ -301,8 +285,8 @@ impl Timer {
     pub fn sleep_until(deadline: u64) -> Sleep {
         Sleep {
             deadline,
-            slot: None,
-            cpu: cpu::current_id(),
+            entry: Entry::new(),
+            timer: None,
         }
     }
 
@@ -342,15 +326,6 @@ fn validate_period(ticks: u32, frequency_hz: u64, period: Duration) -> Option<u6
         return None;
     }
     Some(period_ticks)
-}
-
-fn has_active_waiters(cpu: usize) -> bool {
-    cpu_timer(cpu).is_some_and(|timer| {
-        timer
-            .waiters
-            .iter()
-            .any(|waiter| waiter.active.load(Ordering::Acquire))
-    })
 }
 
 fn interval_active(cpu: usize) -> bool {
@@ -437,7 +412,7 @@ impl Future for IntervalTest {
                     return Poll::Ready(result);
                 }
             };
-            if has_active_waiters(cpu) {
+            if !timer.sleeps.lock().is_empty() {
                 let result = TimerIntervals::failed(this.ticks, period_ticks);
                 this.result = Some(result);
                 return Poll::Ready(result);
@@ -714,81 +689,59 @@ pub fn init_cpu() {
 
 pub struct Sleep {
     deadline: u64,
-    slot: Option<usize>,
-    cpu: usize,
+    entry: Entry,
+    /// The CPU whose queue has seen the entry.
+    timer: Option<(usize, &'static CpuTimer)>,
 }
 
 impl Future for Sleep {
     type Output = ();
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.slot.is_none() {
-            // The task may have been created on another CPU than the one it runs on.
-            self.cpu = cpu::current_id();
-        }
-        let cpu = self.cpu;
-        if counter() >= self.deadline {
-            release_slot(cpu, self.slot.take());
-            reprogram_cpu(cpu);
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // SAFETY: nothing moves out of the future, and the entry stays where it is.
+        let this = unsafe { self.get_unchecked_mut() };
+        if counter() >= this.deadline {
+            this.leave();
             return Poll::Ready(());
         }
-        if self.slot.is_none() {
-            self.slot = claim_slot(cpu, self.deadline);
-        }
-        let slot_index = match self.slot {
-            Some(index) => index,
-            None => {
-                // Every slot is taken, so poll again instead of waiting for an
-                // interrupt that nobody asked for.
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+        // The task may have been created on another CPU than the one it runs on.
+        let timer = this.timer.or_else(|| {
+            let cpu = cpu::current_id();
+            Some((cpu, cpu_timer(cpu)?))
+        });
+        this.timer = timer;
+        if let Some((cpu, timer)) = timer {
+            // SAFETY: the future is pinned and `drop` takes the entry out. From now on
+            // `self.timer` names the only queue that sees it.
+            unsafe {
+                timer
+                    .sleeps
+                    .lock()
+                    .insert(&this.entry, this.deadline, cx.waker());
             }
-        };
-        if let Some(slot) = cpu_timer(cpu).and_then(|timer| timer.waiters.get(slot_index)) {
-            *slot.waker.lock() = Some(cx.waker().clone());
-            if counter() >= self.deadline {
-                *slot.waker.lock() = None;
-                release_slot(cpu, Some(slot_index));
-                self.slot = None;
-                reprogram_cpu(cpu);
-                return Poll::Ready(());
-            }
+            // A deadline that has passed since the look at the clock still gets its
+            // interrupt.
+            reprogram_cpu(cpu);
         }
-        reprogram_cpu(cpu);
         Poll::Pending
+    }
+}
+
+impl Sleep {
+    fn leave(&mut self) {
+        if let Some((cpu, timer)) = self.timer {
+            // SAFETY: this queue is the only one that has seen the entry.
+            let waker = unsafe { timer.sleeps.lock().remove(&self.entry) };
+            if waker.is_some() {
+                reprogram_cpu(cpu);
+            }
+        }
     }
 }
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        if let Some(index) = self.slot.take() {
-            release_slot(self.cpu, Some(index));
-            reprogram_cpu(self.cpu);
-        }
-    }
-}
-
-fn claim_slot(cpu: usize, deadline: u64) -> Option<usize> {
-    let timer = cpu_timer(cpu)?;
-    for (index, waiter) in timer.waiters.iter().enumerate() {
-        if waiter
-            .active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            waiter.deadline.store(deadline, Ordering::Release);
-            return Some(index);
-        }
-    }
-    None
-}
-
-fn release_slot(cpu: usize, slot: Option<usize>) {
-    if let Some(index) = slot {
-        if let Some(waiter) = cpu_timer(cpu).and_then(|timer| timer.waiters.get(index)) {
-            *waiter.waker.lock() = None;
-            waiter.active.store(false, Ordering::Release);
-        }
+        self.leave();
     }
 }
 
@@ -805,24 +758,15 @@ fn reprogram_cpu(cpu: usize) {
     });
 }
 
-fn earliest_deadline(timer: &CpuTimer, now: u64) -> Option<u64> {
-    // A tick that is already due must still fire; it is cleared on delivery.
+fn earliest_deadline(timer: &CpuTimer) -> Option<u64> {
+    // A deadline that has come stays here until its interrupt has served it.
     let tick = timer.tick_deadline.load(Ordering::Acquire);
-    let mut earliest = (tick != u64::MAX).then_some(tick);
-    for waiter in &timer.waiters {
-        if !waiter.active.load(Ordering::Acquire) {
-            continue;
-        }
-        let deadline = waiter.deadline.load(Ordering::Acquire);
-        // A deadline can pass after its task or the interrupt handler last looked
-        // at the clock, and then it still needs an interrupt. Once the waker is
-        // taken the task is awake, and an interrupt would only repeat forever.
-        if deadline <= now && waiter.waker.lock().is_none() {
-            continue;
-        }
-        earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+    let tick = (tick != u64::MAX).then_some(tick);
+    let sleep = timer.sleeps.lock().first_deadline();
+    match (tick, sleep) {
+        (Some(tick), Some(sleep)) => Some(tick.min(sleep)),
+        (tick, sleep) => tick.or(sleep),
     }
-    earliest
 }
 
 /// With `force` the hardware is written even if it should already be right.
@@ -833,7 +777,7 @@ fn reprogram_masked(cpu: usize, force: bool) {
     if interval_active(cpu) {
         return;
     }
-    let earliest = earliest_deadline(timer, counter());
+    let earliest = earliest_deadline(timer);
     match earliest {
         Some(deadline) => {
             let previous = timer.programmed.swap(deadline, Ordering::AcqRel);
@@ -914,13 +858,13 @@ pub(crate) fn timer_expired(cpu: usize) {
     }
 
     let now = counter();
-    for waiter in &timer.waiters {
-        if waiter.active.load(Ordering::Acquire) && now >= waiter.deadline.load(Ordering::Acquire) {
-            let waker = waiter.waker.lock().take();
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        }
+    loop {
+        // Waking takes other locks, so this one is free again by then.
+        let waker = timer.sleeps.lock().pop_reached(now);
+        let Some(waker) = waker else {
+            break;
+        };
+        waker.wake();
     }
     if now >= timer.tick_deadline.load(Ordering::Acquire) {
         timer.tick_deadline.store(u64::MAX, Ordering::Release);
@@ -940,29 +884,27 @@ mod tests {
     use core::task::Waker;
 
     use super::{
-        duration_to_ticks, earliest_deadline, ticks_to_duration, validate_period, CpuTimer,
+        duration_to_ticks, earliest_deadline, ticks_to_duration, validate_period, CpuTimer, Entry,
         IntervalStats, TimerIntervals,
     };
     use core::time::Duration;
 
     #[test]
-    fn an_expired_waiter_needs_an_interrupt_until_its_waker_is_taken() {
+    fn the_timer_serves_the_earliest_of_sleeps_and_the_time_slice() {
         let timer = CpuTimer::new();
-        let waiter = &timer.waiters[0];
-        waiter.deadline.store(100, Ordering::Release);
-        waiter.active.store(true, Ordering::Release);
-        *waiter.waker.lock() = Some(Waker::noop().clone());
-
-        assert_eq!(earliest_deadline(&timer, 50), Some(100));
-        assert_eq!(earliest_deadline(&timer, 100), Some(100));
-        assert_eq!(earliest_deadline(&timer, 5000), Some(100));
-
-        *waiter.waker.lock() = None;
-        assert_eq!(earliest_deadline(&timer, 50), Some(100));
-        assert_eq!(earliest_deadline(&timer, 100), None);
-
+        let entry = Entry::new();
+        assert_eq!(earliest_deadline(&timer), None);
+        // SAFETY: the entry is removed again before it goes away.
+        unsafe {
+            timer.sleeps.lock().insert(&entry, 100, Waker::noop());
+        }
+        assert_eq!(earliest_deadline(&timer), Some(100));
         timer.tick_deadline.store(70, Ordering::Release);
-        assert_eq!(earliest_deadline(&timer, 5000), Some(70));
+        assert_eq!(earliest_deadline(&timer), Some(70));
+        timer.tick_deadline.store(170, Ordering::Release);
+        assert_eq!(earliest_deadline(&timer), Some(100));
+        assert!(timer.sleeps.lock().pop_reached(100).is_some());
+        assert_eq!(earliest_deadline(&timer), Some(170));
     }
 
     #[test]

@@ -225,8 +225,9 @@ an idle CPU sleeps until something happens. There is no periodic tick.
 AArch64 uses the physical timer of EL1. RISC-V uses `stimecmp` if the CPU has Sstc,
 and SBI otherwise.
 
-`Timer::sleep` returns a future. Up to 32 sleeps can wait on one CPU, and further ones
-poll.
+`Timer::sleep` returns a future. The sleeping futures of a CPU form a list, sorted by
+deadline, that links the futures themselves. Any number can wait without taking memory,
+and the interrupt looks only at the front.
 
 Programs read the clock and wait for deadlines with system calls or in a ring (RFC 0007).
 Every CPU sorts the deadlines that were set on it, and an urgent task serves them. It uses

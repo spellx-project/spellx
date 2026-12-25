@@ -37,6 +37,7 @@ pub mod pstore;
 pub mod resources;
 pub mod sbi;
 pub mod slab;
+mod sleep_queue;
 #[cfg(target_os = "none")]
 pub mod smp;
 pub mod spin;

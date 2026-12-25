@@ -54,6 +54,9 @@ pub const ERR_DEVICE: i64 = -12;
 pub const MAX_MESSAGE_BYTES: usize = 256;
 pub const MAX_MESSAGE_HANDLES: usize = 4;
 pub const MAX_CHANNEL_QUEUE: usize = 8;
+/// Channels that may lie in the queues of the ones that a message carries, directly or inside
+/// each other, those of the message included.
+pub const MAX_CHANNEL_NESTING: usize = 64;
 pub const MAX_HANDLE_TABLE: usize = 64;
 pub const MAX_INITIAL_HANDLES: usize = 8;
 pub const MAX_PROCESS_HANDLES: usize = 64;

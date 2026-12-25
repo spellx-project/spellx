@@ -80,6 +80,7 @@ Rights are never added after creation.
 | `MAX_MESSAGE_BYTES` | 256 message bytes |
 | `MAX_MESSAGE_HANDLES` | 4 handles per message |
 | `MAX_CHANNEL_QUEUE` | 8 queued messages per channel |
+| `MAX_CHANNEL_NESTING` | 64 channels that a message carries, with those in their queues |
 | `MAX_HANDLE_TABLE` | 64 slots per process |
 | `MAX_PROCESS_HANDLES` | 64 slots per process |
 | `MAX_INITIAL_HANDLES` | 8 initial handles on `spawn` |
@@ -183,7 +184,9 @@ Details:
 - `channel_write` accepts at most 256 bytes and 4 handles. The handles are
   listed through the `handles` pointer, and `handles` is not used when
   `handle_count` is 0. Each listed handle must have the TRANSFER right and is
-  moved out of the sender on success.
+  moved out of the sender on success. A channel cannot be put into a queue that lies inside
+  the channel itself, directly or through others: `ERR_INVALID_ARGUMENT`. Nobody could read
+  such a loop, and it would never go away.
 - `channel_read` returns the received byte count in the first result and the
   received handle count in the second. The handles are placed in the caller's
   handle table and written to the `handles` output array when it is present.

@@ -38,6 +38,7 @@ fn main(arg: u64) -> ! {
         43 => run_starter(),
         44 => run_nested(),
         45 => run_ending_itself(),
+        46 => run_nesting(),
         _ => runtime::exit(2),
     }
 }
@@ -52,6 +53,8 @@ fn run_calls() -> ! {
     runtime::exit(i64::from(refused != 20_000))
 }
 
+const CHANNEL_RIGHTS: u32 =
+    abi::RIGHT_READ | abi::RIGHT_WRITE | abi::RIGHT_DUPLICATE | abi::RIGHT_TRANSFER;
 const ENDLESS: core::ops::RangeInclusive<u64> = 39..=42;
 const STARTER: u64 = 43;
 const NESTED: u64 = 44;
@@ -215,6 +218,68 @@ fn run_ender() -> ! {
     check(15, start_with(outer, Some(outer), ENDING_ITSELF).is_ok_and(ended));
     check(16, start(outer, 14) == Err(abi::ERR_CANCELED));
     runtime::exit(code)
+}
+
+/// Puts channels into the queues of other channels, in long chains and in loops. The kernel
+/// has to refuse the loops, and it has to survive the end of the chains.
+fn run_nesting() -> ! {
+    let code = match nest_channels() {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => 2,
+    };
+    // This one ends together with the program.
+    let _ = make_chain(CHAIN);
+    runtime::exit(code)
+}
+
+const CHAIN: usize = 3000;
+
+/// Returns a channel with a message that holds a channel with a message, and so on.
+fn make_chain(length: usize) -> Result<u64, i64> {
+    let (mut last, first) = runtime::channel_create()?;
+    for _ in 1..length {
+        let (writer, reader) = runtime::channel_create()?;
+        runtime::channel_write(last, b"", &[reader])?;
+        runtime::handle_close(last)?;
+        last = writer;
+    }
+    runtime::handle_close(last)?;
+    Ok(first)
+}
+
+fn nest_channels() -> Result<bool, i64> {
+    let refused = Err(abi::ERR_INVALID_ARGUMENT);
+    let (a, a_reader) = runtime::channel_create()?;
+    let (b, b_reader) = runtime::channel_create()?;
+    let (c, c_reader) = runtime::channel_create()?;
+    let copy = |handle| runtime::handle_duplicate(handle, CHANNEL_RIGHTS);
+    let mut pass = runtime::channel_write(a, b"", &[copy(a_reader)?]) == refused;
+    pass &= runtime::channel_write(a, b"", &[b_reader]).is_ok();
+    pass &= runtime::channel_write(b, b"", &[copy(c_reader)?]).is_ok();
+    pass &= runtime::channel_write(b, b"", &[copy(a_reader)?]) == refused;
+    pass &= runtime::channel_write(c, b"", &[copy(a_reader)?]) == refused;
+    // The other direction holds nothing in a loop.
+    pass &= runtime::channel_write(a_reader, b"", &[copy(a_reader)?]).is_ok();
+    // Taken out of the queue, the channel is free again.
+    let mut inner = [0];
+    pass &= runtime::channel_read(a_reader, &mut [], &mut inner) == Ok((0, 1));
+    let [inner] = inner;
+    pass &= runtime::channel_write(c, b"", &[copy(a_reader)?]).is_ok();
+    for handle in [a, a_reader, b, inner, c, c_reader] {
+        runtime::handle_close(handle)?;
+    }
+
+    // Short ones can be sent.
+    let (writer, reader) = runtime::channel_create()?;
+    let short = make_chain(abi::MAX_CHANNEL_NESTING)?;
+    pass &= runtime::channel_write(writer, b"", &[short]).is_ok();
+    let long = make_chain(CHAIN)?;
+    pass &= runtime::channel_write(writer, b"", &[long]) == Err(abi::ERR_NO_SPACE);
+    runtime::handle_close(long)?;
+    runtime::handle_close(reader)?;
+    runtime::handle_close(writer)?;
+    Ok(pass)
 }
 
 fn run_yielding() -> ! {

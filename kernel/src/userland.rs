@@ -925,6 +925,17 @@ fn decrement(atomic: &AtomicU32) -> Option<u32> {
 }
 
 fn release_ref(key: ObjectKey) {
+    // A channel can hold handles to channels that hold more of them. A program decides how
+    // many, so they must not end inside each other on the stack.
+    let mut left = Vec::new();
+    release_one(key, &mut left);
+    while let Some(key) = left.pop() {
+        release_one(key, &mut left);
+    }
+}
+
+/// Adds the objects to `orphaned` that lose a handle together with this one.
+fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
     match key.kind {
         ObjectKind::Process => {
             if let Some(object) = get_process(key.slot) {
@@ -972,7 +983,7 @@ fn release_ref(key: ObjectKey) {
                 }
             }
         }
-        ObjectKind::Channel => release_channel_ref(key.slot),
+        ObjectKind::Channel => release_channel_ref(key.slot, orphaned),
         ObjectKind::Initramfs => {
             if let Some(object) = get_initramfs(key.slot) {
                 let Some(previous) = decrement(&object.refs) else {
@@ -999,7 +1010,7 @@ fn release_ref(key: ObjectKey) {
     }
 }
 
-fn release_channel_ref(slot: SlabKey) {
+fn release_channel_ref(slot: SlabKey, orphaned: &mut Vec<ObjectKey>) {
     let Some(endpoint) = get_channel(slot) else {
         return;
     };
@@ -1013,7 +1024,6 @@ fn release_channel_ref(slot: SlabKey) {
         return;
     };
     let peer_key = *removed.peer.lock();
-    let mut orphaned = Vec::new();
     {
         let mut queue = removed.queue.lock();
         // Checked by writers under the queue lock, so no message with handles
@@ -1039,9 +1049,6 @@ fn release_channel_ref(slot: SlabKey) {
     }
     wake_readers_of(&removed, ObjectKey::new(ObjectKind::Channel, slot));
     drop(removed);
-    for object in orphaned {
-        release_ref(object);
-    }
     if let Some(peer) = peer_key {
         wake_channel_readers(peer);
     }
@@ -1278,6 +1285,36 @@ fn move_out_handles(process: &ProcessObject, handle_ids: &[u64]) -> Result<Vec<H
     Ok(removed)
 }
 
+/// Held while handles to channels are put into a queue.
+static CHANNEL_NESTING: SpinLock<()> = SpinLock::new(());
+
+/// Checks that `target` does not lie in the queues of these channels or of those inside. The
+/// channels of such a loop would keep each other for ever, although nobody can read them.
+fn check_nesting(target: ObjectKey, channels: Vec<ObjectKey>) -> Result<(), i64> {
+    let mut left = channels;
+    let mut seen = 0;
+    while let Some(key) = left.pop() {
+        if key == target {
+            return Err(ERR_INVALID_ARGUMENT);
+        }
+        seen += 1;
+        if seen > MAX_CHANNEL_NESTING {
+            return Err(ERR_NO_SPACE);
+        }
+        let Some(channel) = get_channel(key.slot) else {
+            continue;
+        };
+        let queue = channel.queue.lock();
+        let inside = queue.iter().flat_map(|message| &message.handles);
+        left.extend(
+            inside
+                .map(|entry| entry.object)
+                .filter(|object| object.kind == ObjectKind::Channel),
+        );
+    }
+    Ok(())
+}
+
 fn channel_write_internal(
     process: &ProcessObject,
     channel_handle: u64,
@@ -1339,6 +1376,15 @@ fn channel_write_internal(
         wake_channel_readers(channel);
         return Ok(length);
     }
+    let channels = handle_ids
+        .iter()
+        .filter_map(|id| lookup_handle(process, *id, 0).ok())
+        .filter(|entry| entry.object.kind == ObjectKind::Channel)
+        .map(|entry| entry.object)
+        .collect::<Vec<_>>();
+    // Two writers could otherwise close a loop together that neither of them sees.
+    let _nesting = (!channels.is_empty()).then(|| CHANNEL_NESTING.lock());
+    check_nesting(peer_key, channels)?;
     let mut queue = peer.queue.lock();
     if peer.peer_closed.load(Ordering::Acquire) {
         return Err(ERR_PEER_CLOSED);
@@ -3583,7 +3629,7 @@ fn create_input_channel(process: &ProcessObject) -> Result<u64, i64> {
     };
     let previous = INPUT_ENDPOINT.lock().replace(key);
     if let Some(previous) = previous {
-        release_channel_ref(previous.slot);
+        release_ref(previous);
     }
     Ok(handle)
 }
@@ -4259,6 +4305,7 @@ pub fn init_trap_handler() {
 pub fn warm_up() {
     // More than any test runs at the same time.
     const PROGRAMS: usize = 128;
+    const CHANNELS_IN_USE: usize = 3200;
     for id in 0..cpu::count().min(MAX_CPUS) {
         if let Some(scheduler) = cpu_scheduler(id) {
             let mut queue = scheduler.queue.lock();
@@ -4304,7 +4351,7 @@ pub fn warm_up() {
             }))
         })
         .collect::<Vec<_>>();
-    let channel_keys = (0..4)
+    let channel_keys = (0..CHANNELS_IN_USE)
         .filter_map(|_| {
             CHANNELS.lock().insert(Arc::new(ChannelEndpointObject {
                 peer: SpinLock::new(None),
@@ -5174,7 +5221,27 @@ pub fn run_forgotten_scenario(child_image: &'static [u8]) -> bool {
 /// afterwards, although nobody has a handle to it.
 #[cfg(feature = "selftest")]
 pub fn run_kill_scenario(child_image: &'static [u8]) -> (i64, bool) {
-    let before = (PROCESSES.lock().len(), GROUPS.lock().len());
+    run_with_image(child_image, 38)
+}
+
+/// A program that puts channels into each other, as deep as it can and in loops.
+#[cfg(feature = "selftest")]
+pub fn run_nesting_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 46)
+}
+
+/// Runs a program that gets its own image, and checks that the kernel has as many objects
+/// afterwards as before. Returns the exit code too.
+#[cfg(feature = "selftest")]
+fn run_with_image(child_image: &'static [u8], argument: u64) -> (i64, bool) {
+    let count = || {
+        (
+            PROCESSES.lock().len(),
+            GROUPS.lock().len(),
+            CHANNELS.lock().len(),
+        )
+    };
+    let before = count();
     let Some(image) = MEMORIES.lock().insert(Arc::new(MemoryObject {
         backing: SpinLock::new(MemoryBacking::Static(child_image)),
         refs: AtomicU32::new(1),
@@ -5186,15 +5253,13 @@ pub fn run_kill_scenario(child_image: &'static [u8]) -> (i64, bool) {
         object: ObjectKey::new(ObjectKind::Memory, image),
         rights: MEMORY_ALLOWED_RIGHTS,
     };
-    let Ok(key) = spawn_kernel_process(child_image, vec![entry], 38, true) else {
+    let Ok(key) = spawn_kernel_process(child_image, vec![entry], argument, true) else {
         return (-1, false);
     };
     let _ = wait_for_process_key(cpu::current_id(), key);
     let code = get_process(key).and_then(|process| exit_code(&process));
     reap_pinned();
-    let gone = run_until(Duration::from_secs(5), || {
-        (PROCESSES.lock().len(), GROUPS.lock().len()) == before
-    });
+    let gone = run_until(Duration::from_secs(5), || count() == before);
     (code.unwrap_or(-1), gone && code == Some(EXIT_NORMAL))
 }
 

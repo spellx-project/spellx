@@ -64,9 +64,18 @@ selftest: channel ping across cpus pass=true
 SELFTEST PASS
 ```
 
-The script gives the kernel two disk images. The kernel reads and writes them from all
-CPUs, reads the files in two file systems and starts a program from there. The script then
-checks that what the kernel wrote is in the image.
+The script gives the kernel two disk images. The kernel and programs read and write them
+from all CPUs. The kernel also reads the files in two file systems and starts a program from
+there. The script then checks that what the kernel wrote is in the image.
+
+### Power cuts
+
+A disk may lose what nobody has flushed. To test this, a program on every CPU writes
+numbered records: the data, a flush, the number, another flush. QEMU logs every write and
+every flush. After the run, `storage/examples/power_cuts.rs` goes through this log. For each
+moment it builds eight disks that a power cut could have left behind, with some of the
+writes that came after the last flush and without the others. On each of them, the record
+with the last number has to be complete.
 
 Search the output for `pass=false` to find what failed. If the output just stops, the test
 after the last line hangs. The same image runs on a phone, see

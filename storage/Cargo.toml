@@ -14,5 +14,10 @@ framework = { path = "../framework" }
 [dev-dependencies]
 framework = { path = "../framework", features = ["test-support"] }
 
+# A tool for the selftest in QEMU, with tests of its own.
+[[example]]
+name = "power_cuts"
+test = true
+
 [lints]
 workspace = true

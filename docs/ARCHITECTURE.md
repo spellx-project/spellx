@@ -368,7 +368,8 @@ GUID partition table of every disk. It checks both checksums, uses the second co
 the first one is damaged, and refuses a table with entries that overlap or leave the disk.
 
 A write is durable only after a flush. The disk may complete requests in any order, so
-whoever needs an order waits for one request before the next.
+whoever needs an order waits for one request before the next. The selftest checks this for
+every moment at which the power could fail.
 
 The first file system is EROFS, which is read-only. Files can be stored as they are, in
 chunks, or compressed with LZ4. An image is input from outside, so a damaged one ends in an

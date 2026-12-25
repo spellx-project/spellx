@@ -253,7 +253,9 @@ starts the programs that mount a disk.
 - A test that drops a request in flight and checks that its buffer is not reused.
 - QEMU selftests on both architectures: read a known pattern, write and read back
   from several CPUs at once, a read-only disk, a disk that disappears.
-- A power cut test: stop QEMU at a random point during writes, start it again and
-  check that everything before the last completed flush is there.
+- A power cut test: QEMU logs every write and flush. For each point of the log, build
+  disks with a random part of the writes since the last flush, and check that everything
+  before that flush is there. Stopping QEMU would show nothing, because the host keeps
+  writes that were never flushed.
 - On the phone, steps 1 and 2 above before anything else, with the checksum as
   proof.

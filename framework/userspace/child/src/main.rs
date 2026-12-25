@@ -32,6 +32,7 @@ fn main(arg: u64) -> ! {
         20 => run_short_sleep(),
         21..=28 => run_disk_user(arg - 21),
         29 => run_exiting_disk_reader(),
+        30..=37 => run_journal(arg - 30),
         _ => runtime::exit(2),
     }
 }
@@ -1681,4 +1682,41 @@ fn run_exiting_disk_reader() -> ! {
         ring.enter(0).ok()
     })();
     runtime::exit(if ready.is_some() { 0 } else { 1 })
+}
+
+/// Writes numbered records, each with a flush before its number and one after it. When the
+/// power fails, the record with the number on the disk has to be complete.
+/// `storage/examples/power_cuts.rs` checks this and knows the layout.
+fn write_journal(number: u64) -> Option<bool> {
+    const AREA: u64 = 256 * 1024;
+    const RECORDS: u64 = 64 * 1024;
+    const RECORD: u64 = 32 * 1024;
+    const PLACES: u64 = 4;
+    const PIECES: u64 = 8;
+    let (block, _) = find_partition(b"selftest-journal")?;
+    let (_, mut ring) = create_test_ring()?;
+    let (memory, address) = create_mapped(RECORD as usize + 4096)?;
+    let mut ok = true;
+    for record in 1..=16u64 {
+        for word in 0..RECORD / 8 {
+            runtime::write_u64(address, word as usize * 8, record << 32 | number << 24 | word);
+        }
+        let start = number * AREA + RECORDS + record % PLACES * RECORD;
+        let length = RECORD / PIECES;
+        for piece in 0..PIECES {
+            let at = piece * length;
+            ok &= ring.push_block_write(piece, block, start + at, memory, at as u32, length);
+        }
+        ok = ok && all_done(&mut ring, PIECES, length);
+        ok = ok && ring.push_block_flush(0, block) && all_done(&mut ring, 1, 0);
+        runtime::write_u64(address, RECORD as usize, record);
+        ok = ok && ring.push_block_write(0, block, number * AREA, memory, RECORD as u32, 512);
+        ok = ok && all_done(&mut ring, 1, 512);
+        ok = ok && ring.push_block_flush(0, block) && all_done(&mut ring, 1, 0);
+    }
+    Some(ok)
+}
+
+fn run_journal(number: u64) -> ! {
+    runtime::exit(i64::from(write_journal(number) != Some(true)))
 }

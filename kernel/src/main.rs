@@ -1254,6 +1254,9 @@ fn kmain(context: framework::BootContext) -> ! {
                             "selftest: programs on disks pass={programs}\n"
                         ));
                         passed &= programs;
+                        let journals = userland::run_journal_scenario(user_images::CHILD_IMAGE);
+                        print_args(format_args!("selftest: journals pass={journals}\n"));
+                        passed &= journals;
                     }
                     None => print_args(format_args!("selftest: disks count=0\n")),
                 }

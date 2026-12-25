@@ -4478,36 +4478,56 @@ pub fn run_exit_during_reads_scenario(child_image: &'static [u8]) -> bool {
 /// still writes to their memory. Nothing of them may stay behind.
 #[cfg(feature = "selftest")]
 pub fn run_disk_scenario(child_image: &'static [u8]) -> bool {
-    let boot = cpu::current_id();
     let before = (MEMORIES.lock().len(), BLOCKS.lock().len());
     let free = framework::mm::frame::GLOBAL.stats().free;
-    let count = cpu::count().min(8);
-    let mut keys = Vec::new();
-    for index in 0..2 * count {
-        let test = if index < count { 21 + index as u64 } else { 29 };
-        let handle = HandleEntry {
-            object: DISKS,
-            rights: BLOCK_ALLOWED_RIGHTS,
-        };
-        let Ok((key, _)) = create_process_from_image(child_image, alloc::vec![handle], test, true)
-        else {
-            continue;
-        };
-        if let Some(process) = get_process(key.slot) {
-            start_created_process(key.slot, &process, Some(index % count));
-        }
-        keys.push(key.slot);
-    }
-    let mut pass = keys.len() == 2 * count;
-    for key in keys {
-        let _ = wait_for_process_key(boot, key);
-        pass &= get_process(key).is_some_and(|process| exit_code(&process) == Some(EXIT_NORMAL));
-    }
-    reap_pinned();
+    let pass = run_on_disks(child_image, 21..29, true);
     pass && (MEMORIES.lock().len(), BLOCKS.lock().len()) == before
         && run_until(Duration::from_secs(10), transfers::all_ended)
         // The heap may have grown, but by less than the memory of a single program.
         && framework::mm::frame::GLOBAL.stats().free + 128 > free
+}
+
+/// Programs that write to the disk in a way that has to survive a power cut. The script that
+/// started QEMU checks this afterwards.
+#[cfg(feature = "selftest")]
+pub fn run_journal_scenario(child_image: &'static [u8]) -> bool {
+    run_on_disks(child_image, 30..38, false)
+}
+
+/// Runs a program with the next of these arguments on every CPU, and with `exiting` another
+/// one that ends early. They all get the handle for the disks.
+#[cfg(feature = "selftest")]
+fn run_on_disks(
+    child_image: &'static [u8],
+    arguments: core::ops::Range<u64>,
+    exiting: bool,
+) -> bool {
+    let mut keys = Vec::new();
+    let mut pass = true;
+    for (target, argument) in (0..cpu::count()).zip(arguments) {
+        for argument in core::iter::once(argument).chain(exiting.then_some(29)) {
+            let handle = HandleEntry {
+                object: DISKS,
+                rights: BLOCK_ALLOWED_RIGHTS,
+            };
+            let handles = alloc::vec![handle];
+            match create_process_from_image(child_image, handles, argument, true) {
+                Ok((key, _)) => {
+                    if let Some(process) = get_process(key.slot) {
+                        start_created_process(key.slot, &process, Some(target));
+                    }
+                    keys.push(key.slot);
+                }
+                Err(_) => pass = false,
+            }
+        }
+    }
+    for key in keys {
+        let _ = wait_for_process_key(cpu::current_id(), key);
+        pass &= get_process(key).is_some_and(|process| exit_code(&process) == Some(EXIT_NORMAL));
+    }
+    reap_pinned();
+    pass
 }
 
 /// Two programs on every CPU that sleep all the time, and one that waits in a ring for the

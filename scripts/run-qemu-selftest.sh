@@ -70,12 +70,15 @@ fi
 
 # Two disks for the storage tests. Both hold a copy of the initramfs, once in a partition
 # and once as a file, which the kernel compares with the one in memory. The files are
-# compressed on the first disk. The second one is read-only, and its first partition table
-# is damaged.
+# compressed on the first disk, whose last partition is for the power cut test. The second
+# one is read-only, and its first partition table is damaged.
 disk="$repo_root/target/qemu-selftest-$arch.img"
 locked="$repo_root/target/qemu-selftest-$arch-locked.img"
-rm -f "$disk" "$locked"
-truncate -s 16M "$disk" "$locked"
+writes="$repo_root/target/qemu-selftest-$arch-writes.log"
+rm -f "$disk" "$locked" "$writes"
+truncate -s 20M "$disk"
+truncate -s 16M "$locked"
+: >"$writes"
 files="$(mktemp -d)"
 trap 'rm -rf "$files"' EXIT
 mkdir -p "$files/tree/numbers"
@@ -88,7 +91,8 @@ mkfs.erofs --quiet -zlz4hc -C65536 "$files/lz4" "$files/tree"
 printf '%s\n' 'label: gpt' \
     'start=2048, size=16384, name="selftest-read"' \
     'start=18432, size=8192, name="selftest-write"' \
-    'start=26624, size=6000, name="selftest-lz4"' | sfdisk --quiet "$disk"
+    'start=26624, size=6000, name="selftest-lz4"' \
+    'start=34816, size=4096, name="selftest-journal"' | sfdisk --quiet "$disk"
 printf '%s\n' 'label: gpt' 'start=2048, size=16384, name="selftest-locked"' \
     'start=18432, size=14000, name="selftest-files"' |
     sfdisk --quiet "$locked"
@@ -116,7 +120,9 @@ timeout "${QEMU_TIMEOUT:-60}" "$qemu_bin" \
     -serial stdio \
     -initrd "$initrd" \
     -global virtio-mmio.force-legacy=false \
-    -drive "if=none,id=disk,format=raw,file=$disk" \
+    -blockdev "driver=file,filename=$disk,node-name=disk-file,cache.no-flush=on" \
+    -blockdev "driver=file,filename=$writes,node-name=writes,cache.no-flush=on" \
+    -blockdev driver=blklogwrites,file=disk-file,log=writes,node-name=disk \
     -device virtio-blk-device,drive=disk \
     -drive "if=none,id=locked,format=raw,readonly=on,file=$locked" \
     -device virtio-blk-device,drive=locked \
@@ -212,6 +218,7 @@ for expected in \
     "selftest: files image=selftest-lz4 " \
     "started=true pass=true" \
     "selftest: programs on disks pass=true" \
+    "selftest: journals pass=true" \
     "selftest: task stacks size=" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \
     "selftest: memory exhaustion pass=true" \
@@ -275,6 +282,10 @@ if [[ "$(dd if="$disk" bs=512 skip=18432 count=1 status=none | head -c 18)" != "
     echo "error: the disk does not contain what the selftest wrote" >&2
     exit 1
 fi
+
+# QEMU has logged every write and flush. No power cut may cost a program what it had flushed.
+cargo run --quiet --manifest-path "$repo_root/Cargo.toml" --package storage \
+    --example power_cuts -- "$writes" 34816 4096
 
 if grep -qF "SELFTEST FAIL" "$log"; then
     echo "error: selftest reported failure" >&2

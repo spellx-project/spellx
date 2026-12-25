@@ -626,6 +626,28 @@ fn test_ring_event() -> bool {
     ok
 }
 
+/// A program can close what its ring still waits for. That ends the wait.
+fn test_ring_closed_objects() -> bool {
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        return false;
+    };
+    let (Ok((a, b)), Ok(event)) = (runtime::channel_create(), runtime::event_create()) else {
+        return false;
+    };
+    let buffer = [0u8; 8];
+    let mut ok = ring.push_read(1, b, buffer.as_ptr() as u64, 8) && ring.push_event_wait(2, event);
+    ok = ok && matches!(ring.enter(0), Ok(0));
+    ok = ok && runtime::handle_close(b).is_ok() && runtime::handle_close(event).is_ok();
+    ok = ok && matches!(ring.enter(2), Ok(2));
+    for id in 1..=2 {
+        let done = ring.pop_completion().map(|done| (done.id, done.status));
+        ok = ok && done == Some((id, abi::ERR_BAD_HANDLE));
+    }
+    let _ = runtime::handle_close(a);
+    let _ = runtime::handle_close(ring_handle);
+    ok
+}
+
 fn test_ring_handle_transfer() -> bool {
     let Some((ring_handle, mut ring)) = create_test_ring() else {
         return false;
@@ -1452,6 +1474,15 @@ fn run_selftests() -> ! {
         pass,
         b"selftest: ring event wait pass=true\n",
         b"selftest: ring event wait pass=false\n",
+    );
+    all = all && pass;
+
+    let pass = test_ring_closed_objects();
+    report(
+        log,
+        pass,
+        b"selftest: ring closed objects pass=true\n",
+        b"selftest: ring closed objects pass=false\n",
     );
     all = all && pass;
 

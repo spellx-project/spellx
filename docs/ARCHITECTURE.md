@@ -287,6 +287,11 @@ waits for. The other side stores its data first and looks for waiters afterwards
 full fence on both sides makes sure that at least one of them sees the other, so no
 wakeup is lost.
 
+Every channel, event, process and ring has a list of the processes that may wait for it, so
+the cost of a wakeup does not depend on how many processes exist. One CPU at a time goes
+through such a list. When the object changes again meanwhile, another CPU leaves a note, and
+the first one starts over.
+
 There are no priorities between programs and no energy model yet.
 
 ## Memory shared between CPUs

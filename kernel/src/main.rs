@@ -740,6 +740,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: channel ping across cpus pass={ping}\n"
     ));
+    let waiters = userland::selftest_waiters();
+    print_args(format_args!(
+        "selftest: lists of waiting processes pass={waiters}\n"
+    ));
     let exits = userland::run_exit_during_reads_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!("selftest: exit during reads pass={exits}\n"));
     let timers = userland::run_timer_scenario(user_images::CHILD_IMAGE);

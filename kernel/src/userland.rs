@@ -300,6 +300,93 @@ fn next_generation(generation: u32) -> u32 {
     }
 }
 
+/// The processes that may wait for an object, oldest first.
+///
+/// Whoever is going to wait first notes in the state of the process what it waits for, then
+/// adds the process here, and then looks at the object once more. Whoever changes the object
+/// does so before it wakes the list. So at least one of the two sees the other.
+struct Waiters(SpinLock<WaitList>);
+
+struct WaitList {
+    keys: Vec<SlabKey>,
+    /// A CPU is going through the list. Only this one removes anything.
+    waking: bool,
+    /// The object has changed since that CPU started.
+    again: bool,
+}
+
+impl Waiters {
+    const fn new() -> Self {
+        Self(SpinLock::new(WaitList {
+            keys: Vec::new(),
+            waking: false,
+            again: false,
+        }))
+    }
+
+    fn add(&self, key: SlabKey) {
+        let mut list = self.0.lock();
+        if !list.keys.contains(&key) {
+            if list.keys.len() == list.keys.capacity() && !list.waking {
+                // An object that never changes would otherwise collect every process that has
+                // ever waited for it.
+                list.keys.retain(|key| {
+                    get_process(*key).is_some_and(|process| exit_code(&process).is_none())
+                });
+            }
+            list.keys.push(key);
+        }
+        drop(list);
+        sleep_wake_fence();
+    }
+
+    /// Calls `wake` for the processes in turn until it returns false because nothing is left
+    /// for the others. A process for which `waits` is false afterwards leaves the list.
+    fn wake(
+        &self,
+        waits: impl Fn(&ProcessObject) -> bool,
+        wake: impl Fn(SlabKey, &ProcessObject) -> bool,
+    ) {
+        sleep_wake_fence();
+        {
+            let mut list = self.0.lock();
+            if list.waking {
+                list.again = true;
+                return;
+            }
+            list.waking = true;
+        }
+        loop {
+            let mut index = 0;
+            loop {
+                let Some(key) = self.0.lock().keys.get(index).copied() else {
+                    break;
+                };
+                let process = get_process(key);
+                let go_on = process.as_ref().is_none_or(|process| wake(key, process));
+                {
+                    // Under this lock, or a process that starts to wait again right now would
+                    // find itself in the list and then be removed.
+                    let mut list = self.0.lock();
+                    if process.as_ref().is_some_and(|process| waits(process)) {
+                        index += 1;
+                    } else {
+                        list.keys.remove(index);
+                    }
+                }
+                if !go_on {
+                    break;
+                }
+            }
+            let mut list = self.0.lock();
+            if !core::mem::take(&mut list.again) {
+                list.waking = false;
+                return;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Message {
     bytes: Vec<u8>,
@@ -315,6 +402,7 @@ struct ChannelEndpointObject {
     display_server: bool,
     dropped: AtomicU32,
     kernel_owned: bool,
+    waiters: Waiters,
 }
 
 enum MemoryBacking {
@@ -326,11 +414,14 @@ enum MemoryBacking {
 struct MemoryObject {
     backing: SpinLock<MemoryBacking>,
     refs: AtomicU32,
+    /// Processes with results that find no room in the ring here.
+    waiters: Waiters,
 }
 
 struct EventObject {
     signaled: AtomicU32,
     refs: AtomicU32,
+    waiters: Waiters,
 }
 
 struct InitramfsObject {
@@ -428,6 +519,18 @@ enum PendingOp {
     },
 }
 
+impl PendingOp {
+    /// The object with the list that this process is in.
+    fn object(&self) -> Option<ObjectKey> {
+        match self {
+            Self::ChannelRead { channel, .. } => Some(*channel),
+            Self::ProcessWait { target } => Some(*target),
+            Self::EventWait { event } => Some(*event),
+            Self::RingWait { .. } | Self::Sleep { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RingPending {
     /// Older operations of a process have smaller numbers.
@@ -458,6 +561,19 @@ enum RingOperation {
     Finished(Completion),
 }
 
+impl RingPending {
+    /// The object with the list that this process is in.
+    fn object(&self) -> Option<ObjectKey> {
+        match self.operation {
+            RingOperation::Read { channel, .. } => Some(channel),
+            RingOperation::Event(event) => Some(event),
+            RingOperation::Exit(target) => Some(target),
+            RingOperation::Finished(_) => Some(self.ring),
+            RingOperation::Timer(_) | RingOperation::Transfer => None,
+        }
+    }
+}
+
 struct ProcessStateData {
     state: ProcessState,
     exit_code: i64,
@@ -474,6 +590,10 @@ struct ProcessStateData {
 
 struct ProcessObject {
     pid: u64,
+    /// Where `PROCESSES` holds this object, as `encode_handle` would write it.
+    key: AtomicU64,
+    /// Processes that wait for the end of this one.
+    waiters: Waiters,
     space: SpinLock<Option<ObjectKey>>,
     thread: SpinLock<Option<ObjectKey>>,
     handles: SpinLock<HandleTable>,
@@ -487,6 +607,8 @@ impl ProcessObject {
     fn new(pid: u64, pinned: bool) -> Self {
         Self {
             pid,
+            key: AtomicU64::new(0),
+            waiters: Waiters::new(),
             space: SpinLock::new(None),
             thread: SpinLock::new(None),
             handles: SpinLock::new(HandleTable::new()),
@@ -507,6 +629,23 @@ impl ProcessObject {
             pinned,
             resources_cleaned: AtomicBool::new(false),
         }
+    }
+
+    fn key(&self) -> SlabKey {
+        let key = self.key.load(Ordering::Relaxed);
+        SlabKey {
+            index: key as u32,
+            generation: (key >> 32) as u32,
+        }
+    }
+
+    /// Whether it waits for this object, itself or with a ring operation.
+    fn waits_for(&self, object: ObjectKey) -> bool {
+        let state = self.state.lock();
+        let rings = &state.ring_pending;
+        state.state != ProcessState::Dead
+            && (state.pending.and_then(|pending| pending.object()) == Some(object)
+                || rings.iter().any(|pending| pending.object() == Some(object)))
     }
 }
 
@@ -736,7 +875,9 @@ fn release_ref(key: ObjectKey) {
                 };
                 if previous == 1 {
                     let removed = EVENTS.lock().remove(key.slot);
-                    drop(removed);
+                    if let Some(event) = removed {
+                        wake_waiters_of(&event, key);
+                    }
                 }
             }
         }
@@ -805,6 +946,7 @@ fn release_channel_ref(slot: SlabKey) {
             }
         }
     }
+    wake_readers_of(&removed, ObjectKey::new(ObjectKind::Channel, slot));
     drop(removed);
     for object in orphaned {
         release_ref(object);
@@ -1285,10 +1427,10 @@ fn try_ring_operation(process: &ProcessObject, pending: &RingPending) -> Option<
 
 /// Whether another try would get further, because what the operation waits for has
 /// happened since the last one.
-fn ring_operation_ready(operation: &RingOperation) -> bool {
+fn ring_operation_ready(pending: &RingPending) -> bool {
     sleep_wake_fence();
-    match operation {
-        RingOperation::Read { channel, .. } => channel_ready(*channel),
+    match pending.operation {
+        RingOperation::Read { channel, .. } => channel_ready(channel),
         RingOperation::Timer(alarm) => alarm.reached(),
         RingOperation::Event(event) => {
             get_event(event.slot).is_none_or(|event| event.signaled.load(Ordering::Acquire) > 0)
@@ -1296,7 +1438,39 @@ fn ring_operation_ready(operation: &RingOperation) -> bool {
         RingOperation::Exit(target) => {
             get_process(target.slot).is_none_or(|target| exit_code(&target).is_some())
         }
-        RingOperation::Transfer | RingOperation::Finished(_) => false,
+        RingOperation::Transfer => false,
+        RingOperation::Finished(_) => ring_free(pending.ring).is_some_and(|free| free > 0),
+    }
+}
+
+/// Puts the process into the list of the object that the operation waits for.
+fn wait_in_ring(process: &ProcessObject, pending: &RingPending) {
+    let key = process.key();
+    let Some(object) = pending.object() else {
+        return;
+    };
+    match object.kind {
+        ObjectKind::Channel => {
+            if let Some(channel) = get_channel(object.slot) {
+                channel.waiters.add(key);
+            }
+        }
+        ObjectKind::Event => {
+            if let Some(event) = get_event(object.slot) {
+                event.waiters.add(key);
+            }
+        }
+        ObjectKind::Process => {
+            if let Some(target) = get_process(object.slot) {
+                target.waiters.add(key);
+            }
+        }
+        ObjectKind::Memory => {
+            if let Some(ring) = get_memory(object.slot) {
+                ring.waiters.add(key);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1353,8 +1527,13 @@ fn complete_ring_operations(process: &ProcessObject, wanted: impl Fn(&RingPendin
                 None => {}
             }
             entry.busy = false;
-            break Some(entry.operation);
+            break Some(*entry);
         };
+        if let Some(operation) = &operation {
+            if matches!(operation.operation, RingOperation::Finished(_)) {
+                wait_in_ring(process, operation);
+            }
+        }
         // What happened in between was left to this CPU.
         if !operation.is_some_and(|operation| ring_operation_ready(&operation)) {
             last = pending.sequence;
@@ -1389,6 +1568,8 @@ fn add_ring_operation(
         canceled: false,
     };
     state.ring_pending.push(pending);
+    drop(state);
+    wait_in_ring(process, &pending);
     pending
 }
 
@@ -1396,7 +1577,10 @@ fn add_ring_operation(
 fn post_completion(process: &ProcessObject, ring: ObjectKey, completion: Completion) {
     if !ring_push(ring, completion) {
         let finished = RingOperation::Finished(completion);
-        add_ring_operation(process, ring, completion.id, finished);
+        let added = add_ring_operation(process, ring, completion.id, finished);
+        if ring_operation_ready(&added) {
+            complete_ring_operations(process, |own| own.sequence == added.sequence);
+        }
     }
 }
 
@@ -1465,24 +1649,8 @@ fn wake_ring_waiters_process(process: &ProcessObject) {
         }
         let cpu = make_runnable(&mut state, available as usize);
         drop(state);
-        let Some(key) = find_process_key(process) else {
-            return;
-        };
-        enqueue_on_cpu(cpu, key, process);
+        enqueue_on_cpu(cpu, process.key(), process);
     }
-}
-
-fn find_process_key(target: &ProcessObject) -> Option<SlabKey> {
-    let target_pointer = target as *const ProcessObject;
-    let keys = PROCESSES.lock().keys();
-    for key in keys {
-        if let Some(candidate) = get_process(key) {
-            if core::ptr::eq(Arc::as_ptr(&candidate), target_pointer) {
-                return Some(key);
-            }
-        }
-    }
-    None
 }
 
 /// Orders "went to sleep, then looked for work" against "published work, then
@@ -1556,18 +1724,21 @@ fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey
 }
 
 fn wake_channel_readers(channel: ObjectKey) {
-    sleep_wake_fence();
-    let keys = PROCESSES.lock().keys();
-    for key in keys {
-        let Some(process) = get_process(key) else {
-            continue;
-        };
-        finish_channel_read(key, &process, channel);
-        complete_ring_operations(
-            &process,
-            |pending| matches!(pending.operation, RingOperation::Read { channel: own, .. } if own == channel),
-        );
+    if let Some(endpoint) = get_channel(channel.slot) {
+        wake_readers_of(&endpoint, channel);
     }
+}
+
+/// Also works for an endpoint that has just been removed. Its reads end with an error.
+fn wake_readers_of(endpoint: &ChannelEndpointObject, channel: ObjectKey) {
+    endpoint.waiters.wake(
+        |process| process.waits_for(channel),
+        |key, process| {
+            finish_channel_read(key, process, channel);
+            complete_ring_operations(process, |pending| pending.object() == Some(channel));
+            channel_ready(channel)
+        },
+    );
 }
 
 /// Takes one signal of the event, if there is any.
@@ -1581,34 +1752,30 @@ fn take_signal(event: &EventObject) -> bool {
 }
 
 fn wake_event_waiters(event: ObjectKey) {
-    sleep_wake_fence();
-    let Some(event_object) = get_event(event.slot) else {
-        return;
-    };
-    let keys = PROCESSES.lock().keys();
-    for key in keys {
-        let Some(process) = get_process(key) else {
-            continue;
-        };
-        complete_ring_operations(
-            &process,
-            |pending| matches!(pending.operation, RingOperation::Event(own) if own == event),
-        );
-        // The lock is held from the check to the wakeup. Without it, a process that
-        // another CPU wakes in between can already wait for something else.
-        let mut state = process.state.lock();
-        let waiting = state.state == ProcessState::Blocked
-            && matches!(state.pending, Some(PendingOp::EventWait { event: own }) if own == event);
-        if !waiting {
-            continue;
-        }
-        if !take_signal(&event_object) {
-            return;
-        }
-        let cpu = make_runnable(&mut state, 0);
-        drop(state);
-        enqueue_on_cpu(cpu, key, &process);
+    if let Some(event_object) = get_event(event.slot) {
+        wake_waiters_of(&event_object, event);
     }
+}
+
+/// Also works for an event that has just been removed. Its waits end with an error.
+fn wake_waiters_of(event_object: &EventObject, event: ObjectKey) {
+    event_object.waiters.wake(
+        |process| process.waits_for(event),
+        |key, process| {
+            complete_ring_operations(process, |pending| pending.object() == Some(event));
+            // The lock is held from the check to the wakeup. Without it, a process that
+            // another CPU wakes in between can already wait for something else.
+            let mut state = process.state.lock();
+            let waiting = state.state == ProcessState::Blocked
+                && state.pending.and_then(|pending| pending.object()) == Some(event);
+            if waiting && take_signal(event_object) {
+                let cpu = make_runnable(&mut state, 0);
+                drop(state);
+                enqueue_on_cpu(cpu, key, process);
+            }
+            event_object.signaled.load(Ordering::Acquire) > 0 || get_event(event.slot).is_none()
+        },
+    );
 }
 
 /// Ends the wait of a blocked process with this result and returns the CPU that it ran on.
@@ -1629,25 +1796,24 @@ fn exit_code(process: &ProcessObject) -> Option<i64> {
 
 fn wake_process_waiters(dead_key: SlabKey, exit_code: i64) {
     let dead = ObjectKey::new(ObjectKind::Process, dead_key);
-    let keys = PROCESSES.lock().keys();
-    for key in keys {
-        let Some(process) = get_process(key) else {
-            continue;
-        };
-        complete_ring_operations(
-            &process,
-            |pending| matches!(pending.operation, RingOperation::Exit(target) if target == dead),
-        );
-        let mut state = process.state.lock();
-        let waiting = state.state == ProcessState::Blocked
-            && matches!(state.pending, Some(PendingOp::ProcessWait { target }) if target == dead);
-        if !waiting {
-            continue;
-        }
-        let cpu = make_runnable(&mut state, exit_code as usize);
-        drop(state);
-        enqueue_on_cpu(cpu, key, &process);
-    }
+    let Some(target) = get_process(dead_key) else {
+        return;
+    };
+    target.waiters.wake(
+        |process| process.waits_for(dead),
+        |key, process| {
+            complete_ring_operations(process, |pending| pending.object() == Some(dead));
+            let mut state = process.state.lock();
+            let waiting = state.state == ProcessState::Blocked
+                && state.pending.and_then(|pending| pending.object()) == Some(dead);
+            if waiting {
+                let cpu = make_runnable(&mut state, exit_code as usize);
+                drop(state);
+                enqueue_on_cpu(cpu, key, process);
+            }
+            true
+        },
+    );
 }
 
 fn handle_ipi() {
@@ -2112,6 +2278,7 @@ fn syscall_channel_create(process: &ProcessObject) -> DispatchOutcome {
         display_server: false,
         dropped: AtomicU32::new(0),
         kernel_owned: false,
+        waiters: Waiters::new(),
     })) {
         Some(key) => key,
         None => return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY)),
@@ -2125,6 +2292,7 @@ fn syscall_channel_create(process: &ProcessObject) -> DispatchOutcome {
         display_server: false,
         dropped: AtomicU32::new(0),
         kernel_owned: false,
+        waiters: Waiters::new(),
     })) {
         Some(key) => key,
         None => {
@@ -2225,6 +2393,9 @@ fn syscall_channel_read(
             state.saved_frame = Some(*frame);
             state.state = ProcessState::Blocked;
             drop(state);
+            if let Some(endpoint) = get_channel(channel.slot) {
+                endpoint.waiters.add(process.key());
+            }
             // A writer on another CPU may have run between the empty read and
             // the state change, when there was nobody to wake yet.
             if channel_ready(channel) {
@@ -2285,6 +2456,7 @@ fn syscall_memory_create(process: &ProcessObject, args: [usize; 6]) -> DispatchO
     let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
         backing: SpinLock::new(MemoryBacking::Frames(Arc::new(span))),
         refs: AtomicU32::new(1),
+        waiters: Waiters::new(),
     })) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
@@ -2436,6 +2608,7 @@ fn syscall_initramfs_open(process: &ProcessObject, args: [usize; 6]) -> Dispatch
     let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
         backing: SpinLock::new(MemoryBacking::Static(file.data)),
         refs: AtomicU32::new(1),
+        waiters: Waiters::new(),
     })) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
@@ -2523,6 +2696,7 @@ fn syscall_event_create(process: &ProcessObject) -> DispatchOutcome {
     let Some(slot) = EVENTS.lock().insert(Arc::new(EventObject {
         signaled: AtomicU32::new(0),
         refs: AtomicU32::new(1),
+        waiters: Waiters::new(),
     })) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
@@ -2572,7 +2746,7 @@ fn syscall_event_wait(
     state.saved_frame = Some(*frame);
     state.state = ProcessState::Blocked;
     drop(state);
-    sleep_wake_fence();
+    event_object.waiters.add(process.key());
     if event_object.signaled.load(Ordering::Acquire) > 0 {
         wake_event_waiters(event);
     }
@@ -2582,11 +2756,14 @@ fn syscall_event_wait(
 /// Goes on with the operations of a ring after its program may have made room in it. The
 /// ring can be shared, so they can belong to several processes.
 fn retry_ring_operations(ring: ObjectKey) {
-    let keys = PROCESSES.lock().keys();
-    for key in keys {
-        if let Some(process) = get_process(key) {
-            complete_ring_operations(&process, |pending| pending.ring == ring);
-        }
+    if let Some(memory) = get_memory(ring.slot) {
+        memory.waiters.wake(
+            |process| process.waits_for(ring),
+            |_, process| {
+                complete_ring_operations(process, |pending| pending.object() == Some(ring));
+                ring_free(ring).is_some_and(|free| free > 0)
+            },
+        );
     }
 }
 
@@ -2897,6 +3074,7 @@ fn syscall_process_wait(
     state.saved_frame = Some(*frame);
     state.state = ProcessState::Blocked;
     drop(state);
+    target_process.waiters.add(process.key());
     let exit_code = {
         let target_state = target_process.state.lock();
         (target_state.state == ProcessState::Dead).then_some(target_state.exit_code)
@@ -2956,6 +3134,8 @@ fn create_process_suspended(
         drop(removed);
         return Err(ERR_NO_MEMORY);
     };
+    let key = encode_handle(slot.index, slot.generation);
+    process.key.store(key, Ordering::Relaxed);
     Ok((ObjectKey::new(ObjectKind::Process, slot), process))
 }
 
@@ -3028,6 +3208,7 @@ fn create_log_channel(process: &ProcessObject) -> Result<u64, i64> {
         display_server: false,
         dropped: AtomicU32::new(0),
         kernel_owned: true,
+        waiters: Waiters::new(),
     })) else {
         return Err(ERR_NO_MEMORY);
     };
@@ -3040,6 +3221,7 @@ fn create_log_channel(process: &ProcessObject) -> Result<u64, i64> {
         display_server: false,
         dropped: AtomicU32::new(0),
         kernel_owned: false,
+        waiters: Waiters::new(),
     })) else {
         let removed = CHANNELS.lock().remove(sink_slot);
         drop(removed);
@@ -3092,6 +3274,7 @@ fn create_display_channel(process: &ProcessObject) -> Result<u64, i64> {
         display_server: false,
         dropped: AtomicU32::new(0),
         kernel_owned: false,
+        waiters: Waiters::new(),
     })) else {
         return Err(ERR_NO_MEMORY);
     };
@@ -3104,6 +3287,7 @@ fn create_display_channel(process: &ProcessObject) -> Result<u64, i64> {
         display_server: true,
         dropped: AtomicU32::new(0),
         kernel_owned: true,
+        waiters: Waiters::new(),
     })) else {
         let removed = CHANNELS.lock().remove(client_slot);
         drop(removed);
@@ -3138,6 +3322,7 @@ fn create_input_channel(process: &ProcessObject) -> Result<u64, i64> {
         display_server: false,
         dropped: AtomicU32::new(0),
         kernel_owned: false,
+        waiters: Waiters::new(),
     })) else {
         return Err(ERR_NO_MEMORY);
     };
@@ -3835,6 +4020,7 @@ pub fn warm_up() {
             MEMORIES.lock().insert(Arc::new(MemoryObject {
                 backing: SpinLock::new(MemoryBacking::Static(&[])),
                 refs: AtomicU32::new(1),
+                waiters: Waiters::new(),
             }))
         })
         .collect::<Vec<_>>();
@@ -3849,6 +4035,7 @@ pub fn warm_up() {
                 display_server: false,
                 dropped: AtomicU32::new(0),
                 kernel_owned: false,
+                waiters: Waiters::new(),
             }))
         })
         .collect::<Vec<_>>();
@@ -3857,6 +4044,7 @@ pub fn warm_up() {
             EVENTS.lock().insert(Arc::new(EventObject {
                 signaled: AtomicU32::new(0),
                 refs: AtomicU32::new(1),
+                waiters: Waiters::new(),
             }))
         })
         .collect::<Vec<_>>();
@@ -4186,6 +4374,7 @@ fn make_input_endpoint() -> Option<(SlabKey, ObjectKey)> {
         display_server: false,
         dropped: AtomicU32::new(0),
         kernel_owned: false,
+        waiters: Waiters::new(),
     }))?;
     Some((slot, ObjectKey::new(ObjectKind::Channel, slot)))
 }
@@ -4382,6 +4571,7 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
     let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
         backing: SpinLock::new(MemoryBacking::Frames(Arc::new(span))),
         refs: AtomicU32::new(2),
+        waiters: Waiters::new(),
     })) else {
         return report;
     };
@@ -4459,6 +4649,21 @@ pub fn time_ping(child_image: &'static [u8], cpu_a: usize, cpu_b: usize) -> Opti
 
 /// Runs a program that exits while another one on a second CPU keeps answering its ring
 /// reads with messages that carry handles. No handle may stay behind.
+/// An object that never changes must not collect the processes that have waited for it.
+pub fn selftest_waiters() -> bool {
+    let waiters = Waiters::new();
+    for generation in 1..1000 {
+        waiters.add(SlabKey {
+            index: u32::MAX,
+            generation,
+        });
+    }
+    let kept = waiters.0.lock().keys.len();
+    waiters.wake(|_| true, |_, _| true);
+    let left = waiters.0.lock().keys.len();
+    kept < 10 && left == 0
+}
+
 pub fn run_exit_during_reads_scenario(child_image: &'static [u8]) -> bool {
     let events = EVENTS.lock().len();
     let boot = cpu::current_id();

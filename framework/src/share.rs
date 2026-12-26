@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Divides the time of a CPU among groups of programs, see RFC 0010.
+//!
+//! Each group and each program has a clock on every CPU. It runs while the CPU works for it,
+//! slower for a group with a larger share. The next in line is the one whose clock is behind the
+//! others, first among the outermost groups, then inside the one that was chosen, down to a
+//! program. All then get their share without anybody keeping a plan.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
+
+use crate::cpu::MAX_CPUS;
+use crate::user_abi::{DEFAULT_GROUP_SHARE, MAX_GROUP_SHARE};
+
+/// How far a clock can be behind after a wait. It lets a program that has just woken up go
+/// first, and nobody can save up time by sleeping.
+const HEAD_START: u64 = 4_000_000;
+
+/// The clocks of a group on one CPU, in nanoseconds of a group with the default weight.
+struct Clocks {
+    /// Its own among the groups and programs next to it.
+    own: AtomicU64,
+    /// That of the last program or group inside it that was chosen.
+    inside: AtomicU64,
+    /// How many programs in it are in the queue.
+    waiting: AtomicUsize,
+}
+
+/// The part of a group in the time of the CPUs.
+pub struct Share {
+    parent: Option<Arc<Share>>,
+    depth: usize,
+    weight: AtomicU32,
+    used: AtomicU64,
+    clocks: [Clocks; MAX_CPUS],
+}
+
+impl Share {
+    pub fn new(parent: Option<Arc<Share>>) -> Self {
+        Self {
+            depth: depth(parent.as_ref()) + 1,
+            parent,
+            weight: AtomicU32::new(DEFAULT_GROUP_SHARE),
+            used: AtomicU64::new(0),
+            clocks: [const {
+                Clocks {
+                    own: AtomicU64::new(0),
+                    inside: AtomicU64::new(0),
+                    waiting: AtomicUsize::new(0),
+                }
+            }; MAX_CPUS],
+        }
+    }
+
+    /// Returns false for a weight that is not between 1 and `MAX_GROUP_SHARE`.
+    pub fn set_weight(&self, weight: usize) -> bool {
+        match u32::try_from(weight) {
+            Ok(weight @ 1..=MAX_GROUP_SHARE) => {
+                self.weight.store(weight, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The time that all CPUs have worked for the programs in this group and in those inside.
+    pub fn used(&self) -> Duration {
+        Duration::from_nanos(self.used.load(Ordering::Relaxed))
+    }
+
+    fn clock(&self, cpu: usize) -> u64 {
+        self.clocks
+            .get(cpu)
+            .map_or(0, |clocks| clocks.own.load(Ordering::Relaxed))
+    }
+}
+
+fn depth(share: Option<&Arc<Share>>) -> usize {
+    share.map_or(0, |share| share.depth)
+}
+
+/// The group and those around it, from the inside out.
+fn chain(share: Option<&Arc<Share>>) -> impl Iterator<Item = &Arc<Share>> {
+    core::iter::successors(share, |share| share.parent.as_ref())
+}
+
+/// The clock of a program. It only means something on the CPU where it ran last.
+#[derive(Clone, Copy, Debug)]
+pub struct Clock {
+    cpu: usize,
+    time: u64,
+}
+
+impl Clock {
+    pub const fn new() -> Self {
+        Self {
+            cpu: usize::MAX,
+            time: 0,
+        }
+    }
+
+    /// Counts the time that `cpu` has worked for a program in `share`.
+    pub fn advance(&mut self, share: Option<&Arc<Share>>, cpu: usize, time: Duration) {
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        if self.cpu == cpu {
+            self.time = self.time.saturating_add(nanos);
+        }
+        for share in chain(share) {
+            share.used.fetch_add(nanos, Ordering::Relaxed);
+            let weight = u64::from(share.weight.load(Ordering::Relaxed));
+            if let Some(clocks) = share.clocks.get(cpu) {
+                let slowed = nanos.saturating_mul(u64::from(DEFAULT_GROUP_SHARE)) / weight;
+                clocks.own.fetch_add(slowed, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct Entry<K> {
+    key: K,
+    share: Option<Arc<Share>>,
+    time: u64,
+}
+
+impl<K> Entry<K> {
+    /// Whether this one is next rather than `other`. The two are compared where their groups
+    /// part: as programs of the same group, or as groups next to each other.
+    fn goes_before(&self, other: &Self, cpu: usize) -> bool {
+        let (mut mine, mut theirs) = (self.share.as_ref(), other.share.as_ref());
+        let (mut my_time, mut their_time) = (self.time, other.time);
+        let same = |a: Option<&Arc<Share>>, b: Option<&Arc<Share>>| match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        while !same(mine, theirs) {
+            let (my_depth, their_depth) = (depth(mine), depth(theirs));
+            if my_depth >= their_depth {
+                my_time = mine.map_or(0, |share| share.clock(cpu));
+                mine = mine.and_then(|share| share.parent.as_ref());
+            }
+            if their_depth >= my_depth {
+                their_time = theirs.map_or(0, |share| share.clock(cpu));
+                theirs = theirs.and_then(|share| share.parent.as_ref());
+            }
+        }
+        my_time < their_time
+    }
+}
+
+/// The programs that wait for one CPU.
+pub struct RunQueue<K> {
+    entries: Vec<Entry<K>>,
+    /// The clock of the outermost group or program that was chosen last.
+    outside: u64,
+}
+
+impl<K: Copy + PartialEq> RunQueue<K> {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            outside: 0,
+        }
+    }
+
+    /// Makes room for this many programs.
+    pub fn reserve(&mut self, count: usize) {
+        self.entries.reserve(count);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, key: K) -> bool {
+        self.entries.iter().any(|entry| entry.key == key)
+    }
+
+    /// The clock that a group, or the whole CPU, has for what is inside it.
+    fn inside(&self, cpu: usize, share: Option<&Arc<Share>>) -> u64 {
+        match share {
+            Some(share) => share
+                .clocks
+                .get(cpu)
+                .map_or(0, |clocks| clocks.inside.load(Ordering::Relaxed)),
+            None => self.outside,
+        }
+    }
+
+    /// Adds a program at the end. `clock` is set to when its turn is. `cpu` is always the one
+    /// that the queue belongs to.
+    pub fn push(&mut self, cpu: usize, key: K, share: Option<&Arc<Share>>, clock: &mut Clock) {
+        let now = self.inside(cpu, share);
+        // A clock from another CPU says nothing here.
+        clock.time = if clock.cpu == cpu {
+            clock.time.max(now.saturating_sub(HEAD_START))
+        } else {
+            now
+        };
+        clock.cpu = cpu;
+        for share in chain(share) {
+            let now = self.inside(cpu, share.parent.as_ref());
+            if let Some(clocks) = share.clocks.get(cpu) {
+                if clocks.waiting.fetch_add(1, Ordering::Relaxed) == 0 {
+                    clocks
+                        .own
+                        .fetch_max(now.saturating_sub(HEAD_START), Ordering::Relaxed);
+                }
+            }
+        }
+        self.entries.push(Entry {
+            key,
+            share: share.cloned(),
+            time: clock.time,
+        });
+    }
+
+    /// Takes out the program whose turn it is. Among equals, that is the one that has waited
+    /// longest. The second value has to be dropped without the lock of the queue, because a
+    /// group can end with it.
+    pub fn pop(&mut self, cpu: usize) -> Option<(K, Option<Arc<Share>>)> {
+        let mut entries = self.entries.iter().enumerate();
+        let mut best = entries.next()?;
+        for next in entries {
+            if next.1.goes_before(best.1, cpu) {
+                best = next;
+            }
+        }
+        let index = best.0;
+        let entry = self.entries.remove(index);
+        let mut time = entry.time;
+        for share in chain(entry.share.as_ref()) {
+            if let Some(clocks) = share.clocks.get(cpu) {
+                clocks.waiting.fetch_sub(1, Ordering::Relaxed);
+                clocks.inside.fetch_max(time, Ordering::Relaxed);
+            }
+            time = share.clock(cpu);
+        }
+        self.outside = self.outside.max(time);
+        Some((entry.key, entry.share))
+    }
+}
+
+impl<K: Copy + PartialEq> Default for RunQueue<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec;
+
+    const SLICE: Duration = Duration::from_millis(4);
+
+    struct Program {
+        share: Option<Arc<Share>>,
+        clock: Clock,
+        ran: usize,
+    }
+
+    fn group(parent: Option<&Arc<Share>>, weight: usize) -> Option<Arc<Share>> {
+        let share = Arc::new(Share::new(parent.cloned()));
+        assert!(share.set_weight(weight));
+        Some(share)
+    }
+
+    fn programs(shares: &[&Option<Arc<Share>>]) -> Vec<Program> {
+        let program = |share: &&Option<Arc<Share>>| Program {
+            share: (*share).clone(),
+            clock: Clock::new(),
+            ran: 0,
+        };
+        shares.iter().map(program).collect()
+    }
+
+    /// Lets all programs compute for `slices` time slices on one CPU.
+    fn run(
+        queue: &mut RunQueue<usize>,
+        cpu: usize,
+        programs: &mut [Program],
+        slices: usize,
+    ) -> Vec<usize> {
+        for (key, program) in programs.iter_mut().enumerate() {
+            program.ran = 0;
+            if !queue.contains(key) {
+                queue.push(cpu, key, program.share.as_ref(), &mut program.clock);
+            }
+        }
+        for _ in 0..slices {
+            let (key, _) = queue.pop(cpu).unwrap();
+            let program = &mut programs[key];
+            program.ran += 1;
+            program.clock.advance(program.share.as_ref(), cpu, SLICE);
+            queue.push(cpu, key, program.share.as_ref(), &mut program.clock);
+        }
+        programs.iter().map(|program| program.ran).collect()
+    }
+
+    #[test]
+    fn programs_without_a_group_take_turns() {
+        let mut queue = RunQueue::new();
+        let mut all = programs(&[&None, &None, &None]);
+        assert_eq!(run(&mut queue, 0, &mut all, 300), vec![100, 100, 100]);
+        let order: Vec<usize> = (0..3).map(|_| queue.pop(0).unwrap().0).collect();
+        assert_eq!(order, vec![0, 1, 2]);
+        assert!(queue.pop(0).is_none());
+    }
+
+    #[test]
+    fn a_group_counts_like_one_program_next_to_it() {
+        let a = group(None, 100);
+        let mut all = programs(&[&a, &a, &a, &None]);
+        let ran = run(&mut RunQueue::new(), 1, &mut all, 600);
+        assert_eq!(ran, vec![100, 100, 100, 300]);
+        assert_eq!(a.unwrap().used(), SLICE * 300);
+    }
+
+    #[test]
+    fn a_larger_share_gets_more_whatever_the_number_of_programs() {
+        let (a, b) = (group(None, 300), group(None, 100));
+        let ran = run(&mut RunQueue::new(), 1, &mut programs(&[&a, &b, &b]), 800);
+        assert!((598..=602).contains(&ran[0]), "{ran:?}");
+        assert!(ran[1].abs_diff(ran[2]) <= 1, "{ran:?}");
+    }
+
+    #[test]
+    fn a_group_inside_divides_only_what_its_parent_gets() {
+        let (a, b) = (group(None, 100), group(None, 100));
+        let inner = group(a.as_ref(), 10_000);
+        let mut all = programs(&[&inner, &a, &b, &None]);
+        let ran = run(&mut RunQueue::new(), 1, &mut all, 3000);
+        assert!(ran[0] > 950 && ran[1] < 20, "{ran:?}");
+        assert!((ran[0] + ran[1]).abs_diff(1000) <= 2, "{ran:?}");
+        assert!(ran[2].abs_diff(1000) <= 2 && ran[3].abs_diff(1000) <= 2);
+        assert_eq!(a.unwrap().used(), SLICE * (ran[0] + ran[1]) as u32);
+    }
+
+    #[test]
+    fn nobody_saves_up_time_by_sleeping() {
+        let (a, b) = (group(None, 100), group(None, 100));
+        let mut queue = RunQueue::new();
+        let mut all = programs(&[&a, &b]);
+        // Only the second one computes for a long time.
+        let mut busy = all.split_off(1);
+        queue.push(0, 7, b.as_ref(), &mut busy[0].clock);
+        for _ in 0..1000 {
+            queue.pop(0);
+            let program = &mut busy[0];
+            program.clock.advance(program.share.as_ref(), 0, SLICE);
+            queue.push(0, 7, program.share.as_ref(), &mut program.clock);
+        }
+        queue.pop(0);
+        all.append(&mut busy);
+        let ran = run(&mut queue, 0, &mut all, 100);
+        assert!((50..=52).contains(&ran[0]), "{ran:?}");
+        // It goes first when it wakes up, though.
+        let mut queue = RunQueue::new();
+        let mut clocks = [Clock::new(), Clock::new()];
+        queue.push(0, 0, None, &mut clocks[0]);
+        queue.push(0, 1, None, &mut clocks[1]);
+        for _ in 0..10 {
+            let (key, _) = queue.pop(0).unwrap();
+            clocks[key].advance(None, 0, SLICE);
+            if key == 0 {
+                queue.push(0, key, None, &mut clocks[key]);
+            }
+        }
+        queue.push(0, 1, None, &mut clocks[1]);
+        assert_eq!(queue.pop(0).unwrap().0, 1);
+    }
+
+    #[test]
+    fn a_program_that_moves_starts_even_with_the_others() {
+        let mut first = RunQueue::new();
+        let mut second = RunQueue::new();
+        let mut busy = programs(&[&None]);
+        run(&mut first, 0, &mut busy, 1000);
+        let mut other = programs(&[&None]);
+        run(&mut second, 1, &mut other, 10);
+        first.pop(0);
+        second.pop(1);
+        other.append(&mut busy);
+        let ran = run(&mut second, 1, &mut other, 100);
+        assert!(ran[0].abs_diff(ran[1]) <= 2, "{ran:?}");
+    }
+
+    #[test]
+    fn a_weight_has_limits() {
+        let share = Share::new(None);
+        assert!(share.set_weight(1) && share.set_weight(MAX_GROUP_SHARE as usize));
+        assert!(!share.set_weight(0) && !share.set_weight(MAX_GROUP_SHARE as usize + 1));
+        assert!(!share.set_weight(usize::MAX));
+    }
+}

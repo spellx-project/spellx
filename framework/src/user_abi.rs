@@ -28,10 +28,13 @@ pub const SYSCALL_KILL: u64 = 22;
 pub const SYSCALL_GROUP_CREATE: u64 = 23;
 pub const SYSCALL_GROUP_LIMIT: u64 = 24;
 pub const SYSCALL_GROUP_USAGE: u64 = 25;
+pub const SYSCALL_GROUP_SHARE: u64 = 26;
 
 /// What `group_limit` and `group_usage` speak of: bytes of memory, and programs that run.
+/// Only `group_usage` knows the time of the CPUs, in nanoseconds.
 pub const RESOURCE_MEMORY: u64 = 0;
 pub const RESOURCE_PROGRAMS: u64 = 1;
+pub const RESOURCE_CPU_TIME: u64 = 2;
 
 pub const RIGHT_READ: u32 = 1 << 0;
 pub const RIGHT_WRITE: u32 = 1 << 1;
@@ -66,6 +69,9 @@ pub const MAX_CHANNEL_NESTING: usize = 64;
 pub const MAX_HANDLE_TABLE: usize = 64;
 pub const MAX_INITIAL_HANDLES: usize = 8;
 pub const MAX_PROCESS_HANDLES: usize = 64;
+/// The share of a new group, and the largest one.
+pub const DEFAULT_GROUP_SHARE: u32 = 100;
+pub const MAX_GROUP_SHARE: u32 = 10_000;
 /// Groups inside each other.
 pub const MAX_GROUP_DEPTH: usize = 8;
 

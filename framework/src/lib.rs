@@ -43,6 +43,7 @@ pub mod psci;
 pub mod pstore;
 pub mod resources;
 pub mod sbi;
+pub mod share;
 pub mod slab;
 mod sleep_queue;
 #[cfg(target_os = "none")]

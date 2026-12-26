@@ -5542,11 +5542,11 @@ pub fn run_selftest_child(child_image: &[u8]) -> bool {
 }
 
 pub fn run_fault_child(child_image: &'static [u8]) -> bool {
+    let faults_before = FAULT_COUNT.load(Ordering::Acquire);
     let child_slot = match spawn_kernel_process(child_image, Vec::new(), 1, false) {
         Ok(slot) => slot,
         Err(_) => return false,
     };
-    let faults_before = FAULT_COUNT.load(Ordering::Acquire);
     let boot = cpu::current_id();
     let _ = wait_for_process_key(boot, child_slot);
     let result = get_process(child_slot).is_some_and(|process| {

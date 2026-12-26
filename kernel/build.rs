@@ -382,9 +382,32 @@ fn build_initramfs(
         append_newc_entry(&mut archive, name, &data, inode)?;
         inode = inode.saturating_add(1);
     }
+    if env::var_os("CARGO_FEATURE_SELFTEST").is_some() {
+        append_newc_entry(&mut archive, "data", &selftest_data(), inode)?;
+        inode = inode.saturating_add(1);
+    }
     append_newc_entry(&mut archive, "TRAILER!!!", &[], inode)?;
     fs::write(&archive_path, &archive)?;
     Ok(archive_path)
+}
+
+/// The tests of disks and file systems read the archive back, and it has to be large enough
+/// for all CPUs to work on it at once. One half of each block repeats, so LZ4 finds some work.
+fn selftest_data() -> Vec<u8> {
+    let mut state = 1u32;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state.to_le_bytes()
+    };
+    let mut data = Vec::new();
+    while data.len() < 2 << 20 {
+        let noise: Vec<u8> = (0..512).flat_map(|_| random()).collect();
+        data.extend_from_slice(&noise);
+        data.extend(random().repeat(512));
+    }
+    data
 }
 
 fn append_newc_entry(

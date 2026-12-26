@@ -73,12 +73,16 @@ fn first_number(cell: &str) -> Option<i64> {
 #[test]
 fn the_interface_for_programs_is_documented_with_the_right_numbers() {
     let constants = constants();
-    let text = read("docs/handles.md");
+    let text = read("docs/system-calls.md") + &read("docs/rings.md");
     let mut documented = BTreeMap::new();
     for row in rows(&text) {
         let [first, second, ..] = row.as_slice() else {
             continue;
         };
+        if first.starts_with("ERR_") {
+            // The reasons for an error, which has its number in another table.
+            continue;
+        }
         if let Some(value) = constants.get(first) {
             assert_eq!(first_number(second), Some(*value), "{first} in the table");
             documented.insert(first.clone(), *value);
@@ -89,7 +93,9 @@ fn the_interface_for_programs_is_documented_with_the_right_numbers() {
             assert_eq!(shown, Some(*value), "{second} in the table");
             documented.insert(second.clone(), *value);
         } else if let Some(shown) = first_number(first) {
-            let name = format!("SYSCALL_{}", second.to_uppercase());
+            // The arguments follow the name of the call.
+            let name = second.split_whitespace().next().unwrap_or("");
+            let name = format!("SYSCALL_{}", name.to_uppercase());
             if let Some(value) = constants.get(&name) {
                 assert_eq!(shown, *value, "{second} in the table");
                 documented.insert(name, *value);
@@ -99,14 +105,38 @@ fn the_interface_for_programs_is_documented_with_the_right_numbers() {
     let missing: Vec<&String> = constants
         .keys()
         .filter(|name| {
-            ["SYSCALL_", "ERR_", "EXIT_", "RIGHT_", "MAX_", "RING_OP_"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
+            [
+                "SYSCALL_",
+                "ERR_",
+                "EXIT_",
+                "RIGHT_",
+                "MAX_",
+                "RING_",
+                "RESOURCE_",
+                "USER_",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
         })
         .filter(|name| !documented.contains_key(*name))
         .collect();
-    assert!(missing.is_empty(), "not in docs/handles.md: {missing:?}");
+    assert!(missing.is_empty(), "not documented: {missing:?}");
     assert!(documented.len() > 60, "found only {}", documented.len());
+}
+
+/// The guide for programs shows parts of programs that exist.
+#[test]
+fn the_code_in_the_guide_for_programs_is_that_of_the_programs() {
+    let programs = ["hello", "init"]
+        .map(|name| read(&format!("framework/userspace/{name}/src/main.rs")))
+        .concat();
+    let guide = read("docs/writing-a-program.md");
+    let blocks: Vec<&str> = guide.split("```rust\n").skip(1).collect();
+    assert!(blocks.len() > 3);
+    for block in blocks {
+        let code = block.split("```").next().unwrap();
+        assert!(programs.contains(code), "no program contains:\n{code}");
+    }
 }
 
 /// Every Markdown file of the repository except for those that `target` contains.
@@ -129,22 +159,90 @@ fn documents() -> Vec<PathBuf> {
     found
 }
 
+/// The names under which GitHub offers the headings of a document as links.
+fn anchors(text: &str) -> Vec<String> {
+    let mut in_code = false;
+    let mut found = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("```") {
+            in_code = !in_code;
+        }
+        if in_code || !line.starts_with('#') {
+            continue;
+        }
+        let heading = line.trim_start_matches('#').trim().to_lowercase();
+        found.push(
+            heading
+                .chars()
+                .filter(|letter| letter.is_alphanumeric() || " -_".contains(*letter))
+                .map(|letter| if letter == ' ' { '-' } else { letter })
+                .collect(),
+        );
+    }
+    found
+}
+
 #[test]
-fn links_lead_to_files_that_exist() {
+fn links_lead_to_places_that_exist() {
     let mut links = 0;
     for document in documents() {
         let text = fs::read_to_string(&document).unwrap();
         for link in text.split("](").skip(1) {
-            let target = link.split([')', '#']).next().unwrap();
-            if target.is_empty() || target.contains("://") {
+            let link = link.split(')').next().unwrap();
+            if link.contains("://") {
                 continue;
             }
-            let path = document.parent().unwrap().join(target);
-            assert!(path.exists(), "{}: {target}", document.display());
+            let (target, anchor) = link.split_once('#').unwrap_or((link, ""));
+            let path = if target.is_empty() {
+                document.clone()
+            } else {
+                document.parent().unwrap().join(target)
+            };
+            assert!(path.exists(), "{}: {link}", document.display());
+            if !anchor.is_empty() {
+                let known = anchors(&fs::read_to_string(&path).unwrap());
+                assert!(
+                    known.iter().any(|name| name == anchor),
+                    "{}: {link} is none of {known:?}",
+                    document.display()
+                );
+            }
             links += 1;
         }
     }
     assert!(links > 20, "found only {links}");
+}
+
+/// A page that no other page links to is a page that nobody finds.
+#[test]
+fn every_document_can_be_found_from_the_index() {
+    let index = root().join("docs/README.md").canonicalize().unwrap();
+    let mut found = vec![index];
+    let mut next = 0;
+    while let Some(document) = found.get(next).cloned() {
+        next += 1;
+        let text = fs::read_to_string(&document).unwrap();
+        for link in text.split("](").skip(1) {
+            let target = link.split([')', '#']).next().unwrap();
+            let path = document.parent().unwrap().join(target);
+            if !target.ends_with(".md") || target.contains("://") {
+                continue;
+            }
+            let path = path.canonicalize().unwrap();
+            if !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    let docs = root().join("docs").canonicalize().unwrap();
+    for document in documents() {
+        let document = document.canonicalize().unwrap();
+        assert!(
+            !document.starts_with(&docs) || found.contains(&document),
+            "nothing links to {}",
+            document.display()
+        );
+    }
 }
 
 #[test]

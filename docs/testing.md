@@ -18,6 +18,10 @@ cargo clippy --workspace --lib --bins --exclude bootimg --exclude idl --target r
 The tests of the file system make their images with `mkfs.erofs` from `erofs-utils`. Without
 it, they pass without a check.
 
+`framework/tests/docs.rs` compares the documentation with the code. Every number in the tables
+of [handles.md](handles.md) has to be that of `framework/src/user_abi.rs`, and no system call,
+right, limit or error may be missing. Links and the names of files have to lead somewhere.
+
 Four scripts check rules that the compiler does not know:
 
 | Script | Rule |

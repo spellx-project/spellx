@@ -85,6 +85,8 @@ Rights are never added after creation.
 | `MAX_PROCESS_HANDLES` | 64 slots per process |
 | `MAX_INITIAL_HANDLES` | 8 initial handles on `spawn` |
 | `MAX_GROUP_DEPTH` | 8 groups inside each other |
+| `MAX_GROUP_SHARE` | 10000, the largest share of a group |
+| `DEFAULT_GROUP_SHARE` | 100, the share of a new group |
 | `MAX_INITRAMFS_PATH` | 64 path bytes in `initramfs_open` |
 | `RING_HEADER_SIZE` | 64 bytes |
 | `RING_SUBMIT_CAPACITY` | 8 submission entries |

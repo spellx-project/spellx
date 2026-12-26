@@ -28,7 +28,7 @@ There are no file descriptors, no `fork`, no signals and no user IDs.
 ## Handles
 
 A handle is a number of 64 bits that means something only in the program that owns it. The lower
-half is a place in the table of handles, which has 64 places. The upper half is a generation that
+half is a place in the table of handles, which has up to 4096 places. The upper half is a generation that
 changes whenever the place is used again, so an old number fails with `ERR_BAD_HANDLE` and never
 reaches a new object by accident.
 

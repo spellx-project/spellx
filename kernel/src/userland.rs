@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -13,6 +13,7 @@ use framework::boot;
 use framework::budget::{Budget, Charge, Resource};
 use framework::cpu::{self, MAX_CPUS};
 use framework::framebuffer::{DamageRect, Framebuffer};
+use framework::handles::{HandleTable, TableError};
 use framework::initramfs;
 use framework::mm::paging::{Mapping, PAGE_SIZE};
 use framework::mm::{FrameSpan, SharedBytes};
@@ -47,8 +48,8 @@ const INITRAMFS_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_DUPLICATE | RIGHT_TRANS
 const BLOCK_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INITRAMFS_PATH: usize = 64;
-/// Reads that one process may leave waiting on its rings.
-const MAX_RING_PENDING: usize = 64;
+/// Room for waiting operations of rings grows by this many at a time.
+const RING_ROOM: usize = 64;
 const DISPLAY_FORMAT_A8R8G8B8: u32 = 1;
 const MAX_LOG_PENDING: usize = 8192;
 #[cfg(feature = "selftest-light-load")]
@@ -222,120 +223,40 @@ fn encode_handle(index: u32, generation: u32) -> u64 {
     (u64::from(generation) << HANDLE_GENERATION_SHIFT) | u64::from(index)
 }
 
-fn decode_handle(handle: u64) -> Option<(usize, u32)> {
-    let index = u32::try_from(handle & 0xffff_ffff).ok()?;
-    let generation = u32::try_from(handle >> HANDLE_GENERATION_SHIFT).ok()?;
-    if generation == 0 {
-        return None;
-    }
-    Some((usize::try_from(index).ok()?, generation))
-}
-
 #[derive(Clone, Copy)]
 struct HandleEntry {
     object: ObjectKey,
     rights: u32,
 }
 
-struct HandleSlot {
-    generation: u32,
-    entry: Option<HandleEntry>,
+/// The handles of a process, and what their table takes from the limits of its group.
+struct Handles {
+    table: HandleTable<HandleEntry>,
+    charge: Charge,
 }
 
-struct HandleTable {
-    slots: Vec<HandleSlot>,
-    free: Vec<u32>,
-    /// The process has exited. A handle that arrives later would never be closed.
-    closed: bool,
-}
-
-impl HandleTable {
-    const fn new() -> Self {
+impl Handles {
+    fn new(charge: Charge) -> Self {
         Self {
-            slots: Vec::new(),
-            free: Vec::new(),
-            closed: false,
+            table: HandleTable::new(MAX_HANDLE_TABLE),
+            charge,
         }
     }
 
-    fn free_slots(&self) -> usize {
-        if self.closed {
-            return 0;
-        }
-        self.free
-            .len()
-            .saturating_add(MAX_HANDLE_TABLE.saturating_sub(self.slots.len()))
+    /// Makes sure that `count` handles can be added.
+    fn reserve(&mut self, count: usize) -> Result<(), i64> {
+        let charge = &mut self.charge;
+        self.table
+            .reserve(count, |bytes| charge.grow(bytes))
+            .map_err(|error| match error {
+                TableError::Full => ERR_NO_SPACE,
+                TableError::OutOfMemory => ERR_NO_MEMORY,
+            })
     }
 
-    fn insert(&mut self, entry: HandleEntry) -> Option<u64> {
-        if self.closed {
-            return None;
-        }
-        if let Some(index) = self.free.pop() {
-            let slot = self.slots.get_mut(index as usize)?;
-            let generation = next_generation(slot.generation);
-            slot.generation = generation;
-            slot.entry = Some(entry);
-            return Some(encode_handle(index, generation));
-        }
-        if self.slots.len() >= MAX_HANDLE_TABLE {
-            return None;
-        }
-        let index = u32::try_from(self.slots.len()).ok()?;
-        self.slots.push(HandleSlot {
-            generation: 1,
-            entry: Some(entry),
-        });
-        Some(encode_handle(index, 1))
-    }
-
-    fn lookup(&self, handle: u64) -> Option<HandleEntry> {
-        let (index, generation) = decode_handle(handle)?;
-        let slot = self.slots.get(index)?;
-        if slot.generation != generation {
-            return None;
-        }
-        slot.entry
-    }
-
-    fn remove(&mut self, handle: u64) -> Option<HandleEntry> {
-        let (index, generation) = decode_handle(handle)?;
-        let slot = self.slots.get_mut(index)?;
-        if slot.generation != generation {
-            return None;
-        }
-        let entry = slot.entry.take()?;
-        slot.generation = next_generation(slot.generation);
-        self.free.push(u32::try_from(index).ok()?);
-        Some(entry)
-    }
-
-    fn close(&mut self) -> Vec<HandleEntry> {
-        self.closed = true;
-        let mut entries = Vec::new();
-        let mut index = 0usize;
-        while index < self.slots.len() {
-            if let Some(slot) = self.slots.get_mut(index) {
-                if let Some(entry) = slot.entry.take() {
-                    entries.push(entry);
-                    slot.generation = next_generation(slot.generation);
-                    if let Ok(index) = u32::try_from(index) {
-                        self.free.push(index);
-                    }
-                }
-            }
-            index += 1;
-        }
-        entries
-    }
-}
-
-fn next_generation(generation: u32) -> u32 {
-    let next = generation.wrapping_add(1);
-    if next == 0 {
-        1
-    } else {
-        next
+    fn insert(&mut self, entry: HandleEntry) -> Result<u64, i64> {
+        self.reserve(1)?;
+        self.table.insert(entry).ok_or(ERR_NO_SPACE)
     }
 }
 
@@ -719,13 +640,37 @@ struct ProcessStateData {
     killed: bool,
     saved_frame: Option<TrapFrame>,
     pending: Option<PendingOp>,
-    ring_pending: Vec<RingPending>,
+    /// The operations by their sequence number.
+    ring_pending: BTreeMap<u64, RingPending>,
     ring_sequence: u64,
+    /// How many operations are paid for.
+    ring_room: usize,
+    ring_charge: Charge,
     queued_on: Option<usize>,
     last_cpu: usize,
     clock: Clock,
     full_slices: u32,
     promoted: bool,
+}
+
+impl ProcessStateData {
+    /// Makes sure that one more operation may wait.
+    fn reserve_ring_operation(&mut self) -> Result<(), i64> {
+        if self.ring_pending.len() < self.ring_room {
+            return Ok(());
+        }
+        if self.ring_room >= MAX_RING_WAITING {
+            return Err(ERR_NO_SPACE);
+        }
+        if !self
+            .ring_charge
+            .grow(RING_ROOM * size_of::<(u64, RingPending)>())
+        {
+            return Err(ERR_NO_MEMORY);
+        }
+        self.ring_room += RING_ROOM;
+        Ok(())
+    }
 }
 
 /// Processes that can be ended together, see RFC 0008, and that share limits, see RFC 0009.
@@ -807,6 +752,11 @@ fn charge_group(group: Option<&GroupObject>, resource: Resource, amount: usize) 
     Charge::new(group.map(|group| &group.budget), resource, amount)
 }
 
+/// For something that belongs to the group and grows.
+fn charge_later(group: Option<&GroupObject>) -> Charge {
+    Charge::empty(group.map(|group| &group.budget), Resource::Memory)
+}
+
 struct ProcessObject {
     pid: u64,
     /// The processes that the kernel starts itself have none.
@@ -817,7 +767,7 @@ struct ProcessObject {
     waiters: Waiters,
     space: SpinLock<Option<ObjectKey>>,
     thread: SpinLock<Option<ObjectKey>>,
-    handles: SpinLock<HandleTable>,
+    handles: SpinLock<Handles>,
     state: SpinLock<ProcessStateData>,
     refs: AtomicU32,
     pinned: bool,
@@ -826,13 +776,13 @@ struct ProcessObject {
 }
 
 impl ProcessObject {
-    /// What a process takes in the kernel with all the handles and pending operations that
-    /// it can have.
-    const COST: usize = object_cost::<Self>()
-        + MAX_HANDLE_TABLE * (size_of::<HandleSlot>() + size_of::<u32>())
-        + MAX_RING_PENDING * size_of::<RingPending>();
+    /// What a process takes in the kernel. Handles and operations that wait are paid for when
+    /// there is no more room for them.
+    const COST: usize = object_cost::<Self>();
 
     fn new(pid: u64, group: Option<Arc<GroupObject>>, pinned: bool, charge: Charge) -> Self {
+        let handles = Handles::new(charge_later(group.as_deref()));
+        let ring_charge = charge_later(group.as_deref());
         Self {
             pid,
             group,
@@ -840,7 +790,7 @@ impl ProcessObject {
             waiters: Waiters::new(),
             space: SpinLock::new(None),
             thread: SpinLock::new(None),
-            handles: SpinLock::new(HandleTable::new()),
+            handles: SpinLock::new(handles),
             state: SpinLock::new(ProcessStateData {
                 state: ProcessState::Runnable,
                 exit_code: 0,
@@ -848,8 +798,10 @@ impl ProcessObject {
                 killed: false,
                 saved_frame: None,
                 pending: None,
-                ring_pending: Vec::new(),
+                ring_pending: BTreeMap::new(),
                 ring_sequence: 0,
+                ring_room: 0,
+                ring_charge,
                 queued_on: None,
                 last_cpu: 0,
                 clock: Clock::new(),
@@ -883,10 +835,10 @@ impl ProcessObject {
     /// Whether it waits for this object, itself or with a ring operation.
     fn waits_for(&self, object: ObjectKey) -> bool {
         let state = self.state.lock();
-        let rings = &state.ring_pending;
+        let mut rings = state.ring_pending.values();
         state.state != ProcessState::Dead
             && (state.pending.and_then(|pending| pending.object()) == Some(object)
-                || rings.iter().any(|pending| pending.object() == Some(object)))
+                || rings.any(|pending| pending.object() == Some(object)))
     }
 }
 
@@ -1237,7 +1189,7 @@ fn release_channel_ref(slot: SlabKey, orphaned: &mut Vec<ObjectKey>) {
 fn lookup_handle(process: &ProcessObject, handle: u64, right: u32) -> Result<HandleEntry, i64> {
     let entry = {
         let handles = process.handles.lock();
-        handles.lookup(handle).ok_or(ERR_BAD_HANDLE)?
+        handles.table.get(handle).ok_or(ERR_BAD_HANDLE)?
     };
     if entry.rights & right != right {
         return Err(ERR_ACCESS_DENIED);
@@ -1256,9 +1208,7 @@ fn insert_handle_for(
 ) -> Result<u64, i64> {
     let handle = {
         let mut handles = process.handles.lock();
-        handles
-            .insert(HandleEntry { object, rights })
-            .ok_or(ERR_NO_SPACE)?
+        handles.insert(HandleEntry { object, rights })?
     };
     if add_reference {
         add_ref(object);
@@ -1335,56 +1285,50 @@ fn copy_memory(memory: &MemoryObject) -> Option<Vec<u8>> {
     }
 }
 
-/// Runs `body` on a copy of the ring and writes back what belongs to the kernel.
-/// The program can change the ring at any time, so nothing in it is read twice.
-fn with_ring<T>(ring: ObjectKey, body: impl FnOnce(&mut [u8]) -> Option<T>) -> Option<T> {
+struct SharedRing<'a>(&'a FrameSpan);
+
+impl RingMemory for SharedRing<'_> {
+    fn size(&self) -> usize {
+        self.0.len()
+    }
+
+    fn load<const N: usize>(&self, offset: usize) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        self.0.shared().read(offset, &mut bytes).then_some(bytes)
+    }
+
+    fn store<const N: usize>(&mut self, offset: usize, bytes: [u8; N]) -> bool {
+        let (words, _) = bytes.as_chunks::<4>();
+        words
+            .iter()
+            .zip((offset..).step_by(4))
+            .all(|(word, offset)| self.0.write_shared(offset, word))
+    }
+}
+
+/// Runs `body` on the memory of a ring. No other CPU uses it for the kernel meanwhile.
+fn with_ring<T>(ring: ObjectKey, body: impl FnOnce(&mut SharedRing) -> Option<T>) -> Option<T> {
     let memory = get_memory(ring.slot)?;
     let backing = memory.backing.lock();
-    let MemoryBacking::Frames(span) = &*backing else {
-        return None;
-    };
-    let mut before = [0u8; RING_SIZE];
-    let (header, entries) = before.split_at_mut_checked(RING_SUBMIT_OFFSET)?;
-    // The counters come first: an entry is complete before the counter that
-    // covers it moves.
-    if !span.shared().read(0, header) {
-        return None;
+    match &*backing {
+        MemoryBacking::Frames(span) => body(&mut SharedRing(span)),
+        MemoryBacking::Static(_) => None,
     }
-    fence(Ordering::Acquire);
-    if !span.shared().read(RING_SUBMIT_OFFSET, entries) {
-        return None;
-    }
-    let mut after = before;
-    let result = body(&mut after);
-    let write_changes = |start: usize, end: usize| {
-        let (old, _) = before.get(start..end).unwrap_or(&[]).as_chunks::<4>();
-        let (new, _) = after.get(start..end).unwrap_or(&[]).as_chunks::<4>();
-        for (index, (old, new)) in old.iter().zip(new).enumerate() {
-            if old != new {
-                span.write_shared(start + index * 4, new);
-            }
-        }
-    };
-    write_changes(RING_COMPLETE_OFFSET, RING_SIZE);
-    fence(Ordering::Release);
-    write_changes(0, RING_SUBMIT_OFFSET);
-    result
 }
 
 fn ring_available(ring: ObjectKey) -> Option<u32> {
-    with_ring(ring, |bytes| ring_available_completions(bytes))
+    with_ring(ring, |memory| ring_available_completions(memory))
 }
 
 fn ring_free(ring: ObjectKey) -> Option<u32> {
-    with_ring(ring, |bytes| ring_free_completions(bytes))
+    with_ring(ring, |memory| ring_free_completions(memory))
 }
 
 fn ring_push(ring: ObjectKey, completion: Completion) -> bool {
-    with_ring(ring, |bytes| Some(ring_push_completion(bytes, completion))).unwrap_or(false)
-}
-
-fn ring_valid(ring: ObjectKey) -> bool {
-    with_ring(ring, |bytes| ring_available_completions(bytes).map(|_| ())).is_some()
+    with_ring(ring, |memory| {
+        Some(ring_push_completion(memory, completion))
+    })
+    .unwrap_or(false)
 }
 
 struct KernelShellSink<'a> {
@@ -1450,7 +1394,7 @@ fn move_out_handles(process: &ProcessObject, handle_ids: &[u64]) -> Result<Vec<H
     let mut removed = Vec::with_capacity(handle_ids.len());
     let mut handles = process.handles.lock();
     for id in handle_ids {
-        let entry = handles.lookup(*id).ok_or(ERR_BAD_HANDLE)?;
+        let entry = handles.table.get(*id).ok_or(ERR_BAD_HANDLE)?;
         if entry.rights & RIGHT_TRANSFER != RIGHT_TRANSFER {
             return Err(ERR_ACCESS_DENIED);
         }
@@ -1459,7 +1403,7 @@ fn move_out_handles(process: &ProcessObject, handle_ids: &[u64]) -> Result<Vec<H
         }
     }
     for id in handle_ids {
-        let entry = handles.remove(*id).ok_or(ERR_BAD_HANDLE)?;
+        let entry = handles.table.remove(*id).ok_or(ERR_BAD_HANDLE)?;
         removed.push(entry);
     }
     Ok(removed)
@@ -1622,9 +1566,14 @@ fn deliver_message(
     if message.bytes.len() > length {
         return Some(Err(ERR_MESSAGE_TOO_LARGE));
     }
-    let room = process.handles.lock().free_slots().min(handle_capacity);
-    if message.handles.len() > room {
+    let handles = message.handles.len();
+    if handles > handle_capacity {
         return Some(Err(ERR_NO_SPACE));
+    }
+    if handles != 0 {
+        if let Err(error) = process.handles.lock().reserve(handles) {
+            return Some(Err(error));
+        }
     }
     if let Err(error) = copy_to_process(process, pointer, &message.bytes) {
         return Some(Err(error));
@@ -1641,7 +1590,7 @@ fn deliver_message(
         let handle = process.handles.lock().insert(entry);
         let slot = delivered.handles.get_mut(delivered.handle_count);
         match (handle, slot) {
-            (Some(handle), Some(slot)) => {
+            (Ok(handle), Some(slot)) => {
                 *slot = handle;
                 delivered.handle_count += 1;
             }
@@ -1673,7 +1622,7 @@ fn channel_read_internal(
     let handles = handles.unwrap_or(&[]);
     if copy_to_process(process, handles_ptr, &encode_handles(handles)).is_err() {
         for handle in handles {
-            let removed = process.handles.lock().remove(*handle);
+            let removed = process.handles.lock().table.remove(*handle);
             if let Some(entry) = removed {
                 release_ref(entry.object);
             }
@@ -1799,12 +1748,9 @@ fn complete_ring_operations(process: &ProcessObject, wanted: impl Fn(&RingPendin
         // Only one CPU works on an operation at a time.
         let pending = {
             let mut state = process.state.lock();
-            let next = state
-                .ring_pending
-                .iter_mut()
-                .filter(|pending| pending.sequence > last && !pending.busy && wanted(pending))
-                .min_by_key(|pending| pending.sequence);
-            let Some(next) = next else {
+            let mut left = state.ring_pending.range_mut(last + 1..);
+            let next = left.find(|(_, pending)| !pending.busy && wanted(pending));
+            let Some((_, next)) = next else {
                 break;
             };
             next.busy = true;
@@ -1814,17 +1760,12 @@ fn complete_ring_operations(process: &ProcessObject, wanted: impl Fn(&RingPendin
         let operation = loop {
             let posted = completion.is_some_and(|completion| ring_push(pending.ring, completion));
             let mut state = process.state.lock();
-            let entries = &mut state.ring_pending;
-            let own = |entry: &RingPending| entry.sequence == pending.sequence;
-            let Some(index) = entries.iter().position(own) else {
-                // The process has exited.
-                return;
-            };
             if posted {
-                entries.swap_remove(index);
+                state.ring_pending.remove(&pending.sequence);
                 break None;
             }
-            let Some(entry) = entries.get_mut(index) else {
+            let Some(entry) = state.ring_pending.get_mut(&pending.sequence) else {
+                // The process has exited.
                 return;
             };
             if let (None, RingOperation::Finished(arrived)) = (completion, entry.operation) {
@@ -1884,7 +1825,7 @@ fn add_ring_operation(
         busy: false,
         canceled: false,
     };
-    state.ring_pending.push(pending);
+    state.ring_pending.insert(pending.sequence, pending);
     drop(state);
     wait_in_ring(process, &pending);
     pending
@@ -1909,8 +1850,7 @@ pub fn finish_transfer(key: SlabKey, sequence: u64, result: Result<u64, i64>) {
     };
     {
         let mut state = process.state.lock();
-        let mut entries = state.ring_pending.iter_mut();
-        let Some(entry) = entries.find(|entry| entry.sequence == sequence) else {
+        let Some(entry) = state.ring_pending.get_mut(&sequence) else {
             return;
         };
         entry.operation = RingOperation::Finished(Completion {
@@ -2256,7 +2196,8 @@ fn cleanup_process_resources(key: SlabKey) {
     release_unmapped();
     let entries = {
         let mut handles = process.handles.lock();
-        handles.close()
+        handles.charge = Charge::none();
+        handles.table.close()
     };
     for entry in entries {
         release_ref(entry.object);
@@ -2333,7 +2274,7 @@ fn mark_process_dead(key: SlabKey, code: i64, faulted: bool) {
         state.queued_on = None;
         core::mem::take(&mut state.ring_pending)
     };
-    for pending in ring_pending {
+    for pending in ring_pending.into_values() {
         if let RingOperation::Timer(alarm) = pending.operation {
             alarms::cancel(alarm.id);
         }
@@ -2800,7 +2741,7 @@ fn syscall_channel_create(process: &ProcessObject) -> DispatchOutcome {
         match insert_handle_for(process, second_object, CHANNEL_DEFAULT_RIGHTS, false) {
             Ok(handle) => handle,
             Err(error) => {
-                let removed = process.handles.lock().remove(first_handle);
+                let removed = process.handles.lock().table.remove(first_handle);
                 let _ = removed;
                 let _ = CHANNELS.lock().remove(first_key);
                 let _ = CHANNELS.lock().remove(second_key);
@@ -2905,7 +2846,7 @@ fn syscall_handle_close(process: &ProcessObject, args: [usize; 6]) -> DispatchOu
     let handle = args[0] as u64;
     let entry = {
         let mut handles = process.handles.lock();
-        handles.remove(handle)
+        handles.table.remove(handle)
     };
     let Some(entry) = entry else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
@@ -3288,36 +3229,31 @@ fn syscall_ring_enter(
     args: [usize; 6],
 ) -> DispatchOutcome {
     let ring_handle = args[0] as u64;
-    // No more results than this fit into a ring at once.
-    let min_complete = (args[1] as u64).min(RING_COMPLETE_CAPACITY as u64);
     let ring = match lookup_handle(process, ring_handle, RIGHT_WRITE) {
         Ok(entry) => entry.object,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
-    if ring.kind != ObjectKind::Memory || !ring_valid(ring) {
+    let entries = if ring.kind == ObjectKind::Memory {
+        with_ring(ring, |memory| ring_entries(memory))
+    } else {
+        None
+    };
+    let Some(entries) = entries else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
-    }
+    };
+    // No more results than this fit into the ring at once.
+    let min_complete = (args[1] as u64).min(u64::from(entries));
     retry_ring_operations(ring);
     // One pass over the ring, so that a program on another CPU that keeps
     // submitting cannot hold this one in the kernel.
-    for _ in 0..RING_SUBMIT_CAPACITY {
+    for _ in 0..entries {
         let Some(free) = ring_free(ring) else {
             return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
         };
         if free == 0 {
             break;
         }
-        let submission = with_ring(ring, |bytes| {
-            let header = RingHeader::read(bytes)?;
-            if !header.is_valid() {
-                return None;
-            }
-            if header.submit_head == header.submit_tail {
-                return Some(None);
-            }
-            ring_take_submission(bytes).map(Some)
-        });
-        match submission {
+        match with_ring(ring, |memory| ring_take_submission(memory)) {
             Some(Some(submission)) => submit_ring_operation(key, process, ring, &submission),
             Some(None) => break,
             None => return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
@@ -3328,7 +3264,7 @@ fn syscall_ring_enter(
         .state
         .lock()
         .ring_pending
-        .iter()
+        .values()
         .any(|pending| pending.ring == ring);
     if min_complete > u64::from(available) && has_pending {
         let mut state = process.state.lock();
@@ -3382,10 +3318,8 @@ fn submit_ring_operation(
         _ => ring_operation(process, submission),
     };
     let operation = operation.and_then(|operation| {
-        let waiting = process.state.lock().ring_pending.len();
-        (waiting < MAX_RING_PENDING)
-            .then_some(operation)
-            .ok_or(ERR_NO_SPACE)
+        process.state.lock().reserve_ring_operation()?;
+        Ok(operation)
     });
     let operation = match operation {
         Ok(operation) => operation,
@@ -3513,7 +3447,7 @@ fn ring_write(process: &ProcessObject, submission: &Submission) -> Result<usize,
 fn cancel_ring_operation(process: &ProcessObject, ring: ObjectKey, id: u64) -> Result<(), i64> {
     let sequence = {
         let mut state = process.state.lock();
-        let pending = state.ring_pending.iter_mut().find(|pending| {
+        let pending = state.ring_pending.values_mut().find(|pending| {
             pending.ring == ring
                 && pending.id == id
                 && !pending.canceled
@@ -3750,12 +3684,12 @@ fn create_process_in(
     {
         let mut handles = process.handles.lock();
         for entry in initial_handles {
-            if handles.insert(entry).is_none() {
+            if let Err(error) = handles.insert(entry) {
                 drop(handles);
                 cleanup_process_resources(slot);
                 let removed = PROCESSES.lock().remove(slot);
                 drop(removed);
-                return Err(ERR_NO_SPACE);
+                return Err(error);
             }
         }
     }
@@ -4227,9 +4161,9 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
     {
         let mut handles = process.handles.lock();
         for id in &handle_ids {
-            let _ = handles.remove(*id);
+            let _ = handles.table.remove(*id);
         }
-        let _ = handles.remove(image_handle);
+        let _ = handles.table.remove(image_handle);
     }
     release_ref(image_entry.object);
     let joined = group.map_or(Ok(()), |group| group.add(child.slot));
@@ -5393,7 +5327,7 @@ fn time_pair(child_image: &'static [u8], programs: [(u64, usize); 2]) -> Option<
     ) {
         return None;
     }
-    let ends = owner.handles.lock().close();
+    let ends = owner.handles.lock().table.close();
     let mut keys = Vec::new();
     let mut start = 0;
     for (end, (arg, target)) in ends.into_iter().zip(programs) {
@@ -5507,6 +5441,12 @@ pub fn run_shares_scenario(child_image: &'static [u8]) -> (i64, bool) {
     result
 }
 
+/// A program that has as many handles and waiting operations as it can.
+#[cfg(feature = "selftest")]
+pub fn run_collector_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 54)
+}
+
 /// A program that limits groups and starts others in them that want more.
 #[cfg(feature = "selftest")]
 pub fn run_limits_scenario(child_image: &'static [u8]) -> (i64, bool) {
@@ -5528,6 +5468,7 @@ fn run_with_image(child_image: &'static [u8], argument: u64) -> (i64, bool) {
             PROCESSES.lock().len(),
             GROUPS.lock().len(),
             CHANNELS.lock().len(),
+            EVENTS.lock().len(),
         )
     };
     let before = count();

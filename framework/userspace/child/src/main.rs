@@ -44,6 +44,8 @@ fn main(arg: u64) -> ! {
         49 => run_limited_starter(),
         50 => run_crowds(),
         52 => run_sharers(),
+        54 => run_collector(),
+        LIMITED_COLLECTOR => run_limited_collector(),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -69,6 +71,7 @@ const ENDING_ITSELF: u64 = 45;
 const TAKER: u64 = 48;
 const LIMITED_STARTER: u64 = 49;
 const LARGE_EXIT_CODE: u64 = 53;
+const LIMITED_COLLECTOR: u64 = 55;
 /// With a number for the random calls in the higher bits.
 const CROWD_MEMBER: u64 = 51;
 
@@ -437,6 +440,140 @@ fn check_shares(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
     Ok(())
 }
 
+/// Has as many handles and waiting operations as a program can have.
+fn run_collector() -> ! {
+    let mut failed = 0;
+    let mut check = |number, pass: bool| {
+        if !pass && failed == 0 {
+            failed = number;
+        }
+    };
+    if fill_handles(&mut check).is_err() {
+        check(100, false);
+    }
+    if fill_rings(&mut check).is_err() {
+        check(101, false);
+    }
+    if collect_in_group(&mut check).is_err() {
+        check(102, false);
+    }
+    runtime::exit(failed)
+}
+
+/// Makes handles for `event` until that fails. Returns the last one, how many there are, and
+/// the error.
+fn duplicate_until_error(event: u64) -> (u64, usize, i64) {
+    let mut last = event;
+    let mut count = 0;
+    loop {
+        match runtime::handle_duplicate(event, abi::RIGHT_SIGNAL | abi::RIGHT_WAIT) {
+            Ok(handle) => last = handle,
+            Err(error) => return (last, count, error),
+        }
+        count += 1;
+    }
+}
+
+fn fill_handles(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    let event = runtime::event_create()?;
+    // The places are taken in order at first.
+    let had = event as u32 as usize + 1;
+    let (last, count, error) = duplicate_until_error(event);
+    check(1, count + had == abi::MAX_HANDLE_TABLE);
+    check(2, error == abi::ERR_NO_SPACE);
+    runtime::event_signal(last)?;
+    runtime::event_wait(event)?;
+    let first = abi::initial_handle(had as u32);
+    for slot in had..abi::MAX_HANDLE_TABLE {
+        runtime::handle_close(abi::initial_handle(slot as u32))?;
+    }
+    check(3, runtime::event_signal(last) == Err(abi::ERR_BAD_HANDLE));
+    // The places are used again, and the old handles mean nothing.
+    let (_, again, _) = duplicate_until_error(event);
+    check(4, again == count);
+    check(5, runtime::event_signal(first) == Err(abi::ERR_BAD_HANDLE));
+    for slot in had..abi::MAX_HANDLE_TABLE {
+        // Each place has the second handle since the table exists.
+        runtime::handle_close((2 << abi::HANDLE_GENERATION_SHIFT) | slot as u64)?;
+    }
+    runtime::handle_close(event)
+}
+
+fn fill_rings(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    const ENTRIES: usize = abi::RING_MAX_ENTRIES;
+    let mut rings = [const { None }; abi::MAX_RING_WAITING / ENTRIES];
+    for ring in &mut rings {
+        let mut new = runtime::Ring::create(ENTRIES)?;
+        for id in 0..ENTRIES as u64 {
+            check(11, new.push_wait_until(id, u64::MAX, 0));
+        }
+        check(12, !new.push_wait_until(0, u64::MAX, 0));
+        check(13, new.enter(0) == Ok(0));
+        *ring = Some(new);
+    }
+    let mut one_more = runtime::Ring::create(abi::RING_MIN_ENTRIES)?;
+    check(14, one_more.push_wait_until(7, u64::MAX, 0));
+    check(15, one_more.enter(1) == Ok(1));
+    let refused = one_more.pop_completion();
+    check(
+        16,
+        refused.is_some_and(|result| result.id == 7 && result.status == abi::ERR_NO_SPACE),
+    );
+
+    // Every operation of the first ring and every one that cancels it has a result.
+    let [Some(ring), ..] = &mut rings else {
+        return Err(abi::ERR_INVALID_ARGUMENT);
+    };
+    for id in 0..ENTRIES as u64 {
+        check(17, ring.push_cancel(1000, id));
+    }
+    let mut results = [0; 2];
+    while results[0] + results[1] < 2 * ENTRIES {
+        ring.enter(1)?;
+        while let Some(result) = ring.pop_completion() {
+            match (result.id, result.status) {
+                (1000, 0) => results[0] += 1,
+                (0..256, abi::ERR_CANCELED) => results[1] += 1,
+                _ => check(18, false),
+            }
+        }
+    }
+    check(19, results == [ENTRIES; 2]);
+    // Now there is room again. All of these end at the same moment.
+    let now = runtime::clock_read();
+    for id in 0..ENTRIES as u64 {
+        check(20, ring.push_wait_until(id, now + 1_000_000, 0));
+    }
+    check(21, ring.enter(u64::MAX) == Ok(ENTRIES as u64));
+    // The other rings still have operations that wait when this program ends.
+    Ok(())
+}
+
+/// A table that grows counts as memory of the group.
+fn collect_in_group(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    let group = runtime::group_create()?;
+    let (ours, theirs) = runtime::channel_create()?;
+    let program = start_with(group, Some(theirs), LIMITED_COLLECTOR)?;
+    runtime::handle_close(theirs)?;
+    let used = runtime::group_usage(group, abi::RESOURCE_MEMORY)?;
+    runtime::group_limit(group, abi::RESOURCE_MEMORY, used + 32 * 1024)?;
+    runtime::channel_write(ours, b"go", &[])?;
+    check(31, runtime::process_wait(program) == Ok(0));
+    Ok(())
+}
+
+fn run_limited_collector() -> ! {
+    let mut message = [0; 2];
+    let ready = runtime::channel_read(abi::initial_handle(0), &mut message, &mut []);
+    let (Ok(_), Ok(event)) = (ready, runtime::event_create()) else {
+        runtime::exit(1);
+    };
+    let (last, count, error) = duplicate_until_error(event);
+    let some = count > abi::MAX_HANDLE_TABLE / 16 && count < abi::MAX_HANDLE_TABLE / 2;
+    let usable = runtime::event_signal(last).is_ok();
+    runtime::exit(i64::from(!some || !usable || error != abi::ERR_NO_MEMORY))
+}
+
 /// Limits groups and starts programs in them that want more.
 fn run_limiter() -> ! {
     let mut failed = 0;
@@ -765,26 +902,9 @@ fn test_peer_closed() -> bool {
 }
 
 fn test_ring_completion() -> bool {
-    let ring_handle = match runtime::memory_create(abi::RING_SIZE) {
-        Ok(handle) => handle,
-        Err(_) => return false,
+    let Some((ring_handle, mut ring)) = create_test_ring() else {
+        return false;
     };
-    let address = match runtime::memory_map(ring_handle) {
-        Ok(address) => address,
-        Err(_) => {
-            let _ = runtime::handle_close(ring_handle);
-            return false;
-        }
-    };
-    let mut ring = match runtime::Ring::new(ring_handle, address, abi::RING_SIZE) {
-        Some(ring) => ring,
-        None => {
-            let _ = runtime::handle_close(ring_handle);
-            return false;
-        }
-    };
-    let mut ok = ring.init();
-
     let (a, b) = match runtime::channel_create() {
         Ok(pair) => pair,
         Err(_) => {
@@ -792,7 +912,7 @@ fn test_ring_completion() -> bool {
             return false;
         }
     };
-    ok = ok && runtime::channel_write(a, b"ring", &[]).is_ok();
+    let mut ok = runtime::channel_write(a, b"ring", &[]).is_ok();
 
     let mut buffer = [0u8; 8];
     ok = ok && ring.push_read(42, b, buffer.as_mut_ptr() as u64, 4);
@@ -816,20 +936,8 @@ fn test_ring_completion() -> bool {
 }
 
 fn create_test_ring() -> Option<(u64, runtime::Ring)> {
-    let ring_handle = runtime::memory_create(abi::RING_SIZE).ok()?;
-    let address = match runtime::memory_map(ring_handle) {
-        Ok(address) => address,
-        Err(_) => {
-            let _ = runtime::handle_close(ring_handle);
-            return None;
-        }
-    };
-    let mut ring = runtime::Ring::new(ring_handle, address, abi::RING_SIZE)?;
-    if !ring.init() {
-        let _ = runtime::handle_close(ring_handle);
-        return None;
-    }
-    Some((ring_handle, ring))
+    let ring = runtime::Ring::create(abi::RING_MIN_ENTRIES).ok()?;
+    Some((ring.handle(), ring))
 }
 
 fn test_ring_write_read() -> bool {
@@ -1508,7 +1616,8 @@ impl Random {
 // Rings whose counters or entries make no sense must fail or complete with an
 // error, and must not keep the kernel busy.
 fn abuse_rings(random: &mut Random, channel: u64) -> bool {
-    let Ok(handle) = runtime::memory_create(abi::RING_SIZE) else {
+    const SIZE: usize = abi::ring_size(16);
+    let Ok(handle) = runtime::memory_create(SIZE) else {
         return false;
     };
     let Ok(address) = runtime::memory_map(handle) else {
@@ -1523,14 +1632,20 @@ fn abuse_rings(random: &mut Random, channel: u64) -> bool {
         (20, 9),
         (0, 0),
         (4, 0),
+        (24, 0),
+        (24, 9),
+        // Larger than the memory of the ring.
+        (24, 64),
+        (24, 0x8000_0000),
     ] {
         let mut word = 0usize;
-        while word < abi::RING_SIZE {
+        while word < SIZE {
             runtime::write_u32(address, word, 0);
             word += 4;
         }
         runtime::write_u32(address, 0, abi::RING_MAGIC);
         runtime::write_u32(address, 4, abi::RING_VERSION);
+        runtime::write_u32(address, 24, 8);
         runtime::write_u32(address, offset, value);
         ok = ok && runtime::ring_enter(handle, 0) == Err(abi::ERR_INVALID_ARGUMENT);
     }
@@ -1543,12 +1658,13 @@ fn abuse_rings(random: &mut Random, channel: u64) -> bool {
     let mut round = 0u32;
     while round < 200 {
         let mut word = abi::RING_SUBMIT_OFFSET;
-        while word < abi::RING_SIZE {
+        while word < SIZE {
             runtime::write_u32(address, word, random.next() as u32);
             word += 4;
         }
         let mut entry = 0usize;
-        while entry < abi::RING_SUBMIT_CAPACITY {
+        let entries = 8 << random.below(2);
+        while entry < entries {
             let base = abi::RING_SUBMIT_OFFSET + entry * abi::RING_SUBMIT_ENTRY_SIZE;
             runtime::write_u32(address, base + 8, random.below(11) as u32);
             runtime::write_u32(address, base + 12, random.below(6) as u32);
@@ -1570,10 +1686,11 @@ fn abuse_rings(random: &mut Random, channel: u64) -> bool {
         runtime::write_u32(address, 0, abi::RING_MAGIC);
         runtime::write_u32(address, 4, abi::RING_VERSION);
         runtime::write_u32(address, 8, start);
+        runtime::write_u32(address, 24, entries as u32);
         runtime::write_u32(address, 12, start.wrapping_add(random.below(9) as u32));
         runtime::write_u32(address, 16, start);
         runtime::write_u32(address, 20, start.wrapping_add(random.below(9) as u32));
-        ok = ok && matches!(runtime::ring_enter(handle, 0), Ok(count) if count <= 8);
+        ok = ok && matches!(runtime::ring_enter(handle, 0), Ok(count) if count <= entries as u64);
         round += 1;
     }
     for handle in [block, memory] {

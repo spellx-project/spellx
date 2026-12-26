@@ -18,11 +18,7 @@ longer than a second:
 const MESSAGE: u64 = 1;
 const TIMEOUT: u64 = 2;
 
-let memory = runtime::memory_create(abi::RING_SIZE)?;
-let address = runtime::memory_map(memory)?;
-let mut ring = Ring::new(memory, address, abi::RING_SIZE)?;
-ring.init();
-
+let mut ring = Ring::create(8)?;
 ring.push_read(MESSAGE, channel, buffer_address, buffer_length);
 ring.push_wait_until(TIMEOUT, runtime::clock_read() + 1_000_000_000, 0);
 ring.enter(1)?;
@@ -41,6 +37,10 @@ and use its result later.
 The numbers in `id` belong to the program. The kernel copies them into the results, so that the
 program knows which operation has ended. Results come in the order in which things happen and not in
 that of the operations.
+
+`create` takes the number of operations that the ring has room for, a power of two from 8 to 256. A
+small ring is enough for a few channels. A larger one saves calls when a program starts many
+operations at a time.
 
 ## Operations
 
@@ -97,35 +97,35 @@ finished. Trying ends with `ERR_UNSUPPORTED`.
 
 ## When the ring is full
 
-The ring holds 8 operations that the kernel has not taken yet, and 8 results that the program has not
-read yet.
+A ring for 8 operations holds 8 that the kernel has not taken yet, and 8 results that the program has
+not read yet. The same goes for the other sizes.
 
 - `push_...` returns false when there is no room for another operation. Call `enter` first.
 - When there is no room for another result, the kernel takes no more operations. It keeps results
   that arrive later and puts them into the ring at the next `enter`. Nothing is lost.
-- A program can have 64 operations that wait, in all its rings together. One more ends at once with
-  `ERR_NO_SPACE`.
+- A program can have `MAX_RING_WAITING` operations that wait, in all its rings together. One more ends
+  at once with `ERR_NO_SPACE`. It ends with `ERR_NO_MEMORY` if the group has no memory left for it.
 
-`enter(n)` sleeps until at least `n` results are ready, and `n` is never counted as more than 8. It
+`enter(n)` sleeps until at least `n` results are ready, and `n` is never counted as more than the ring
+has room for. It
 returns at once if nothing in this ring is still going on.
 
 ## Layout
 
-A ring is a memory object of at least 960 bytes, created with `memory_create`. All values are
-little-endian.
+A ring is a memory object, created with `memory_create`. The operations follow the header, and the
+results follow the operations. With 8 entries, that is 960 bytes, and `ring_size` computes it for any
+number. All values are little-endian.
 
 | Name | Value |
 |---|---|
-| `RING_SIZE` | 960 bytes |
-| `RING_HEADER_SIZE` | 64 bytes |
-| `RING_SUBMIT_OFFSET` | 64, where the operations begin |
-| `RING_SUBMIT_CAPACITY` | 8 operations |
-| `RING_SUBMIT_ENTRY_SIZE` | 48 bytes |
-| `RING_COMPLETE_OFFSET` | 448, where the results begin |
-| `RING_COMPLETE_CAPACITY` | 8 results |
-| `RING_COMPLETE_ENTRY_SIZE` | 64 bytes |
 | `RING_MAGIC` | `0x5358_5247` |
-| `RING_VERSION` | 1 |
+| `RING_VERSION` | 2 |
+| `RING_MIN_ENTRIES` | 8 |
+| `RING_MAX_ENTRIES` | 256 |
+| `RING_SUBMIT_OFFSET` | 64, where the operations begin |
+| `RING_SUBMIT_ENTRY_SIZE` | 48 bytes |
+| `RING_COMPLETE_ENTRY_SIZE` | 64 bytes |
+| `MAX_RING_WAITING` | 1024 operations |
 
 The header:
 
@@ -137,10 +137,12 @@ The header:
 | 12 | 4 | `submit_tail` | the program, when it has added one |
 | 16 | 4 | `complete_head` | the program, when it has read a result |
 | 20 | 4 | `complete_tail` | the kernel, when it has added one |
-| 24 | 40 | reserved | nobody, zero |
+| 24 | 4 | `entries` | the program: how many operations there is room for, and how many results |
+| 28 | 36 | reserved | nobody, zero |
 
-The four counters only grow and start again at 0 after 32 bits. Counter modulo 8 is the place in the
-ring, and tail minus head is the number of entries. Write an entry before the counter that covers it.
+The four counters only grow and start again at 0 after 32 bits. Counter modulo `entries` is the place in
+the ring, and tail minus head is the number of entries in use. Write an entry before the counter that
+covers it, with a release fence in between, and read it after the counter, with an acquire fence.
 
 An operation:
 
@@ -165,5 +167,5 @@ A result:
 | 28 | 4 | reserved |
 | 32 | 32 | `handles`, four of 8 bytes |
 
-The kernel works on a copy of the ring. A program that changes the ring during the call can confuse
-only itself.
+The kernel reads the header and each entry once and checks them. A program that changes the ring during
+a call can confuse only itself.

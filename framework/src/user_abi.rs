@@ -2,6 +2,8 @@
 
 //! Native user ABI shared by the kernel and the SpellX userspace runtime.
 
+use core::sync::atomic::{fence, Ordering};
+
 pub const SYSCALL_EXIT: u64 = 0;
 pub const SYSCALL_CHANNEL_CREATE: u64 = 1;
 pub const SYSCALL_CHANNEL_WRITE: u64 = 2;
@@ -66,7 +68,7 @@ pub const MAX_CHANNEL_QUEUE: usize = 8;
 /// Channels that may lie in the queues of the ones that a message carries, directly or inside
 /// each other, those of the message included.
 pub const MAX_CHANNEL_NESTING: usize = 64;
-pub const MAX_HANDLE_TABLE: usize = 64;
+pub const MAX_HANDLE_TABLE: usize = 4096;
 pub const MAX_INITIAL_HANDLES: usize = 8;
 /// The share of a new group, and the largest one.
 pub const DEFAULT_GROUP_SHARE: u32 = 100;
@@ -92,17 +94,21 @@ pub const fn initial_handle(slot: u32) -> u64 {
 }
 
 pub const RING_MAGIC: u32 = 0x5358_5247;
-pub const RING_VERSION: u32 = 1;
-pub const RING_HEADER_SIZE: usize = 64;
-pub const RING_SUBMIT_CAPACITY: usize = 8;
-pub const RING_COMPLETE_CAPACITY: usize = 8;
+pub const RING_VERSION: u32 = 2;
+/// A ring has room for this many operations and for as many results, always a power of two.
+pub const RING_MIN_ENTRIES: usize = 8;
+pub const RING_MAX_ENTRIES: usize = 256;
+pub const RING_SUBMIT_OFFSET: usize = 64;
 pub const RING_SUBMIT_ENTRY_SIZE: usize = 48;
 pub const RING_COMPLETE_ENTRY_SIZE: usize = 64;
-pub const RING_SUBMIT_OFFSET: usize = RING_HEADER_SIZE;
-pub const RING_COMPLETE_OFFSET: usize =
-    RING_SUBMIT_OFFSET + RING_SUBMIT_CAPACITY * RING_SUBMIT_ENTRY_SIZE;
-pub const RING_SIZE: usize =
-    RING_COMPLETE_OFFSET + RING_COMPLETE_CAPACITY * RING_COMPLETE_ENTRY_SIZE;
+/// Operations that wait, in all rings of a process together.
+pub const MAX_RING_WAITING: usize = 1024;
+
+/// The size in bytes of a ring for this many operations.
+pub const fn ring_size(entries: usize) -> usize {
+    RING_SUBMIT_OFFSET + entries * (RING_SUBMIT_ENTRY_SIZE + RING_COMPLETE_ENTRY_SIZE)
+}
+
 pub const RING_OP_CHANNEL_READ: u32 = 1;
 pub const RING_OP_CHANNEL_WRITE: u32 = 2;
 /// `buffer` holds the deadline and `length` the slack.
@@ -176,16 +182,14 @@ impl PartitionInfo {
     }
 }
 
+/// What is at the start of a ring. The counters only grow and wrap around.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RingHeader {
-    pub magic: u32,
-    pub version: u32,
-    pub submit_head: u32,
-    pub submit_tail: u32,
-    pub complete_head: u32,
-    pub complete_tail: u32,
-    pub flags: u32,
-    pub reserved: u32,
+struct RingHeader {
+    submit_head: u32,
+    submit_tail: u32,
+    complete_head: u32,
+    complete_tail: u32,
+    entries: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,223 +260,295 @@ fn write_u64(memory: &mut [u8], offset: usize, value: u64) -> bool {
     true
 }
 
+const SUBMIT_HEAD: usize = 8;
+const SUBMIT_TAIL: usize = 12;
+const COMPLETE_HEAD: usize = 16;
+const COMPLETE_TAIL: usize = 20;
+
+/// The memory of a ring, which the other side can change at any time. So everything here
+/// reads the header and each entry only once.
+pub trait RingMemory {
+    fn size(&self) -> usize;
+    fn load<const N: usize>(&self, offset: usize) -> Option<[u8; N]>;
+    /// Four bytes at a multiple of four arrive in one piece.
+    fn store<const N: usize>(&mut self, offset: usize, bytes: [u8; N]) -> bool;
+}
+
+impl RingMemory for [u8] {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn load<const N: usize>(&self, offset: usize) -> Option<[u8; N]> {
+        self.get(offset..)?.first_chunk().copied()
+    }
+
+    fn store<const N: usize>(&mut self, offset: usize, bytes: [u8; N]) -> bool {
+        let place = self.get_mut(offset..).and_then(<[u8]>::first_chunk_mut);
+        place.map(|place| *place = bytes).is_some()
+    }
+}
+
 impl RingHeader {
-    pub fn read(memory: &[u8]) -> Option<Self> {
+    /// Returns `None` unless the values describe a ring that can exist and fits.
+    fn load(memory: &(impl RingMemory + ?Sized)) -> Option<Self> {
+        let bytes: [u8; 28] = memory.load(0)?;
+        let header = Self {
+            submit_head: read_u32(&bytes, SUBMIT_HEAD)?,
+            submit_tail: read_u32(&bytes, SUBMIT_TAIL)?,
+            complete_head: read_u32(&bytes, COMPLETE_HEAD)?,
+            complete_tail: read_u32(&bytes, COMPLETE_TAIL)?,
+            entries: read_u32(&bytes, 24)?,
+        };
+        // An entry is read only after the counter that covers it.
+        fence(Ordering::Acquire);
+        let entries = header.entries as usize;
+        let valid = read_u32(&bytes, 0)? == RING_MAGIC
+            && read_u32(&bytes, 4)? == RING_VERSION
+            && entries.is_power_of_two()
+            && (RING_MIN_ENTRIES..=RING_MAX_ENTRIES).contains(&entries)
+            && ring_size(entries) <= memory.size()
+            && header.submitted() <= header.entries
+            && header.completed() <= header.entries;
+        valid.then_some(header)
+    }
+
+    /// Operations that the kernel has not taken yet.
+    fn submitted(&self) -> u32 {
+        self.submit_tail.wrapping_sub(self.submit_head)
+    }
+
+    /// Results that the program has not read yet.
+    fn completed(&self) -> u32 {
+        self.complete_tail.wrapping_sub(self.complete_head)
+    }
+
+    fn submission(&self, count: u32) -> usize {
+        RING_SUBMIT_OFFSET + (count % self.entries) as usize * RING_SUBMIT_ENTRY_SIZE
+    }
+
+    fn completion(&self, count: u32) -> usize {
+        RING_SUBMIT_OFFSET
+            + self.entries as usize * RING_SUBMIT_ENTRY_SIZE
+            + (count % self.entries) as usize * RING_COMPLETE_ENTRY_SIZE
+    }
+}
+
+/// Moves a counter forward after the entry before it has been read or written.
+fn advance(memory: &mut (impl RingMemory + ?Sized), counter: usize, value: u32) -> bool {
+    fence(Ordering::Release);
+    memory.store(counter, value.wrapping_add(1).to_le_bytes())
+}
+
+/// Makes an empty ring. Returns false if there cannot be one of this size here.
+pub fn ring_init(memory: &mut (impl RingMemory + ?Sized), entries: usize) -> bool {
+    let mut header = [0; RING_SUBMIT_OFFSET];
+    write_u32(&mut header, 0, RING_MAGIC)
+        && write_u32(&mut header, 4, RING_VERSION)
+        && write_u32(&mut header, 24, entries as u32)
+        && memory.store(0, header)
+        && RingHeader::load(memory).is_some()
+}
+
+/// How many operations a ring has room for, or `None` if it is none.
+pub fn ring_entries(memory: &(impl RingMemory + ?Sized)) -> Option<u32> {
+    Some(RingHeader::load(memory)?.entries)
+}
+
+pub fn ring_push_submission(
+    memory: &mut (impl RingMemory + ?Sized),
+    submission: Submission,
+) -> bool {
+    let Some(header) = RingHeader::load(memory) else {
+        return false;
+    };
+    header.submitted() < header.entries
+        && memory.store(header.submission(header.submit_tail), submission.to_bytes())
+        && advance(memory, SUBMIT_TAIL, header.submit_tail)
+}
+
+/// Returns `None` if there is no ring here, and `Some(None)` if nothing waits in it.
+pub fn ring_take_submission(memory: &mut (impl RingMemory + ?Sized)) -> Option<Option<Submission>> {
+    let header = RingHeader::load(memory)?;
+    if header.submitted() == 0 {
+        return Some(None);
+    }
+    let bytes = memory.load(header.submission(header.submit_head))?;
+    let submission = Submission::from_bytes(&bytes)?;
+    advance(memory, SUBMIT_HEAD, header.submit_head).then_some(Some(submission))
+}
+
+pub fn ring_push_completion(
+    memory: &mut (impl RingMemory + ?Sized),
+    completion: Completion,
+) -> bool {
+    let Some(header) = RingHeader::load(memory) else {
+        return false;
+    };
+    header.completed() < header.entries
+        && memory.store(
+            header.completion(header.complete_tail),
+            completion.to_bytes(),
+        )
+        && advance(memory, COMPLETE_TAIL, header.complete_tail)
+}
+
+pub fn ring_pop_completion(memory: &mut (impl RingMemory + ?Sized)) -> Option<Completion> {
+    let header = RingHeader::load(memory)?;
+    if header.completed() == 0 {
+        return None;
+    }
+    let bytes = memory.load(header.completion(header.complete_head))?;
+    let completion = Completion::from_bytes(&bytes)?;
+    advance(memory, COMPLETE_HEAD, header.complete_head).then_some(completion)
+}
+
+/// Results that wait in the ring, or `None` if it is none.
+pub fn ring_available_completions(memory: &(impl RingMemory + ?Sized)) -> Option<u32> {
+    Some(RingHeader::load(memory)?.completed())
+}
+
+/// Room for further results, or `None` if this is no ring.
+pub fn ring_free_completions(memory: &(impl RingMemory + ?Sized)) -> Option<u32> {
+    let header = RingHeader::load(memory)?;
+    Some(header.entries - header.completed())
+}
+
+impl Submission {
+    fn to_bytes(self) -> [u8; RING_SUBMIT_ENTRY_SIZE] {
+        let mut bytes = [0; RING_SUBMIT_ENTRY_SIZE];
+        write_u64(&mut bytes, 0, self.id);
+        write_u32(&mut bytes, 8, self.opcode);
+        write_u32(&mut bytes, 12, self.flags);
+        write_u64(&mut bytes, 16, self.channel);
+        write_u64(&mut bytes, 24, self.buffer);
+        write_u64(&mut bytes, 32, self.length);
+        write_u64(&mut bytes, 40, self.reserved);
+        bytes
+    }
+
+    fn from_bytes(bytes: &[u8; RING_SUBMIT_ENTRY_SIZE]) -> Option<Self> {
         Some(Self {
-            magic: read_u32(memory, 0)?,
-            version: read_u32(memory, 4)?,
-            submit_head: read_u32(memory, 8)?,
-            submit_tail: read_u32(memory, 12)?,
-            complete_head: read_u32(memory, 16)?,
-            complete_tail: read_u32(memory, 20)?,
-            flags: read_u32(memory, 24)?,
-            reserved: read_u32(memory, 28)?,
+            id: read_u64(bytes, 0)?,
+            opcode: read_u32(bytes, 8)?,
+            flags: read_u32(bytes, 12)?,
+            channel: read_u64(bytes, 16)?,
+            buffer: read_u64(bytes, 24)?,
+            length: read_u64(bytes, 32)?,
+            reserved: read_u64(bytes, 40)?,
         })
     }
-
-    /// Reports whether the counters describe a ring that can exist. The other side
-    /// of a ring can write anything into them.
-    pub fn is_valid(&self) -> bool {
-        let submitted = self.submit_tail.wrapping_sub(self.submit_head) as usize;
-        let completed = self.complete_tail.wrapping_sub(self.complete_head) as usize;
-        self.magic == RING_MAGIC
-            && self.version == RING_VERSION
-            && submitted <= RING_SUBMIT_CAPACITY
-            && completed <= RING_COMPLETE_CAPACITY
-    }
-
-    pub fn write(&self, memory: &mut [u8]) -> bool {
-        write_u32(memory, 0, self.magic)
-            && write_u32(memory, 4, self.version)
-            && write_u32(memory, 8, self.submit_head)
-            && write_u32(memory, 12, self.submit_tail)
-            && write_u32(memory, 16, self.complete_head)
-            && write_u32(memory, 20, self.complete_tail)
-            && write_u32(memory, 24, self.flags)
-            && write_u32(memory, 28, self.reserved)
-    }
 }
 
-pub fn ring_init(memory: &mut [u8]) -> bool {
-    if memory.len() < RING_SIZE {
-        return false;
-    }
-    let header = RingHeader {
-        magic: RING_MAGIC,
-        version: RING_VERSION,
-        submit_head: 0,
-        submit_tail: 0,
-        complete_head: 0,
-        complete_tail: 0,
-        flags: 0,
-        reserved: 0,
-    };
-    header.write(memory)
-}
-
-fn submission_offset(index: u32) -> Option<usize> {
-    let slot = (index as usize) % RING_SUBMIT_CAPACITY;
-    RING_SUBMIT_OFFSET.checked_add(slot.checked_mul(RING_SUBMIT_ENTRY_SIZE)?)
-}
-
-fn completion_offset(index: u32) -> Option<usize> {
-    let slot = (index as usize) % RING_COMPLETE_CAPACITY;
-    RING_COMPLETE_OFFSET.checked_add(slot.checked_mul(RING_COMPLETE_ENTRY_SIZE)?)
-}
-
-pub fn ring_push_submission(memory: &mut [u8], submission: Submission) -> bool {
-    let Some(header) = RingHeader::read(memory) else {
-        return false;
-    };
-    if !header.is_valid() {
-        return false;
-    }
-    let pending = header.submit_tail.wrapping_sub(header.submit_head) as usize;
-    if pending >= RING_SUBMIT_CAPACITY {
-        return false;
-    }
-    let Some(offset) = submission_offset(header.submit_tail) else {
-        return false;
-    };
-    let ok = write_u64(memory, offset, submission.id)
-        && write_u32(memory, offset + 8, submission.opcode)
-        && write_u32(memory, offset + 12, submission.flags)
-        && write_u64(memory, offset + 16, submission.channel)
-        && write_u64(memory, offset + 24, submission.buffer)
-        && write_u64(memory, offset + 32, submission.length)
-        && write_u64(memory, offset + 40, submission.reserved);
-    if !ok {
-        return false;
-    }
-    write_u32(memory, 12, header.submit_tail.wrapping_add(1))
-}
-
-pub fn ring_take_submission(memory: &mut [u8]) -> Option<Submission> {
-    let header = RingHeader::read(memory)?;
-    if !header.is_valid() {
-        return None;
-    }
-    if header.submit_head == header.submit_tail {
-        return None;
-    }
-    let offset = submission_offset(header.submit_head)?;
-    let submission = Submission {
-        id: read_u64(memory, offset)?,
-        opcode: read_u32(memory, offset + 8)?,
-        flags: read_u32(memory, offset + 12)?,
-        channel: read_u64(memory, offset + 16)?,
-        buffer: read_u64(memory, offset + 24)?,
-        length: read_u64(memory, offset + 32)?,
-        reserved: read_u64(memory, offset + 40)?,
-    };
-    if !write_u32(memory, 8, header.submit_head.wrapping_add(1)) {
-        return None;
-    }
-    Some(submission)
-}
-
-pub fn ring_push_completion(memory: &mut [u8], completion: Completion) -> bool {
-    let Some(header) = RingHeader::read(memory) else {
-        return false;
-    };
-    if !header.is_valid() {
-        return false;
-    }
-    let pending = header.complete_tail.wrapping_sub(header.complete_head) as usize;
-    if pending >= RING_COMPLETE_CAPACITY {
-        return false;
-    }
-    let Some(offset) = completion_offset(header.complete_tail) else {
-        return false;
-    };
-    let mut ok = write_u64(memory, offset, completion.id)
-        && write_u64(memory, offset + 8, completion.status as u64)
-        && write_u64(memory, offset + 16, completion.length)
-        && write_u32(memory, offset + 24, completion.handle_count)
-        && write_u32(memory, offset + 28, completion.reserved);
-    let mut index = 0usize;
-    while ok && index < MAX_MESSAGE_HANDLES {
-        let handle = completion.handles.get(index).copied().unwrap_or(0);
-        ok = write_u64(memory, offset + 32 + index.saturating_mul(8), handle);
-        index += 1;
-    }
-    if !ok {
-        return false;
-    }
-    write_u32(memory, 20, header.complete_tail.wrapping_add(1))
-}
-
-pub fn ring_pop_completion(memory: &mut [u8]) -> Option<Completion> {
-    let header = RingHeader::read(memory)?;
-    if !header.is_valid() {
-        return None;
-    }
-    if header.complete_head == header.complete_tail {
-        return None;
-    }
-    let offset = completion_offset(header.complete_head)?;
-    let mut handles = [0u64; MAX_MESSAGE_HANDLES];
-    let mut index = 0usize;
-    while index < MAX_MESSAGE_HANDLES {
-        let handle = read_u64(memory, offset + 32 + index.saturating_mul(8))?;
-        if let Some(slot) = handles.get_mut(index) {
-            *slot = handle;
+impl Completion {
+    fn to_bytes(self) -> [u8; RING_COMPLETE_ENTRY_SIZE] {
+        let mut bytes = [0; RING_COMPLETE_ENTRY_SIZE];
+        write_u64(&mut bytes, 0, self.id);
+        write_u64(&mut bytes, 8, self.status as u64);
+        write_u64(&mut bytes, 16, self.length);
+        write_u32(&mut bytes, 24, self.handle_count);
+        write_u32(&mut bytes, 28, self.reserved);
+        for (index, handle) in self.handles.iter().enumerate() {
+            write_u64(&mut bytes, 32 + index * 8, *handle);
         }
-        index += 1;
+        bytes
     }
-    let completion = Completion {
-        id: read_u64(memory, offset)?,
-        status: read_u64(memory, offset + 8)? as i64,
-        length: read_u64(memory, offset + 16)?,
-        handle_count: read_u32(memory, offset + 24)?,
-        reserved: read_u32(memory, offset + 28)?,
-        handles,
-    };
-    if !write_u32(memory, 16, header.complete_head.wrapping_add(1)) {
-        return None;
-    }
-    Some(completion)
-}
 
-pub fn ring_available_completions(memory: &[u8]) -> Option<u32> {
-    let header = RingHeader::read(memory)?;
-    if !header.is_valid() {
-        return None;
+    fn from_bytes(bytes: &[u8; RING_COMPLETE_ENTRY_SIZE]) -> Option<Self> {
+        let mut handles = [0; MAX_MESSAGE_HANDLES];
+        for (index, handle) in handles.iter_mut().enumerate() {
+            *handle = read_u64(bytes, 32 + index * 8)?;
+        }
+        Some(Self {
+            id: read_u64(bytes, 0)?,
+            status: read_u64(bytes, 8)? as i64,
+            length: read_u64(bytes, 16)?,
+            handle_count: read_u32(bytes, 24)?,
+            reserved: read_u32(bytes, 28)?,
+            handles,
+        })
     }
-    Some(header.complete_tail.wrapping_sub(header.complete_head))
-}
-
-/// Returns how many completion slots are free, or None for an invalid ring.
-pub fn ring_free_completions(memory: &[u8]) -> Option<u32> {
-    let header = RingHeader::read(memory)?;
-    if !header.is_valid() {
-        return None;
-    }
-    let pending = header.complete_tail.wrapping_sub(header.complete_head) as usize;
-    Some(RING_COMPLETE_CAPACITY.saturating_sub(pending) as u32)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn ring(entries: usize) -> alloc::vec::Vec<u8> {
+        let mut memory = alloc::vec![0u8; ring_size(entries)];
+        assert!(ring_init(&mut *memory, entries));
+        memory
+    }
+
+    #[test]
+    fn a_ring_has_a_size_that_is_allowed_and_fits() {
+        for entries in [0, 1, 4, 7, 12, 257, 512, usize::MAX] {
+            assert!(!ring_init(&mut *alloc::vec![0; 100_000], entries));
+        }
+        for entries in [8, 16, 256] {
+            let mut memory = ring(entries);
+            assert_eq!(ring_entries(&*memory), Some(entries as u32));
+            memory.pop();
+            assert_eq!(ring_entries(&*memory), None);
+        }
+    }
+
+    #[test]
+    fn a_ring_of_every_size_holds_what_it_says() {
+        for entries in [8, 64, 256] {
+            let mut memory = ring(entries);
+            let submission = |id| Submission {
+                id,
+                opcode: u32::MAX,
+                flags: u32::MAX,
+                channel: u64::MAX,
+                buffer: u64::MAX,
+                length: u64::MAX,
+                reserved: u64::MAX,
+            };
+            let completion = |id| Completion {
+                id,
+                status: -1,
+                length: u64::MAX,
+                handle_count: u32::MAX,
+                reserved: u32::MAX,
+                handles: [u64::MAX; MAX_MESSAGE_HANDLES],
+            };
+            for id in 0..entries as u64 {
+                assert!(ring_push_submission(&mut *memory, submission(id)));
+                assert!(ring_push_completion(&mut *memory, completion(id)));
+            }
+            assert!(!ring_push_submission(&mut *memory, submission(0)));
+            assert!(!ring_push_completion(&mut *memory, completion(0)));
+            assert_eq!(ring_free_completions(&*memory), Some(0));
+            for id in 0..entries as u64 {
+                let taken = ring_take_submission(&mut *memory);
+                assert_eq!(taken, Some(Some(submission(id))));
+                assert_eq!(ring_pop_completion(&mut *memory), Some(completion(id)));
+            }
+            assert_eq!(ring_take_submission(&mut *memory), Some(None));
+        }
+    }
+
     #[test]
     fn ring_with_impossible_counters_is_rejected() {
         for (offset, value) in [
             (0, 0),
-            (4, 2),
+            (4, 1),
             (8, 1),
-            (12, RING_SUBMIT_CAPACITY as u32 + 1),
+            (12, 9),
             (16, 1),
-            (20, RING_COMPLETE_CAPACITY as u32 + 1),
+            (20, 9),
+            (24, 0),
+            (24, 9),
+            (24, 16),
         ] {
-            let mut memory = alloc::vec![0u8; RING_SIZE];
-            assert!(ring_init(&mut memory));
+            let mut memory = ring(8);
             assert!(write_u32(&mut memory, offset, value));
-            assert_eq!(ring_take_submission(&mut memory), None);
-            assert!(!ring_push_completion(&mut memory, Completion::EMPTY));
-            assert_eq!(ring_available_completions(&memory), None);
-            assert_eq!(ring_free_completions(&memory), None);
+            assert_eq!(ring_take_submission(&mut *memory), None);
+            assert!(!ring_push_completion(&mut *memory, Completion::EMPTY));
+            assert_eq!(ring_available_completions(&*memory), None);
+            assert_eq!(ring_free_completions(&*memory), None);
         }
     }
 
@@ -502,8 +578,7 @@ mod tests {
 
     #[test]
     fn ring_counters_wrap_around() {
-        let mut memory = alloc::vec![0u8; RING_SIZE];
-        assert!(ring_init(&mut memory));
+        let mut memory = ring(8);
         for offset in [8, 12, 16, 20] {
             assert!(write_u32(&mut memory, offset, u32::MAX - 2));
         }
@@ -517,21 +592,20 @@ mod tests {
                 length: 0,
                 reserved: 0,
             };
-            assert!(ring_push_submission(&mut memory, submission));
-            assert_eq!(ring_take_submission(&mut memory), Some(submission));
+            assert!(ring_push_submission(&mut *memory, submission));
+            assert_eq!(ring_take_submission(&mut *memory), Some(Some(submission)));
             let completion = Completion {
                 id,
                 ..Completion::EMPTY
             };
-            assert!(ring_push_completion(&mut memory, completion));
-            assert_eq!(ring_pop_completion(&mut memory), Some(completion));
+            assert!(ring_push_completion(&mut *memory, completion));
+            assert_eq!(ring_pop_completion(&mut *memory), Some(completion));
         }
     }
 
     #[test]
     fn ring_helpers_round_trip_submissions_and_completions() {
-        let mut memory = alloc::vec![0u8; RING_SIZE];
-        assert!(ring_init(&mut memory));
+        let mut memory = ring(8);
         let submission = Submission {
             id: 7,
             opcode: RING_OP_CHANNEL_READ,
@@ -541,9 +615,9 @@ mod tests {
             length: 128,
             reserved: 0,
         };
-        assert!(ring_push_submission(&mut memory, submission));
-        assert_eq!(ring_take_submission(&mut memory), Some(submission));
-        assert_eq!(ring_take_submission(&mut memory), None);
+        assert!(ring_push_submission(&mut *memory, submission));
+        assert_eq!(ring_take_submission(&mut *memory), Some(Some(submission)));
+        assert_eq!(ring_take_submission(&mut *memory), Some(None));
 
         let completion = Completion {
             id: 7,
@@ -553,17 +627,11 @@ mod tests {
             reserved: 0,
             handles: [0x1_0000_0001, 0, 0, 0],
         };
-        assert!(ring_push_completion(&mut memory, completion));
-        assert_eq!(ring_available_completions(&memory), Some(1));
-        assert_eq!(
-            ring_free_completions(&memory),
-            Some((RING_COMPLETE_CAPACITY - 1) as u32)
-        );
-        assert_eq!(ring_pop_completion(&mut memory), Some(completion));
-        assert_eq!(ring_pop_completion(&mut memory), None);
-        assert_eq!(
-            ring_free_completions(&memory),
-            Some(RING_COMPLETE_CAPACITY as u32)
-        );
+        assert!(ring_push_completion(&mut *memory, completion));
+        assert_eq!(ring_available_completions(&*memory), Some(1));
+        assert_eq!(ring_free_completions(&*memory), Some(7));
+        assert_eq!(ring_pop_completion(&mut *memory), Some(completion));
+        assert_eq!(ring_pop_completion(&mut *memory), None);
+        assert_eq!(ring_free_completions(&*memory), Some(8));
     }
 }

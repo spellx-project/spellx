@@ -308,29 +308,80 @@ pub fn log_line(log_channel: u64, message: &[u8]) -> Result<usize, i64> {
     channel_write(log_channel, message, &[])
 }
 
+/// The memory of a ring, which the kernel changes at any time.
+struct SharedMemory {
+    address: usize,
+    size: usize,
+}
+
+impl abi::RingMemory for SharedMemory {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn load<const N: usize>(&self, offset: usize) -> Option<[u8; N]> {
+        let end = offset.checked_add(N)?;
+        if end > self.size || !offset.is_multiple_of(4) || !N.is_multiple_of(4) {
+            return None;
+        }
+        let mut bytes = [0; N];
+        for (word, at) in bytes.as_chunks_mut::<4>().0.iter_mut().zip((offset..).step_by(4)) {
+            // SAFETY: the word is aligned and lies inside the memory that `Ring::create` has
+            // mapped. The volatile access allows for changes by the kernel.
+            *word = unsafe { core::ptr::read_volatile((self.address + at) as *const u32) }
+                .to_ne_bytes();
+        }
+        Some(bytes)
+    }
+
+    fn store<const N: usize>(&mut self, offset: usize, bytes: [u8; N]) -> bool {
+        let inside = offset.checked_add(N).is_some_and(|end| end <= self.size);
+        if !inside || !offset.is_multiple_of(4) || !N.is_multiple_of(4) {
+            return false;
+        }
+        for (word, at) in bytes.as_chunks::<4>().0.iter().zip((offset..).step_by(4)) {
+            // SAFETY: as in `load`.
+            unsafe {
+                core::ptr::write_volatile((self.address + at) as *mut u32, u32::from_ne_bytes(*word));
+            }
+        }
+        true
+    }
+}
+
+/// A ring, see `docs/rings.md`. It exists until the program closes its handle and removes the
+/// mapping, or ends.
 pub struct Ring {
     handle: u64,
-    address: usize,
+    memory: SharedMemory,
 }
 
 impl Ring {
-    pub fn new(handle: u64, address: u64, len: usize) -> Option<Self> {
-        if len < abi::RING_SIZE {
-            return None;
+    /// Makes a ring with room for this many operations, a power of two from 8 to 256.
+    pub fn create(entries: usize) -> Result<Self, i64> {
+        if entries > abi::RING_MAX_ENTRIES {
+            return Err(abi::ERR_INVALID_ARGUMENT);
         }
-        Some(Self {
-            handle,
+        let size = abi::ring_size(entries);
+        let handle = memory_create(size)?;
+        let address = memory_map(handle).inspect_err(|_| {
+            let _ = handle_close(handle);
+        })?;
+        let mut memory = SharedMemory {
             address: address as usize,
-        })
+            size,
+        };
+        if !abi::ring_init(&mut memory, entries) {
+            let _ = memory_unmap(address);
+            let _ = handle_close(handle);
+            return Err(abi::ERR_INVALID_ARGUMENT);
+        }
+        Ok(Self { handle, memory })
     }
 
-    fn memory(&mut self) -> &mut [u8] {
-        // SAFETY: the caller mapped a writable region of at least RING_SIZE bytes.
-        unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, abi::RING_SIZE) }
-    }
-
-    pub fn init(&mut self) -> bool {
-        abi::ring_init(self.memory())
+    /// The memory object of the ring.
+    pub fn handle(&self) -> u64 {
+        self.handle
     }
 
     pub fn push_read(
@@ -349,7 +400,7 @@ impl Ring {
             length: buffer_len,
             reserved: 0,
         };
-        abi::ring_push_submission(self.memory(), submission)
+        abi::ring_push_submission(&mut self.memory, submission)
     }
 
     pub fn push_write(
@@ -370,7 +421,7 @@ impl Ring {
             length: buffer_len,
             reserved: handles_ptr,
         };
-        abi::ring_push_submission(self.memory(), submission)
+        abi::ring_push_submission(&mut self.memory, submission)
     }
 
     /// Completes when the clock has reached `deadline`, see [`sleep_until`].
@@ -456,7 +507,7 @@ impl Ring {
     }
 
     pub fn push_raw(&mut self, submission: abi::Submission) -> bool {
-        abi::ring_push_submission(self.memory(), submission)
+        abi::ring_push_submission(&mut self.memory, submission)
     }
 
     pub fn enter(&mut self, min_complete: u64) -> Result<u64, i64> {
@@ -464,7 +515,7 @@ impl Ring {
     }
 
     pub fn pop_completion(&mut self) -> Option<abi::Completion> {
-        abi::ring_pop_completion(self.memory())
+        abi::ring_pop_completion(&mut self.memory)
     }
 }
 

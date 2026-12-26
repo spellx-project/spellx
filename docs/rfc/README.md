@@ -15,7 +15,7 @@ in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md)
 | [0003](0003-in-place-devicetree-walk.md) | The devicetree is read in place, and stacks have a guard page | in use |
 | [0004](0004-handles-ipc-and-user-mode.md) | Programs get handles, channels and rings | in use |
 | [0005](0005-interface-definition-language.md) | Messages are described in a language of their own | in use |
-| [0006](0006-storage.md) | Disks, partitions and file systems | in use, without the eMMC of the phone and without verification |
+| [0006](0006-storage.md) | Disks, partitions and file systems | in use, without the eMMC of the phone |
 | [0007](0007-program-clocks-and-timers.md) | Programs have a clock, and a ring waits for everything | in use |
 | [0008](0008-ending-programs.md) | A program can end others, one by one or as a group | in use |
 | [0009](0009-limits-for-groups.md) | A group has limits for memory and for the number of its programs | in use |

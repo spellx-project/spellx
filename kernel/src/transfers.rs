@@ -156,6 +156,6 @@ fn error_code(error: BlockError) -> i64 {
         BlockError::ReadOnly => ERR_ACCESS_DENIED,
         BlockError::Unsupported => ERR_UNSUPPORTED,
         BlockError::OutOfMemory => ERR_NO_MEMORY,
-        BlockError::Device | BlockError::Gone => ERR_DEVICE,
+        BlockError::Device | BlockError::Damaged | BlockError::Gone => ERR_DEVICE,
     }
 }

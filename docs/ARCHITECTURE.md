@@ -281,7 +281,7 @@ one so far.
 ```mermaid
 flowchart LR
     program["program, through a ring"] --> range
-    erofs[EROFS] --> range["range: a partition"] --> disk["disk: checks and queues"] --> driver
+    erofs[EROFS] --> tree["hash tree: finds changes"] --> range["range: a partition"] --> disk["disk: checks and queues"] --> driver
 ```
 
 - A **driver** implements `BlockDevice` from `class/block/` and knows only its hardware.
@@ -301,8 +301,15 @@ A write is durable only after a flush, and the disk may finish requests in any o
 order waits for one request before the next.
 
 EROFS is the only file system. It is read-only and can compress files with LZ4. A damaged image ends in
-an error or in wrong contents, but never in an access outside the image. There is no cache yet, so
-every request reads the disk. The kernel does not start from a disk yet. RFC 0006 has the plan.
+an error or in wrong contents, but never in an access outside the image.
+
+A **hash tree** between the two finds every change of an image. The kernel compares each block with its
+hash whenever it reads the block, and the hash with those above it, up to a root that must come from a
+place that is trusted. The hashes that were used last stay in memory. The format is that of dm-verity in
+Linux, so `veritysetup` makes the trees. A file system works with a tree or without one.
+
+There is no cache for files yet, so every read of a file reads the disk. The kernel does not start from a
+disk yet. RFC 0006 has the plan.
 
 ## When something goes wrong
 

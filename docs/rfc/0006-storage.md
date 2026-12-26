@@ -3,7 +3,7 @@
 # RFC 0006: Storage
 
 The DMA types, the kernel tasks, the block class, virtio-blk, ranges, the partition table,
-EROFS with LZ4 and handles for programs exist. Verification and the eMMC do not.
+EROFS with LZ4, verification and handles for programs exist. The eMMC does not.
 
 ## Summary
 
@@ -171,6 +171,16 @@ The writable file system for user data gets its own RFC.
 A read-only system image is checked against a hash tree when a block is read, not
 when the image is opened. This layer sits between the range and the file system,
 and a block that does not match is a device error for everything above it.
+
+The tree has the format of dm-verity in Linux with SHA-256 and stands behind the image.
+`veritysetup` makes such trees, so they can be checked against another implementation as
+well. The kernel needs the root and the number of blocks from a place that it trusts, such
+as a signed boot image. It reads everything else from the disk, because a change there
+leads to another root. The number is not one of these things: with a smaller one, a block
+of hashes would pass for data.
+
+The layer reads for the kernel only. A program that reads a partition through a ring gets
+what is on the disk.
 
 Encryption of user data is per file, so it belongs to the file system and not to
 this RFC. The block layer only has to keep one promise for it: a buffer is never

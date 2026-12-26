@@ -70,6 +70,8 @@ pub enum BlockError {
     /// The device could not do it. The contents of the buffer or the blocks are
     /// undefined.
     Device,
+    /// The blocks have other contents than their hashes say.
+    Damaged,
     /// The device stopped working and takes no further requests.
     Gone,
 }
@@ -83,6 +85,7 @@ impl fmt::Display for BlockError {
             Self::Unsupported => "not supported by the disk",
             Self::OutOfMemory => "no memory for the request",
             Self::Device => "disk reported an error",
+            Self::Damaged => "contents do not match their hash",
             Self::Gone => "disk stopped working",
         })
     }

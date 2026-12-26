@@ -11,6 +11,9 @@
 //! touching anything that the other CPUs use. It takes and returns them in batches.
 //! When the frame allocator has nothing left, the heap collects what the CPUs keep
 //! before it reports a failure.
+//!
+//! The last memory is only for small allocations. A copy of a file or of a program can fail with
+//! an error, but most of the kernel cannot go on without memory for its own lists.
 
 use core::alloc::Layout;
 use core::ptr::{null_mut, NonNull};
@@ -21,11 +24,14 @@ use core::alloc::GlobalAlloc;
 use crate::cpu::{self, MAX_CPUS};
 #[cfg(target_os = "none")]
 use crate::mm::frame;
-use crate::mm::frame::{FrameAllocator, FRAME_SIZE};
+use crate::mm::frame::{FrameAllocator, FRAME_SIZE, KERNEL_RESERVE};
 use crate::spin::SpinLock;
 
 /// Object sizes. A page of the largest class still holds three objects.
 const CLASSES: [usize; 7] = [16, 32, 64, 128, 256, 512, 1024];
+
+/// Allocations of this many frames or more leave `KERNEL_RESERVE` to the others.
+const LARGE: usize = 16;
 
 /// Number of size classes. That many pages can be in use only in part.
 pub const CLASS_COUNT: usize = CLASSES.len();
@@ -183,6 +189,9 @@ impl<'a> Heap<'a> {
     }
 
     fn allocate_frames(&self, count: usize) -> Option<NonNull<u8>> {
+        if count >= LARGE && self.allocator.stats().free < count.checked_add(KERNEL_RESERVE)? {
+            return None;
+        }
         let physical = self.allocator.allocate_contiguous(count)?.leak();
         // Physical address 0 without a direct map would be a null pointer.
         let pointer = NonNull::new(self.allocator.virtual_address(physical) as *mut u8);
@@ -498,6 +507,26 @@ mod tests {
         }
         heap.release_cached();
         assert_eq!(allocator.stats(), start);
+    }
+
+    #[test]
+    fn large_allocations_leave_the_last_memory_to_small_ones() {
+        let buffer = Buffer::new(KERNEL_RESERVE + 2 * LARGE);
+        let allocator = FrameAllocator::new();
+        allocator
+            .init_with_heap(&[buffer.region()], &[])
+            .expect("init succeeds");
+        let heap = Heap::new(&allocator);
+        let frames = |count| Layout::from_size_align(count * FRAME_SIZE, 8).expect("layout");
+        assert!(heap.allocate(frames(2 * LARGE + 1)).is_none());
+        let first = heap.allocate(frames(LARGE)).expect("above the reserve");
+        heap.allocate(frames(LARGE)).expect("the reserve is left");
+        assert!(heap.allocate(frames(LARGE)).is_none());
+        assert!(heap.allocate(frames(usize::MAX / FRAME_SIZE / 4)).is_none());
+        heap.allocate(frames(LARGE - 1)).expect("a smaller one");
+        heap.allocate(small(100)).expect("a small one");
+        heap.deallocate(first, frames(LARGE));
+        assert!(heap.allocate(frames(LARGE)).is_none());
     }
 
     #[test]

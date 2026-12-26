@@ -85,7 +85,8 @@ The kernel heap sits on top. Objects of up to 1024 bytes share pages in seven si
 larger ones get whole frames. Each CPU keeps up to 32 freed objects of every class, so most
 allocations need no lock that another CPU wants.
 
-The last 4 MiB belong to the kernel, and programs are refused before that. If the kernel itself still
+The last 4 MiB belong to the kernel, and programs are refused before that. So are large allocations of the
+kernel itself, like the copy of a file, which can end with an error. If the kernel still
 runs out, it writes a panic record and stops.
 
 ### Address space

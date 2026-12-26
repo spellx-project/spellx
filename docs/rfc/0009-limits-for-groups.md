@@ -108,6 +108,5 @@ Existing programs do not change. They have no limits.
 
 ## Open questions
 
-- Time on the CPUs is not limited. It needs a decision on whether a group gets a share or a
-  ceiling.
+- Time on the CPUs is not limited. RFC 0010 gives groups shares of it, but no ceiling.
 - The bandwidth of disks is not limited.

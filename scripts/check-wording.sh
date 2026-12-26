@@ -15,7 +15,8 @@ tilde_marker="$(printf '\x7e\x2f')"
 user_name="$(id -un)"
 
 local_args=(-e "$home_marker" -e "$users_marker" -e "$tilde_marker")
-if [[ -n "$user_name" ]]; then
+# The name of the administrator is an ordinary word in the sources.
+if [[ -n "$user_name" && "$user_name" != root ]]; then
     local_args+=(-e "$user_name")
 fi
 

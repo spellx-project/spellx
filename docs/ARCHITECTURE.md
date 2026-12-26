@@ -331,8 +331,9 @@ backtrace:
 The report goes to the console and to ramoops, a piece of RAM that survives a reset, in the format of
 Linux. Another system, such as a recovery image, can read it afterwards.
 
-**A CPU is stuck.** Two CPUs check the others every four seconds. One that has not run an urgent task
-for ten seconds is reported once, with what it was doing, and again when it reacts:
+**A CPU is stuck.** Two CPUs check the others every four seconds, and less often while all of them
+sleep. One that has not run an urgent task for ten seconds is reported once, with what it was doing, and
+again when it reacts:
 
 ```text
 cpu 2 has not reacted for 12004 ms, program 2, system call 2, locks made at kernel/src/userland.rs:879

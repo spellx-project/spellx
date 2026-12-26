@@ -18,6 +18,8 @@ use core::time::Duration;
 
 use framework::arch::timer_counter;
 use framework::cpu::{self, MAX_CPUS};
+#[cfg(not(feature = "selftest"))]
+use framework::log::Text;
 use framework::spin::{self, IrqSpinLock};
 #[cfg(feature = "selftest")]
 use framework::timer::duration_to_ticks;
@@ -151,7 +153,7 @@ fn check_others(own: usize) -> Duration {
 
     let others = || (0..cpu::count()).filter(|cpu| *cpu != own && cpu::is_online(*cpu));
     for report in others().filter_map(|cpu| check(cpu, LIMIT)) {
-        let mut line = Line::default();
+        let mut line = Text::<512>::new();
         let _ = fmt::Write::write_fmt(&mut line, format_args!("{report}\n"));
         if matches!(report.finding, Finding::Stuck(_)) {
             let _ = framework::pstore::write_error_record(line.as_bytes());
@@ -167,40 +169,6 @@ fn check_others(own: usize) -> Duration {
     } else {
         rounds.store(0, Ordering::Relaxed);
         INTERVAL
-    }
-}
-
-#[cfg(not(feature = "selftest"))]
-struct Line {
-    bytes: [u8; 512],
-    len: usize,
-}
-
-#[cfg(not(feature = "selftest"))]
-impl Default for Line {
-    fn default() -> Self {
-        Self {
-            bytes: [0; 512],
-            len: 0,
-        }
-    }
-}
-
-#[cfg(not(feature = "selftest"))]
-impl Line {
-    fn as_bytes(&self) -> &[u8] {
-        self.bytes.get(..self.len).unwrap_or(&[])
-    }
-}
-
-#[cfg(not(feature = "selftest"))]
-impl fmt::Write for Line {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        for (slot, byte) in self.bytes.iter_mut().skip(self.len).zip(text.bytes()) {
-            *slot = byte;
-            self.len += 1;
-        }
-        Ok(())
     }
 }
 

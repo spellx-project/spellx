@@ -2665,10 +2665,8 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
     };
     if number == SYSCALL_EXIT {
-        let code = args[0] as i64;
-        if !(0..=255).contains(&code) && code != EXIT_FAULT {
-            return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
-        }
+        // Whatever the number is, the program has asked to end.
+        let code = args[0] as i64 & 0xff;
         if let Some(scheduler) = cpu_scheduler(cpu) {
             let _ = scheduler.current.lock().take();
         }

@@ -44,6 +44,7 @@ fn main(arg: u64) -> ! {
         49 => run_limited_starter(),
         50 => run_crowds(),
         52 => run_sharers(),
+        LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
     }
@@ -67,6 +68,7 @@ const NESTED: u64 = 44;
 const ENDING_ITSELF: u64 = 45;
 const TAKER: u64 = 48;
 const LIMITED_STARTER: u64 = 49;
+const LARGE_EXIT_CODE: u64 = 53;
 /// With a number for the random calls in the higher bits.
 const CROWD_MEMBER: u64 = 51;
 
@@ -227,6 +229,8 @@ fn run_ender() -> ! {
     check(14, groups == Ok(abi::MAX_GROUP_DEPTH as i64 - 1));
     check(15, start_with(outer, Some(outer), ENDING_ITSELF).is_ok_and(ended));
     check(16, start(outer, 14) == Err(abi::ERR_CANCELED));
+    // Only the low 8 bits of an exit code count.
+    check(17, start(0, LARGE_EXIT_CODE).and_then(runtime::process_wait) == Ok(5));
     runtime::exit(code)
 }
 

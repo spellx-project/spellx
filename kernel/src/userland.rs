@@ -15,7 +15,7 @@ use framework::cpu::{self, MAX_CPUS};
 use framework::framebuffer::{DamageRect, Framebuffer};
 use framework::handles::{HandleTable, TableError};
 use framework::initramfs;
-use framework::mm::paging::{Mapping, PAGE_SIZE};
+use framework::mm::paging::{Mapping, PageTableError, PAGE_SIZE};
 use framework::mm::{FrameSpan, SharedBytes};
 use framework::share::{Clock, RunQueue, Share};
 use framework::slab::{Slab, SlabKey};
@@ -255,7 +255,7 @@ impl Handles {
     fn reserve(&mut self, count: usize) -> Result<(), i64> {
         let charge = &mut self.charge;
         self.table
-            .reserve(count, |bytes| charge.grow(bytes))
+            .reserve(count, |bytes| pay(charge, bytes))
             .map_err(|error| match error {
                 TableError::Full => ERR_NO_SPACE,
                 TableError::OutOfMemory => ERR_NO_MEMORY,
@@ -534,7 +534,7 @@ impl AddressSpaceInner {
     fn map(&mut self, va: usize, span: &FrameSpan, mapping: Mapping) -> Result<(), UserError> {
         let record = size_of::<MappedMemory>();
         let most = UserSpace::table_frames_for(span.len());
-        if !self.charge.grow(record + most * PAGE_SIZE) {
+        if !pay(&mut self.charge, record + most * PAGE_SIZE) {
             return Err(UserError::OutOfMemory);
         }
         let before = self.space.table_frames();
@@ -676,10 +676,8 @@ impl ProcessStateData {
         if self.ring_room >= MAX_RING_WAITING {
             return Err(ERR_NO_SPACE);
         }
-        if !self
-            .ring_charge
-            .grow(RING_ROOM * size_of::<(u64, RingPending)>())
-        {
+        let room = RING_ROOM * size_of::<(u64, RingPending)>();
+        if !pay(&mut self.ring_charge, room) {
             return Err(ERR_NO_MEMORY);
         }
         self.ring_room += RING_ROOM;
@@ -762,7 +760,24 @@ impl GroupObject {
     }
 }
 
+/// Takes memory of the kernel for a program, from the limits of its group.
+///
+/// Everything that a program can make the kernel keep comes through here. It is refused while
+/// half of the reserve is left, so that whatever is going on already, and whatever gives memory
+/// back, never finds an empty heap.
+fn pay(charge: &mut Charge, bytes: usize) -> bool {
+    memory_is_left() && charge.grow(bytes)
+}
+
+fn memory_is_left() -> bool {
+    use framework::mm::frame::{GLOBAL, KERNEL_RESERVE};
+    GLOBAL.stats().free >= KERNEL_RESERVE / 2
+}
+
 fn charge_group(group: Option<&GroupObject>, resource: Resource, amount: usize) -> Option<Charge> {
+    if resource == Resource::Memory && !memory_is_left() {
+        return None;
+    }
     Charge::new(group.map(|group| &group.budget), resource, amount)
 }
 
@@ -1922,7 +1937,7 @@ fn file_completion(process: &ProcessObject, outcome: Outcome) -> Result<Completi
             size,
             rights,
         } => {
-            if !charge.grow(object_cost::<MemoryObject>()) {
+            if !pay(&mut charge, object_cost::<MemoryObject>()) {
                 return Err(ERR_NO_MEMORY);
             }
             let object = MemoryObject::new(MemoryBacking::Frames(Arc::new(memory)), charge);
@@ -2767,26 +2782,6 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         enqueue_on_cpu(cpu, process_key, &process);
         return DispatchOutcome::Leave;
     }
-    // Each of these calls takes kernel memory that stays in use. Refusing them
-    // while half of the reserve is left keeps the calls that already run, and the
-    // ones that give memory back, away from an empty heap.
-    let grows = matches!(
-        number,
-        SYSCALL_CHANNEL_CREATE
-            | SYSCALL_CHANNEL_WRITE
-            | SYSCALL_MEMORY_CREATE
-            | SYSCALL_MEMORY_MAP
-            | SYSCALL_RING_ENTER
-            | SYSCALL_EVENT_CREATE
-            | SYSCALL_SPAWN
-            | SYSCALL_INITRAMFS_OPEN
-            | SYSCALL_PARTITION_OPEN
-            | SYSCALL_GROUP_CREATE
-    );
-    if grows && framework::mm::frame::GLOBAL.stats().free < framework::mm::frame::KERNEL_RESERVE / 2
-    {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
-    }
     match number {
         SYSCALL_CHANNEL_CREATE => syscall_channel_create(&process),
         SYSCALL_CHANNEL_WRITE => syscall_channel_write(&process, frame, args),
@@ -3057,8 +3052,10 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
         };
         if let Err(error) = inner.map(va, span, mapping) {
             let code = match error {
+                UserError::OutOfMemory | UserError::PageTable(PageTableError::OutOfMemory) => {
+                    ERR_NO_MEMORY
+                }
                 UserError::PageTable(_) => ERR_NO_SPACE,
-                UserError::OutOfMemory => ERR_NO_MEMORY,
                 _ => ERR_INVALID_ARGUMENT,
             };
             return DispatchOutcome::Return(SyscallReturn::error(code));
@@ -3857,13 +3854,15 @@ fn load_user_space(
     let program = charge_group(group, Resource::Programs, 1).ok_or(ERR_NO_SPACE)?;
     let mut charge = charge_group(group, Resource::Memory, 0).ok_or(ERR_NO_MEMORY)?;
     let loaded =
-        elf::load_image(image, |bytes| charge.grow(bytes)).map_err(|error| match error {
-            ElfError::OutOfMemory => ERR_NO_MEMORY,
-            ElfError::User(framework::user::UserError::OutOfMemory) => ERR_NO_MEMORY,
-            ElfError::User(framework::user::UserError::PageTable(_)) => ERR_NO_SPACE,
+        elf::load_image(image, |bytes| pay(&mut charge, bytes)).map_err(|error| match error {
+            ElfError::OutOfMemory
+            | ElfError::User(
+                UserError::OutOfMemory | UserError::PageTable(PageTableError::OutOfMemory),
+            ) => ERR_NO_MEMORY,
+            ElfError::User(UserError::PageTable(_)) => ERR_NO_SPACE,
             _ => ERR_INVALID_ARGUMENT,
         })?;
-    if !charge.grow(loaded.space.table_frames() * PAGE_SIZE) {
+    if !pay(&mut charge, loaded.space.table_frames() * PAGE_SIZE) {
         return Err(ERR_NO_MEMORY);
     }
     Ok((
@@ -3938,15 +3937,18 @@ fn create_process_in(
     let (process_key, process) = create_process_suspended(image, arg, group, pinned)?;
     let slot = process_key.slot;
     {
+        // Before the first one is in, because on an error all of them stay with the caller.
         let mut handles = process.handles.lock();
+        let mut added = handles.reserve(initial_handles.len());
         for entry in initial_handles {
-            if let Err(error) = handles.insert(entry) {
-                drop(handles);
-                cleanup_process_resources(slot);
-                let removed = PROCESSES.lock().remove(slot);
-                drop(removed);
-                return Err(error);
-            }
+            added = added.and_then(|()| handles.insert(entry).map(|_| ()));
+        }
+        drop(handles);
+        if let Err(error) = added {
+            cleanup_process_resources(slot);
+            let removed = PROCESSES.lock().remove(slot);
+            drop(removed);
+            return Err(error);
         }
     }
     Ok((process_key, process.pid))

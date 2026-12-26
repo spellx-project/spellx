@@ -58,11 +58,13 @@ case "$profile" in
         ;;
 esac
 
+# A build without the selftest would put a smaller archive into the usual place.
+initrd="$repo_root/target/qemu-selftest-$arch.cpio"
+export SPELLX_INITRAMFS_OUT="$initrd"
 cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" --package spellx-kernel \
     --target "$target" --bin spellx --features "$features,selftest" --profile "$profile"
 
 kernel="$repo_root/target/$target/$output/spellx"
-initrd="$repo_root/target/$target/$output/initramfs.cpio"
 log="$repo_root/target/qemu-selftest-$arch.log"
 mkdir -p "$repo_root/target"
 if [[ "$arch" == "aarch64" ]]; then

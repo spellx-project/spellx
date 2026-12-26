@@ -22,12 +22,14 @@ fi
 # shellcheck source=scripts/selftest-lib.sh
 source "$repo_root/scripts/selftest-lib.sh"
 
+# A build without the selftest would put a smaller archive into the usual place.
+initrd="$repo_root/target/qemu-a30s-topology.cpio"
+export SPELLX_INITRAMFS_OUT="$initrd"
 cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" \
     --package spellx-kernel --target aarch64-unknown-none --bin spellx \
     --features spellx-kernel/qemu-virt-aarch64-gic-v2,spellx-kernel/selftest,spellx-kernel/selftest-light-load
 
 kernel="$repo_root/target/aarch64-unknown-none/debug/spellx"
-initrd="$repo_root/target/aarch64-unknown-none/debug/initramfs.cpio"
 raw="$repo_root/target/qemu-a30s-topology.bin"
 dtb="$repo_root/target/qemu-a30s-topology.dtb"
 dts="$repo_root/target/qemu-a30s-topology.dts"

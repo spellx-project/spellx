@@ -14,6 +14,7 @@ compile_error!("framework supports only aarch64 and riscv64 on bare metal");
 extern crate alloc;
 
 pub mod arch;
+pub mod backtrace;
 pub mod boot;
 pub mod budget;
 pub mod console;

@@ -1,95 +1,52 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
-use core::fmt::{self, Write};
+use core::fmt::Write;
 
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
-use crate::arch;
+use crate::console::{self, Detail};
+use crate::log::Text;
 
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
-const PANIC_BUFFER_CAPACITY: usize = 2048;
+/// Holds the registers and the calls of the longest report.
+pub(crate) type Report = Text<4096>;
 
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
-struct PanicBuffer {
-    bytes: [u8; PANIC_BUFFER_CAPACITY],
-    len: usize,
-}
-
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
-impl PanicBuffer {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; PANIC_BUFFER_CAPACITY],
-            len: 0,
-        }
-    }
-
-    fn push_bytes(&mut self, input: &[u8]) {
-        let remaining = PANIC_BUFFER_CAPACITY.saturating_sub(self.len);
-        let take = input.len().min(remaining);
-        if take == 0 {
-            return;
-        }
-        let end = self.len.saturating_add(take);
-        if let (Some(target), Some(source)) = (self.bytes.get_mut(self.len..end), input.get(..take))
-        {
-            target.copy_from_slice(source);
-            self.len = end;
-        }
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        self.bytes.get(..self.len).unwrap_or(&[])
-    }
-}
-
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
-impl fmt::Write for PanicBuffer {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.push_bytes(text.as_bytes());
-        Ok(())
-    }
-}
-
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    crate::console::begin_panic();
-    let log_bytes = crate::log::global().as_bytes();
+    let mut report = Report::new();
+    let _ = writeln!(&mut report, "{info}");
+    stop(report, crate::backtrace::write)
+}
 
-    let mut panic_buffer = PanicBuffer::new();
-    let _ = writeln!(&mut panic_buffer, "{info}");
-    let panic_text = panic_buffer.as_bytes();
-
-    crate::console::write(panic_text);
-    crate::console::write(log_bytes);
-
-    let early = crate::console::early_log();
-    let record_log = if early.is_empty() { log_bytes } else { early };
-    if let Some(region) = crate::pstore::current_ramoops() {
-        let _ = region.write_panic_record(panic_text, record_log);
+/// Stops this CPU with a report on the console and in the memory that survives a restart.
+/// `write_calls` adds the calls that led here. What is already in the report goes out first,
+/// in case that fails.
+#[inline(always)]
+pub(crate) fn stop(mut report: Report, write_calls: impl FnOnce(&mut Report)) -> ! {
+    let detail = console::begin_report();
+    if detail == Detail::Nothing {
+        crate::arch::halt();
     }
+    let reason = report.as_bytes().len();
+    write_out(report.as_bytes(), 0);
+    if detail == Detail::Full {
+        write_calls(&mut report);
+        write_out(report.as_bytes(), reason);
+        console::write(crate::log::global().as_bytes());
+    }
+    crate::arch::halt()
+}
 
-    arch::halt()
+/// The record has room for one report, so it always holds all of it. The console gets the part
+/// after `written`.
+fn write_out(report: &[u8], written: usize) {
+    let early = console::early_log();
+    let log = if early.is_empty() {
+        crate::log::global().as_bytes()
+    } else {
+        early
+    };
+    let _ = crate::pstore::write_record(report, log);
+    let rest = report.get(written..).unwrap_or(&[]);
+    console::write(rest);
+    if !console::has_writer() {
+        crate::arch::write_early_console(rest);
+    }
 }

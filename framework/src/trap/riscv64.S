@@ -103,6 +103,8 @@ spellx_vectors:
     fsd f30, 528(sp)
     fsd f31, 536(sp)
 1:
+    // The backtrace finds the saved registers here.
+    mv s0, sp
     mv a0, sp
     call spellx_exception_entry
 

@@ -100,6 +100,8 @@ spellx_vectors:
     mrs x1, spsr_el1
     str x1, [sp, #264]
     save_simd
+    // The backtrace finds the saved registers here.
+    mov x29, sp
     mov x0, sp
     mov x1, #\kind
     bl spellx_exception_entry
@@ -132,6 +134,8 @@ spellx_vectors:
     mrs x0, spsr_el1
     str x0, [sp, #264]
     save_simd
+    // The backtrace finds the saved registers here.
+    mov x29, sp
     mov x0, sp
     mov x1, #\kind
     bl spellx_exception_entry

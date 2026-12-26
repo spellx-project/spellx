@@ -36,6 +36,10 @@ SECTIONS
     .rodata : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
         __rodata_start = .;
         *(.rodata .rodata.*)
+        /* scripts/kernel-linker.sh adds this file. */
+        __symbols_start = .;
+        KEEP(*.symbols(.data))
+        __symbols_end = .;
         __rodata_end = .;
     }
 

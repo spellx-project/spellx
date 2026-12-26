@@ -599,6 +599,47 @@ async fn measure_intervals(allowed_off: u32) -> framework::timer::TimerIntervals
     }
 }
 
+/// An interrupt has to find the function that it interrupted, and the one that called it.
+#[cfg(feature = "selftest")]
+#[inline(never)]
+fn calls_behind_an_interrupt() -> bool {
+    use framework::log::Text;
+    use framework::spin::IrqSpinLock;
+
+    static CALLS: IrqSpinLock<Option<Text<4096>>> = IrqSpinLock::new(None);
+
+    fn look(_: usize) -> Duration {
+        let mut text = Text::new();
+        framework::backtrace::write(&mut text);
+        *CALLS.lock() = Some(text);
+        Duration::MAX
+    }
+
+    framework::timer::watch(look);
+    let start = framework::arch::timer_counter();
+    let limit = framework::timer::Timer::frequency_hz();
+    let calls = loop {
+        if let Some(calls) = CALLS.lock().take() {
+            break calls;
+        }
+        if framework::arch::timer_counter().wrapping_sub(start) > limit {
+            return false;
+        }
+    };
+    let text = core::str::from_utf8(calls.as_bytes()).unwrap_or("");
+    let pass = text
+        .split_once("  interrupted:\n")
+        .is_some_and(|(handler, interrupted)| {
+            handler.contains(" spellx_exception_entry+0x")
+                && interrupted.contains(" spellx::calls_behind_an_interrupt+0x")
+                && interrupted.contains(" spellx::kmain+0x")
+        });
+    if !pass {
+        framework::console::write(calls.as_bytes());
+    }
+    pass
+}
+
 #[cfg(feature = "selftest")]
 async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     let sleep_ok = if timer_ready {
@@ -795,6 +836,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         kernel_tasks.program_us,
         kernel_tasks.pass
     ));
+    let calls_ok = calls_behind_an_interrupt();
+    print_args(format_args!(
+        "selftest: calls behind an interrupt pass={calls_ok}\n"
+    ));
     let (stuck_ms, stuck_ok) = stuck::selftest();
     print_args(format_args!(
         "selftest: stuck cpu found_ms={stuck_ms} pass={stuck_ok}\n"
@@ -928,6 +973,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && registers
         && kernel_tasks.pass
         && sleeps_ok
+        && calls_ok
         && stuck_ok
         && dma
         && latency.complete

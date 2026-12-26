@@ -12,6 +12,12 @@ use self::aarch64 as platform;
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 use self::riscv64 as platform;
 
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+pub(crate) use platform::frame_pointer;
+
 /// Suspends the core until an interrupt arrives.
 #[cfg(all(
     target_os = "none",

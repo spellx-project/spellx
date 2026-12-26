@@ -185,6 +185,8 @@ el1_entry:
 
     ldr x0, =__stack_top
     mov sp, x0
+    // The end of the list of stack frames.
+    mov x29, #0
     ldr x3, =spellx_entry
     mov x0, x19
     mov x1, x20

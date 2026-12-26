@@ -56,6 +56,8 @@ _start:
     ld t0, 0(t0)
     mv a0, s0
     mv a1, s1
+    // The end of the list of stack frames.
+    li s0, 0
     li a2, 1
     jr t0
 

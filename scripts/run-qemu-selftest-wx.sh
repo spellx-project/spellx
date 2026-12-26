@@ -82,4 +82,11 @@ if grep -qF "kernel text write did not fault" "$log"; then
     exit 1
 fi
 
+# The report names the function that wrote and the ones that called it.
+if ! grep -aA3 '^backtrace:' "$log" | grep ' framework::mm::kernel::selftest_write_text+0x' >/dev/null \
+    || ! grep -aA12 '^backtrace:' "$log" | grep ' spellx_entry+0x' >/dev/null; then
+    echo "error: the backtrace does not lead from the write to the entry of the kernel" >&2
+    exit 1
+fi
+
 echo "selftest-wx $arch passed"

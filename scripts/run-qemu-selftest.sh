@@ -145,6 +145,8 @@ for expected in \
     "selftest: user fault isolation pass=true" \
     "selftest: user registers pass=true" \
     "selftest: kernel tasks finished=" \
+    "selftest: calls behind an interrupt pass=true" \
+    "selftest: stuck cpu found_ms=" \
     "selftest: many sleeps polls=" \
     "selftest: lock order kinds=" \
     "selftest: dma cache maintenance pass=true" \

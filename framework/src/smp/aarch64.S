@@ -88,6 +88,7 @@ spellx_secondary_resume:
     tlbi vmalle1
     dsb ish
     isb
+    mov x29, #0
     bl spellx_secondary_main
 1:
     wfi

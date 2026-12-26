@@ -24,6 +24,7 @@ spellx_secondary_entry:
 .type spellx_secondary_resume, @function
 spellx_secondary_resume:
     csrw sscratch, tp
+    li s0, 0
     call spellx_secondary_main
 1:
     wfi

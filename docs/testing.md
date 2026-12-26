@@ -38,7 +38,7 @@ kernel, starts it, checks what it prints and returns an error if a line is missi
 | `run-qemu-aarch64.sh`, `run-qemu-riscv64.sh` | the kernel boots with four CPUs |
 | `run-qemu-aarch64-relocated.sh` | it boots at another address than the linked one |
 | `run-qemu-selftest.sh <arch>` | the tests inside the kernel, see below |
-| `run-qemu-selftest-wx.sh <arch>` | a write to kernel code is a reported fault |
+| `run-qemu-selftest-wx.sh <arch>` | a write to kernel code is a reported fault, with the calls that led to it |
 | `run-qemu-console.sh <arch>` | `/init` starts the console shell, and it reacts to keys |
 | `run-qemu-a30s-topology.sh` | the selftest and its disks with a GICv2, six small and two large CPUs |
 | `run-qemu-probe.sh` | the boot probe image and its restart |

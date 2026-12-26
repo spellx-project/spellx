@@ -6,3 +6,13 @@
 [build]
 rustc-wrapper = "scripts/rustc-wrapper.sh"
 dep-info-basedir = "."
+
+# The list of functions that the linker script adds and the frame pointers are for the
+# backtrace, see framework/src/backtrace.rs.
+[target.aarch64-unknown-none]
+linker = "scripts/kernel-linker.sh"
+rustflags = ["-C", "force-frame-pointers=yes"]
+
+[target.riscv64gc-unknown-none-elf]
+linker = "scripts/kernel-linker.sh"
+rustflags = ["-C", "force-frame-pointers=yes"]

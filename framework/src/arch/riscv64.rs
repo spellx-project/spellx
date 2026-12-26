@@ -125,6 +125,17 @@ pub fn timer_use_sbi() -> bool {
     !sstc_detected()
 }
 
+/// The frame of the function that this is inlined into.
+#[inline(always)]
+pub fn frame_pointer() -> usize {
+    let value: usize;
+    // SAFETY: reading s0 has no side effects.
+    unsafe {
+        asm!("mv {}, s0", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
 pub fn read_scause() -> u64 {
     let value: u64;
     // SAFETY: reading scause has no side effects.

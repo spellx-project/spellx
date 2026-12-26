@@ -195,11 +195,29 @@ floating-point registers as well: always on AArch64, where the compiler uses the
 the kernel too, and only for traps from user mode on RISC-V.
 
 A fault in a program ends that program and prints one line. A fault in the kernel, even
-inside a trap, stops the kernel after a report like this one and a register dump:
+inside a trap, stops the kernel after a report with the registers and the calls that led
+there. A panic prints the same calls:
 
 ```
-fault: data abort (permission) at 0xffff800040005000 pc=0xffff800040016b08 mode=EL1
+fault: data abort (translation) at 0x0000000000000010 pc=0xffff80004005ace4 mode=EL1
+backtrace:
+  0xffff80004005ace4 memcpy+0xd8
+  0xffff800040019490 spellx::userland::syscall_channel_read+0x38
+  0xffff800040011fb8 spellx::userland::dispatch_syscall+0x2d4
+  0xffff8000400146a4 spellx::userland::user_trap_handler+0x218
+  0xffff8000400521e8 spellx_exception_entry+0xd0
+  program at 0x00000000000119ec
 ```
+
+The calls come from the frame pointers on the stack, and the kernel only follows those that
+lead to a mapped stack. After an interrupt, the line `interrupted:` comes before the code that
+it interrupted. A function that the compiler has merged into its caller does not show. With
+the kernel file of the same build, `llvm-addr2line -fipCe <kernel> <address>` finds it and the
+line of the source.
+
+`scripts/kernel-linker.sh` links the kernel twice and gives the second result a list of all
+functions in the first one, about 70 KiB. A fault on the exception stack uses the rest of that
+stack, so that the calls before it stay intact. A fault during the report gets one line.
 
 Panics and kernel faults go to the console and to ramoops in the format of the
 Linux pstore, so another system can read them after a reset. The ramoops region

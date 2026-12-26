@@ -40,6 +40,10 @@ fn main() -> Result<(), io::Error> {
     println!("cargo:rerun-if-changed={}", linker_template.display());
     let linker_script = generate_linker_script(&linker_template, &out_dir, arch, kernel_phys_base)?;
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        repo_root.join("scripts").join("kernel-linker.sh").display()
+    );
 
     let dts_path = board_dir.join(&device_meta.devicetree);
     println!("cargo:rerun-if-changed={}", dts_path.display());

@@ -861,6 +861,16 @@ pub(crate) fn device_address(phys: usize) -> usize {
     }
 }
 
+/// Whether `address` can be on a stack: in memory that is mapped and has no registers of
+/// devices.
+pub(crate) fn is_stack(address: usize) -> bool {
+    if (symbol!(__kernel_start)..symbol!(__kernel_end)).contains(&address) {
+        // The first page tables map all of the image.
+        return !MMU_ACTIVE.load(Ordering::Acquire) || virtual_page_mapped(address);
+    }
+    address >= WINDOW_BASE && virtual_page_mapped(address)
+}
+
 pub fn virtual_page_mapped(address: usize) -> bool {
     if !MMU_ACTIVE.load(Ordering::Acquire) {
         return false;

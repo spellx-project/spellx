@@ -213,6 +213,17 @@ pub fn read_esr_el1() -> u64 {
     value
 }
 
+/// The frame of the function that this is inlined into.
+#[inline(always)]
+pub fn frame_pointer() -> usize {
+    let value: usize;
+    // SAFETY: reading x29 has no side effects.
+    unsafe {
+        asm!("mov {}, x29", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
 pub fn read_far_el1() -> u64 {
     let value: u64;
     // SAFETY: FAR_EL1 is a readable fault address register.

@@ -2,6 +2,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::cpu::MAX_CPUS;
 use crate::log::AppendLog;
 use crate::spin::SpinLock;
 
@@ -14,6 +15,8 @@ static EARLY_LOG: AppendLog<EARLY_CAPACITY> = AppendLog::new();
 
 static WRITER: AtomicUsize = AtomicUsize::new(0);
 static PANIC_MODE: AtomicBool = AtomicBool::new(false);
+/// How often each CPU has started to report why it stops.
+static REPORTS: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 static WRITE_LOCK: SpinLock<()> = SpinLock::new(());
 
 pub fn set_writer(writer: fn(&[u8])) {
@@ -22,6 +25,29 @@ pub fn set_writer(writer: fn(&[u8])) {
 
 pub fn begin_panic() {
     PANIC_MODE.store(true, Ordering::Release);
+}
+
+/// How much to say about a panic or a fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    Full,
+    /// Making the report has failed. The reason for that is all that can be said.
+    OneLine,
+    /// Even that has failed.
+    Nothing,
+}
+
+/// Starts the report of why this CPU stops.
+pub fn begin_report() -> Detail {
+    begin_panic();
+    let earlier = REPORTS
+        .get(crate::cpu::current_id())
+        .map_or(0, |reports| reports.fetch_add(1, Ordering::Relaxed));
+    match earlier {
+        0 => Detail::Full,
+        1 => Detail::OneLine,
+        _ => Detail::Nothing,
+    }
 }
 
 pub fn in_panic() -> bool {

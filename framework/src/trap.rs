@@ -6,12 +6,12 @@
 
 use core::fmt::{self, Write};
 
+use crate::log::Text;
+
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 use crate::arch::aarch64;
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 use crate::arch::riscv64;
-
-const FAULT_BUFFER_CAPACITY: usize = 2048;
 
 /// The registers a trap saves. The entry and return code in `trap/aarch64.S` and
 /// `user/aarch64.S` use these offsets.
@@ -140,6 +140,17 @@ impl TrapFrame {
 
     pub fn sp(&self) -> usize {
         self.sp
+    }
+
+    pub(crate) fn frame_pointer(&self) -> usize {
+        let index = if cfg!(target_arch = "aarch64") { 29 } else { 8 };
+        self.regs.get(index).copied().unwrap_or(0)
+    }
+
+    /// Where the last call returns to, if the function has not overwritten it.
+    pub(crate) fn return_address(&self) -> usize {
+        let index = if cfg!(target_arch = "aarch64") { 30 } else { 1 };
+        self.regs.get(index).copied().unwrap_or(0)
     }
 
     pub fn advance_pc(&mut self, bytes: usize) {
@@ -283,44 +294,7 @@ fn dispatch_user_trap(frame: &mut TrapFrame, event: UserEvent) {
     }
 }
 
-struct FaultBuffer {
-    bytes: [u8; FAULT_BUFFER_CAPACITY],
-    len: usize,
-}
-
-impl FaultBuffer {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; FAULT_BUFFER_CAPACITY],
-            len: 0,
-        }
-    }
-
-    fn push_bytes(&mut self, input: &[u8]) {
-        let remaining = FAULT_BUFFER_CAPACITY.saturating_sub(self.len);
-        let take = input.len().min(remaining);
-        if take == 0 {
-            return;
-        }
-        let end = self.len.saturating_add(take);
-        if let (Some(target), Some(source)) = (self.bytes.get_mut(self.len..end), input.get(..take))
-        {
-            target.copy_from_slice(source);
-            self.len = end;
-        }
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        self.bytes.get(..self.len).unwrap_or(&[])
-    }
-}
-
-impl fmt::Write for FaultBuffer {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.push_bytes(text.as_bytes());
-        Ok(())
-    }
-}
+type FaultBuffer = Text<4096>;
 
 /// Installs the trap vectors on the current CPU, which must be bound to its
 /// per-CPU record.
@@ -388,7 +362,7 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame, kind: usize) {
     } else {
         report_sync_aarch64(&mut report, frame);
     }
-    finish_fault(&report);
+    crate::panic::stop(report, |report| crate::backtrace::write_trap(report, frame));
 }
 
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
@@ -431,7 +405,7 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
     }
     let mut report = FaultBuffer::new();
     report_riscv(&mut report, frame, scause, riscv64::read_stval());
-    finish_fault(&report);
+    crate::panic::stop(report, |report| crate::backtrace::write_trap(report, frame));
 }
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
@@ -526,19 +500,6 @@ fn write_riscv_user_fault(report: &mut FaultBuffer, code: u64, stval: u64, pc: u
         report,
         "user fault: {name} at 0x{stval:016x} pc=0x{pc:016x} mode=U"
     );
-}
-
-fn finish_fault(report: &FaultBuffer) {
-    crate::console::begin_panic();
-    let bytes = report.as_bytes();
-    // The complete report, including the register dump, is persisted before
-    // it is written to the console as well.
-    let _ = crate::pstore::write_error_record(bytes);
-    crate::console::write(bytes);
-    if !crate::console::has_writer() {
-        crate::arch::write_early_console(bytes);
-    }
-    crate::arch::halt();
 }
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]

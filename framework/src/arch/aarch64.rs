@@ -529,3 +529,65 @@ pub fn read_spsel() -> u64 {
     }
     value
 }
+
+/// Whether this CPU has the instructions for SHA-256.
+pub fn has_sha256() -> bool {
+    let value: u64;
+    // SAFETY: ID_AA64ISAR0_EL1 is a read-only feature register.
+    unsafe {
+        asm!("mrs {}, id_aa64isar0_el1", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    (value >> 12) & 0xf != 0
+}
+
+/// Adds blocks to the state of SHA-256.
+///
+/// # Safety
+///
+/// The CPU has the instructions, see `has_sha256`.
+#[target_feature(enable = "sha2")]
+pub unsafe fn sha256_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    use core::arch::aarch64::{
+        vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+        vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+    };
+
+    let (constants, _) = crate::sha256::ROUNDS.as_chunks::<4>();
+    let (halves, _) = state.as_chunks_mut::<4>();
+    let [first, second] = halves else { return };
+    // SAFETY: both halves have 16 bytes, and the instruction needs no alignment.
+    let (mut abcd, mut efgh) = unsafe { (vld1q_u32(first.as_ptr()), vld1q_u32(second.as_ptr())) };
+    for block in blocks {
+        // The words are big-endian.
+        let load = |at: usize| {
+            // SAFETY: `at` is at most 48, and the block has 64 bytes.
+            let bytes = unsafe { vld1q_u8(block.as_ptr().add(at)) };
+            vreinterpretq_u32_u8(vrev32q_u8(bytes))
+        };
+        let mut words = [load(0), load(16), load(32), load(48)];
+        let (abcd_before, efgh_before) = (abcd, efgh);
+        for (round, constant) in constants.iter().enumerate() {
+            // SAFETY: four words of a constant table.
+            let constant = unsafe { vld1q_u32(constant.as_ptr()) };
+            let sum = vaddq_u32(words[0], constant);
+            let [a, b, c, d] = words;
+            // The last four steps use what is there and need no words after it.
+            let next = if round < 12 {
+                vsha256su1q_u32(vsha256su0q_u32(a, b), c, d)
+            } else {
+                a
+            };
+            words = [b, c, d, next];
+            let before = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, sum);
+            efgh = vsha256h2q_u32(efgh, before, sum);
+        }
+        abcd = vaddq_u32(abcd, abcd_before);
+        efgh = vaddq_u32(efgh, efgh_before);
+    }
+    // SAFETY: both halves have 16 bytes.
+    unsafe {
+        vst1q_u32(first.as_mut_ptr(), abcd);
+        vst1q_u32(second.as_mut_ptr(), efgh);
+    }
+}

@@ -43,6 +43,7 @@ pub mod psci;
 pub mod pstore;
 pub mod resources;
 pub mod sbi;
+pub mod sha256;
 pub mod share;
 pub mod slab;
 mod sleep_queue;

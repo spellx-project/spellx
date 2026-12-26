@@ -2,4 +2,9 @@
 
 # Chips
 
-This directory holds drivers and support code shared by every board with a given SoC, such as clock and interrupt controllers that several devices depend on. Support that is specific to a device or a class of device belongs in `drivers/` and `class/`, and board descriptions belong in `devices/`.
+What boards with the same chip have in common: facts with their sources, and later drivers for clocks and
+other parts that exist only on that chip.
+
+- [Exynos 7904](exynos7904/README.md)
+
+A board is described in `devices/`, and a driver for a part that several chips have belongs in `drivers/`.

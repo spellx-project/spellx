@@ -46,6 +46,7 @@ mod tasks;
 mod transfers;
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 mod userland;
+mod workers;
 
 #[cfg(all(
     feature = "galaxy-a30s",

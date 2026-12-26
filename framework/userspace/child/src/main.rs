@@ -420,16 +420,16 @@ fn check_shares(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
         let program = start_with(group, Some(image), *ENDLESS.start())?;
         runtime::handle_close(program)?;
     }
-    // They have to find a CPU first.
+    // All of them have to run first.
     runtime::sleep_until(runtime::clock_read() + 100_000_000, 0)?;
     let before = [used(large)?, used(small)?];
     runtime::sleep_until(runtime::clock_read() + 300_000_000, 0)?;
     let ran = [used(large)? - before[0], used(small)? - before[1]];
     check(6, ran[1] > 0);
-    // How the programs lie on the CPUs moves this around the real ratio. The tests of `share`
-    // in the framework check it on one CPU.
+    // A share counts on each CPU by itself. The kernel keeps the programs where they are for
+    // this test, but two fast CPUs can still have only programs of the first group.
     let tenths = (ran[0] * 10 / ran[1].max(1)).min(100);
-    check(101 + tenths as i64, (15..=90).contains(&tenths));
+    check(101 + tenths as i64, (20..=65).contains(&tenths));
     runtime::kill(large)?;
     runtime::kill(small)?;
     Ok(())

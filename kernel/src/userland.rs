@@ -2590,7 +2590,7 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         state.state = ProcessState::Runnable;
         state.last_cpu = cpu;
         state.queued_on = None;
-        if full_slice {
+        if full_slice && !stays_on_its_cpu() {
             state.full_slices = state.full_slices.saturating_add(1);
             let promotion = (!state.promoted
                 && state.full_slices >= policy::PROMOTE_AFTER_FULL_SLICES)
@@ -2613,6 +2613,17 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
     }
     enqueue_on_cpu(target, key, &process);
 }
+
+/// Whether programs keep their CPUs because a test compares what they get on each.
+fn stays_on_its_cpu() -> bool {
+    #[cfg(feature = "selftest")]
+    return KEEP_CPUS.load(Ordering::Relaxed);
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
+#[cfg(feature = "selftest")]
+static KEEP_CPUS: AtomicBool = AtomicBool::new(false);
 
 /// Counts the time since `process` got this CPU, once.
 fn count_time(cpu: usize, process: &ProcessObject) {
@@ -5481,7 +5492,10 @@ pub fn run_nesting_scenario(child_image: &'static [u8]) -> (i64, bool) {
 /// A program that gives groups different shares of the CPUs and compares what they get.
 #[cfg(feature = "selftest")]
 pub fn run_shares_scenario(child_image: &'static [u8]) -> (i64, bool) {
-    run_with_image(child_image, 52)
+    KEEP_CPUS.store(true, Ordering::Relaxed);
+    let result = run_with_image(child_image, 52);
+    KEEP_CPUS.store(false, Ordering::Relaxed);
+    result
 }
 
 /// A program that limits groups and starts others in them that want more.

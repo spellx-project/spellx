@@ -7,6 +7,7 @@
 use alloc::vec::Vec;
 
 use super::{u16_at, u64_at, Erofs, FsError, Kind, Node, MAX_NAME};
+use crate::Source;
 
 const ENTRY_SIZE: usize = 12;
 const ENTRY_NAME: usize = 8;
@@ -71,7 +72,11 @@ impl<'a> Block<'a> {
 }
 
 /// Reads one block of a directory. Returns `None` behind its end.
-async fn load(image: &Erofs, directory: &Node, block: u64) -> Result<Option<Vec<u8>>, FsError> {
+async fn load(
+    image: &Erofs<impl Source>,
+    directory: &Node,
+    block: u64,
+) -> Result<Option<Vec<u8>>, FsError> {
     if directory.kind != Kind::Directory {
         return Err(FsError::NotDirectory);
     }
@@ -91,7 +96,7 @@ async fn load(image: &Erofs, directory: &Node, block: u64) -> Result<Option<Vec<
 }
 
 pub(super) async fn entries(
-    image: &Erofs,
+    image: &Erofs<impl Source>,
     directory: &Node,
     block: u64,
 ) -> Result<Option<Vec<Entry>>, FsError> {
@@ -116,7 +121,11 @@ pub(super) async fn entries(
 
 /// Finds the block whose first name is the last one that is not behind `name`, and then
 /// looks there.
-pub(super) async fn lookup(image: &Erofs, directory: &Node, name: &[u8]) -> Result<u64, FsError> {
+pub(super) async fn lookup(
+    image: &Erofs<impl Source>,
+    directory: &Node,
+    name: &[u8],
+) -> Result<u64, FsError> {
     let mut low = 0;
     let mut high = directory.size.div_ceil(image.block_size());
     let mut candidate = None;

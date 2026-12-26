@@ -17,6 +17,7 @@
 use alloc::vec::Vec;
 
 use super::{u16_at, u32_at, Erofs, FsError};
+use crate::Source;
 
 const HEADER_SIZE: u64 = 8;
 /// The large entries follow behind a gap of this size.
@@ -95,7 +96,7 @@ pub(super) struct Cache {
 impl Cache {
     async fn get(
         &mut self,
-        image: &Erofs,
+        image: &Erofs<impl Source>,
         position: u64,
         output: &mut [u8],
     ) -> Result<(), FsError> {
@@ -126,7 +127,11 @@ impl Cache {
 
 impl Clusters {
     /// Reads the header behind a node, whose data ends at `end`.
-    pub(super) async fn read(image: &Erofs, end: u64, packed: bool) -> Result<Self, FsError> {
+    pub(super) async fn read(
+        image: &Erofs<impl Source>,
+        end: u64,
+        packed: bool,
+    ) -> Result<Self, FsError> {
         let header = end.checked_next_multiple_of(8).ok_or(FsError::Corrupt)?;
         let mut raw = [0u8; HEADER_SIZE as usize];
         image.read_image(header, &mut raw).await?;
@@ -156,7 +161,7 @@ impl Clusters {
     /// Finds the extent that holds the byte at `offset` of a file with `size` bytes.
     pub(super) async fn extent(
         &self,
-        image: &Erofs,
+        image: &Erofs<impl Source>,
         cache: &mut Cache,
         size: u64,
         offset: u64,
@@ -270,7 +275,7 @@ impl Clusters {
 
     async fn cluster(
         &self,
-        image: &Erofs,
+        image: &Erofs<impl Source>,
         cache: &mut Cache,
         count: u64,
         index: u64,
@@ -294,7 +299,7 @@ impl Clusters {
 
     async fn large_cluster(
         &self,
-        image: &Erofs,
+        image: &Erofs<impl Source>,
         cache: &mut Cache,
         index: u64,
     ) -> Result<Cluster, FsError> {
@@ -323,7 +328,7 @@ impl Clusters {
     /// entries fill the space before and behind them.
     async fn packed_cluster(
         &self,
-        image: &Erofs,
+        image: &Erofs<impl Source>,
         cache: &mut Cache,
         count: u64,
         index: u64,

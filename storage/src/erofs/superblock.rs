@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use super::{u16_at, u32_at, u64_at, FsError};
 use crate::crc32::{Crc32, CASTAGNOLI};
-use crate::Range;
+use crate::Source;
 
 /// The first kilobyte belongs to boot code.
 const POSITION: usize = 1024;
@@ -41,21 +41,21 @@ pub(super) struct Superblock {
 }
 
 impl Superblock {
-    pub(super) async fn read(range: &Range) -> Result<Self, FsError> {
+    pub(super) async fn read(source: &impl Source) -> Result<Self, FsError> {
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(POSITION + SIZE)
             .map_err(|_| FsError::OutOfMemory)?;
         bytes.resize(POSITION + SIZE, 0);
-        if range.len() < bytes.len() as u64 {
+        if source.size() < bytes.len() as u64 {
             return Err(FsError::WrongFormat);
         }
-        range.read_bytes(0, &mut bytes).await?;
+        source.read_bytes(0, &mut bytes).await?;
         let raw = bytes.get(POSITION..).ok_or(FsError::Corrupt)?;
         if u32_at(raw, 0) != Some(MAGIC) {
             return Err(FsError::WrongFormat);
         }
-        let parsed = Self::parse(raw, range.len())?;
+        let parsed = Self::parse(raw, source.size())?;
         if u32_at(raw, 8).ok_or(FsError::Corrupt)? & COMPAT_CHECKSUM != 0 {
             let expected = u32_at(raw, 4).ok_or(FsError::Corrupt)?;
             // The checksum covers the rest of the first block. With small blocks, this is
@@ -71,7 +71,7 @@ impl Superblock {
                 .try_reserve_exact(covered)
                 .map_err(|_| FsError::OutOfMemory)?;
             bytes.resize(covered, 0);
-            range.read_bytes(POSITION as u64, &mut bytes).await?;
+            source.read_bytes(POSITION as u64, &mut bytes).await?;
             if checksum(&bytes) != Some(expected) {
                 return Err(FsError::Corrupt);
             }
@@ -79,12 +79,12 @@ impl Superblock {
         Ok(parsed)
     }
 
-    fn parse(raw: &[u8], range_len: u64) -> Result<Self, FsError> {
-        Self::fields(raw, range_len).ok_or(FsError::Corrupt)?
+    fn parse(raw: &[u8], size: u64) -> Result<Self, FsError> {
+        Self::fields(raw, size).ok_or(FsError::Corrupt)?
     }
 
     /// `None` means that a field is missing or impossible.
-    fn fields(raw: &[u8], range_len: u64) -> Option<Result<Self, FsError>> {
+    fn fields(raw: &[u8], size: u64) -> Option<Result<Self, FsError>> {
         let [block_bits, ..] = raw.get(12..)? else {
             return None;
         };
@@ -101,7 +101,7 @@ impl Superblock {
         let block_size = 1u64 << block_bits;
         let len = u64::from(u32_at(raw, 36)?).checked_mul(block_size)?;
         let nodes = u64::from(u32_at(raw, 40)?).checked_mul(block_size)?;
-        if len > range_len || nodes >= len {
+        if len > size || nodes >= len {
             return None;
         }
         // The total number of nodes is not needed, but an image without any is wrong.

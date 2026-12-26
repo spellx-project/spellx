@@ -6,6 +6,8 @@ use block::{BlockError, Disk};
 use framework::mm::FrameSpan;
 use framework::DmaBuffer;
 
+use crate::Source;
+
 /// Consecutive blocks of a disk, for example a partition.
 ///
 /// Whoever has a range can reach its blocks and nothing else. A smaller range or one
@@ -88,40 +90,6 @@ impl Range {
     ) -> Result<DmaBuffer, BlockError> {
         let start = self.position(start, blocks)?;
         self.disk.read(start, blocks, buffer).await
-    }
-
-    /// Fills `output` from any position. This copies, so large amounts are faster with
-    /// `read`.
-    pub async fn read_bytes(&self, position: u64, output: &mut [u8]) -> Result<(), BlockError> {
-        let block_size = u64::from(self.block_size());
-        let mut done = 0;
-        let mut buffer = None;
-        while let Some(rest) = output.get_mut(done..).filter(|rest| !rest.is_empty()) {
-            let at = position
-                .checked_add(done as u64)
-                .ok_or(BlockError::OutOfRange)?;
-            let skip = (at % block_size) as usize;
-            let needed = (skip as u64 + rest.len() as u64).div_ceil(block_size);
-            let blocks = needed.min(u64::from(self.max_request_blocks())) as u32;
-            let current = match buffer.take() {
-                Some(buffer) => buffer,
-                // The first request is the largest one.
-                None => self.buffer(blocks)?,
-            };
-            let current = self.read(at / block_size, blocks, current).await?;
-            let filled = blocks as usize * block_size as usize;
-            let source = current
-                .as_slice()
-                .get(skip..filled)
-                .ok_or(BlockError::BufferTooSmall)?;
-            let count = source.len().min(rest.len());
-            if let (Some(target), Some(source)) = (rest.get_mut(..count), source.get(..count)) {
-                target.copy_from_slice(source);
-            }
-            done += count;
-            buffer = Some(current);
-        }
-        Ok(())
     }
 
     pub async fn write(
@@ -221,5 +189,44 @@ impl Range {
             .filter(|end| *end <= self.blocks)
             .and_then(|_| self.first.checked_add(start))
             .ok_or(BlockError::OutOfRange)
+    }
+}
+
+impl Source for Range {
+    fn size(&self) -> u64 {
+        self.len()
+    }
+
+    /// This copies, so large amounts are faster with `read`.
+    async fn read_bytes(&self, position: u64, output: &mut [u8]) -> Result<(), BlockError> {
+        let block_size = u64::from(self.block_size());
+        let mut done = 0;
+        let mut buffer = None;
+        while let Some(rest) = output.get_mut(done..).filter(|rest| !rest.is_empty()) {
+            let at = position
+                .checked_add(done as u64)
+                .ok_or(BlockError::OutOfRange)?;
+            let skip = (at % block_size) as usize;
+            let needed = (skip as u64 + rest.len() as u64).div_ceil(block_size);
+            let blocks = needed.min(u64::from(self.max_request_blocks())) as u32;
+            let current = match buffer.take() {
+                Some(buffer) => buffer,
+                // The first request is the largest one.
+                None => self.buffer(blocks)?,
+            };
+            let current = self.read(at / block_size, blocks, current).await?;
+            let filled = blocks as usize * block_size as usize;
+            let source = current
+                .as_slice()
+                .get(skip..filled)
+                .ok_or(BlockError::BufferTooSmall)?;
+            let count = source.len().min(rest.len());
+            if let (Some(target), Some(source)) = (rest.get_mut(..count), source.get(..count)) {
+                target.copy_from_slice(source);
+            }
+            done += count;
+            buffer = Some(current);
+        }
+        Ok(())
     }
 }

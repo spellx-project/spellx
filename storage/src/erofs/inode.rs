@@ -2,6 +2,7 @@
 
 use super::clusters::Clusters;
 use super::{u16_at, u32_at, u64_at, Erofs, FsError};
+use crate::Source;
 
 /// Nodes are numbered by their position in units of this size.
 const SLOT: u64 = 32;
@@ -78,7 +79,7 @@ pub struct Node {
 }
 
 impl Node {
-    pub(super) async fn read(image: &Erofs, number: u64) -> Result<Self, FsError> {
+    pub(super) async fn read(image: &Erofs<impl Source>, number: u64) -> Result<Self, FsError> {
         let position = number
             .checked_mul(SLOT)
             .and_then(|offset| image.superblock.nodes.checked_add(offset))
@@ -106,7 +107,7 @@ impl Node {
 
     /// `None` means that a field is impossible.
     fn parse(
-        image: &Erofs,
+        image: &Erofs<impl Source>,
         number: u64,
         position: u64,
         raw: &[u8],

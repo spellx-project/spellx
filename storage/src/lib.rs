@@ -16,4 +16,22 @@ pub mod gpt;
 pub mod lz4;
 mod range;
 
+use core::future::Future;
+
+use block::BlockError;
+
 pub use range::Range;
+
+/// What a file system that only reads is on: a range, or one whose contents are checked.
+/// A copy costs little.
+pub trait Source: Clone + Send + Sync {
+    /// The size in bytes.
+    fn size(&self) -> u64;
+
+    /// Fills `output` from any position.
+    fn read_bytes(
+        &self,
+        position: u64,
+        output: &mut [u8],
+    ) -> impl Future<Output = Result<(), BlockError>> + Send;
+}

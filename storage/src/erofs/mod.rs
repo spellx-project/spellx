@@ -16,7 +16,7 @@ use core::fmt;
 
 use block::BlockError;
 
-use crate::{lz4, Range};
+use crate::{lz4, Range, Source};
 use clusters::Cache;
 pub use directory::Entry;
 use inode::Layout;
@@ -67,11 +67,11 @@ impl From<BlockError> for FsError {
 
 /// Where a piece of a file is.
 struct Extent {
-    source: Source,
+    place: Place,
     len: u64,
 }
 
-enum Source {
+enum Place {
     /// Reads as zeros.
     Hole,
     Stored(u64),
@@ -85,15 +85,15 @@ enum Source {
 
 /// An image that has passed its checks. A copy costs little.
 #[derive(Clone)]
-pub struct Erofs {
-    range: Range,
+pub struct Erofs<S = Range> {
+    source: S,
     superblock: Superblock,
 }
 
-impl Erofs {
-    pub async fn open(range: Range) -> Result<Self, FsError> {
-        let superblock = Superblock::read(&range).await?;
-        Ok(Self { range, superblock })
+impl<S: Source> Erofs<S> {
+    pub async fn open(source: S) -> Result<Self, FsError> {
+        let superblock = Superblock::read(&source).await?;
+        Ok(Self { source, superblock })
     }
 
     pub async fn root(&self) -> Result<Node, FsError> {
@@ -160,10 +160,10 @@ impl Erofs {
                 .get_mut(..count)
                 .filter(|part| !part.is_empty())
                 .ok_or(FsError::Corrupt)?;
-            match extent.source {
-                Source::Hole => part.fill(0),
-                Source::Stored(position) => self.read_image(position, part).await?,
-                Source::Compressed {
+            match extent.place {
+                Place::Hole => part.fill(0),
+                Place::Stored(position) => self.read_image(position, part).await?,
+                Place::Compressed {
                     position,
                     stored_len,
                     skip,
@@ -200,7 +200,7 @@ impl Erofs {
         let at = |start: u64| start.checked_add(offset).ok_or(FsError::Corrupt);
         match node.layout {
             Layout::Plain { start } => Ok(Extent {
-                source: Source::Stored(at(self.block(start)?)?),
+                place: Place::Stored(at(self.block(start)?)?),
                 len: rest,
             }),
             Layout::Inline { start, tail } => {
@@ -208,12 +208,12 @@ impl Erofs {
                 let full = node.size - node.size % self.block_size();
                 if offset < full {
                     Ok(Extent {
-                        source: Source::Stored(at(self.block(start)?)?),
+                        place: Place::Stored(at(self.block(start)?)?),
                         len: full - offset,
                     })
                 } else {
                     Ok(Extent {
-                        source: Source::Stored(
+                        place: Place::Stored(
                             tail.checked_add(offset - full).ok_or(FsError::Corrupt)?,
                         ),
                         len: rest,
@@ -228,13 +228,13 @@ impl Erofs {
                 let within = offset & ((1 << chunk_bits) - 1);
                 let start = self.chunk(table, offset >> chunk_bits, indexed).await?;
                 Ok(Extent {
-                    source: match start {
-                        Some(start) => Source::Stored(
+                    place: match start {
+                        Some(start) => Place::Stored(
                             self.block(start)?
                                 .checked_add(within)
                                 .ok_or(FsError::Corrupt)?,
                         ),
-                        None => Source::Hole,
+                        None => Place::Hole,
                     },
                     len: ((1 << chunk_bits) - within).min(rest),
                 })
@@ -243,14 +243,14 @@ impl Erofs {
                 let extent = clusters.extent(self, cache, node.size, offset).await?;
                 let skip = offset - extent.start;
                 Ok(Extent {
-                    source: if extent.compressed {
-                        Source::Compressed {
+                    place: if extent.compressed {
+                        Place::Compressed {
                             position: extent.position,
                             stored_len: extent.stored_len,
                             skip,
                         }
                     } else {
-                        Source::Stored(extent.position.checked_add(skip).ok_or(FsError::Corrupt)?)
+                        Place::Stored(extent.position.checked_add(skip).ok_or(FsError::Corrupt)?)
                     },
                     len: extent.end.checked_sub(offset).ok_or(FsError::Corrupt)?,
                 })
@@ -325,7 +325,7 @@ impl Erofs {
             .checked_add(output.len() as u64)
             .filter(|end| *end <= self.superblock.len)
             .ok_or(FsError::Corrupt)?;
-        Ok(self.range.read_bytes(position, output).await?)
+        Ok(self.source.read_bytes(position, output).await?)
     }
 }
 

@@ -45,14 +45,14 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 
 | Right | Lets the program |
 |---|---|
-| READ | receive messages, read memory, a file, a partition or how much a group uses |
+| READ | receive messages, read memory, a file, a directory, a partition or how much a group uses |
 | WRITE | send messages, write memory or a partition, use a ring, start programs in a group |
 | DUPLICATE | make another handle |
 | TRANSFER | pass the handle on |
 | MAP | map memory |
 | WAIT | wait for an event or for the end of a process |
 | SIGNAL | signal an event |
-| EXECUTE | start a program from this memory |
+| EXECUTE | start a program from this memory, this file or something in this directory or partition |
 | KILL | end a process or a group, and limit a group |
 
 ## Objects
@@ -65,12 +65,14 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 | Event | a counter to wake somebody up | `event_create` | WAIT, SIGNAL, DUPLICATE, TRANSFER |
 | Memory | memory that programs can share | `memory_create`, `initramfs_open` | READ, WRITE, DUPLICATE, TRANSFER, MAP, EXECUTE |
 | Initramfs | the files that the bootloader has loaded | the kernel, for `init` | READ, DUPLICATE, TRANSFER |
-| Disks | all partitions | the kernel, for `init` | READ, WRITE, DUPLICATE, TRANSFER |
-| Block | one partition | `partition_open` | READ, WRITE, DUPLICATE, TRANSFER |
+| Disks | all partitions | the kernel, for `init` | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE |
+| Block | one partition | `partition_open` | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE |
+| Node | a file or a directory | a [ring](rings.md#files-and-directories) | READ, DUPLICATE, TRANSFER, EXECUTE |
 
 A new object comes with all rights that are possible for it, with these exceptions: memory from
-`memory_create` has no EXECUTE, memory from `initramfs_open` has only READ and EXECUTE, and a
-partition has the rights of the handle for all disks, without WRITE if the disk is read-only.
+`memory_create` has no EXECUTE, memory from `initramfs_open` has only READ and EXECUTE, a partition
+has the rights of the handle for all disks, without WRITE if the disk is read-only, and for a file or
+a directory the program says which rights it wants, up to those of the handle that it comes from.
 
 ### Channels
 
@@ -122,6 +124,18 @@ A handle for all disks opens single partitions with `partition_open`. A service 
 gets the handle for its own partition and cannot touch the others. Data moves straight between the
 disk and a memory object, through a [ring](rings.md).
 
+### Files and directories
+
+Whoever has a partition with a file system can open its root directory, and from a directory the files
+and directories below. A path starts at a handle and only goes down, so a program that was given the
+directory `applications/editor` cannot even name anything outside of it. There is no mounting:
+to show a program some files, give it a handle for their directory.
+
+To start a program from a file, let the kernel load the file into a memory object and give this to
+`spawn`. This takes EXECUTE at every step, from the partition to the file, so a program can be allowed to
+read files and still not to start any of them. [Rings](rings.md#files-and-directories) describes the
+operations.
+
 ## Waiting
 
 `channel_read`, `event_wait`, `process_wait` and `sleep_until` each wait for one thing. A program
@@ -156,7 +170,7 @@ The kernel starts `/init` from the initramfs and gives it these handles:
 | 1 | initramfs | READ | `initramfs_open` |
 | 2 | display | READ, WRITE, DUPLICATE, TRANSFER | the messages of `idl/display.idl` |
 | 3 | keys | READ, DUPLICATE, TRANSFER | the messages of `idl/input.idl` |
-| 4 | all disks | READ, WRITE, DUPLICATE, TRANSFER | `partition_open` |
+| 4 | all disks | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE | `partition_open` |
 
 The log, the display and the keys are channels with the kernel at the other end. The log takes no
 handles. It holds up to 8 KiB that the kernel has not printed yet, and after that a write fails with

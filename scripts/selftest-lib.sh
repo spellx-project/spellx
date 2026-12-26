@@ -29,11 +29,14 @@ make_disks() {
     truncate -s 16M "$locked"
     : >"$writes"
     files="$(mktemp -d)"
-    mkdir -p "$files/tree/numbers"
+    mkdir -p "$files/tree/numbers" "$files/tree/programs"
     cp "$initrd" "$files/tree/initramfs.cpio"
     for number in {1..300}; do
         echo "$number" >"$files/tree/numbers/$number"
     done
+    (cd "$files/tree/programs" && cpio --quiet --extract child <"$initrd")
+    ln -s numbers "$files/tree/link"
+    mkfifo "$files/tree/pipe"
     mkfs.erofs --quiet "$files/plain" "$files/tree"
     mkfs.erofs --quiet -zlz4hc -C65536 "$files/lz4" "$files/tree"
     truncate -s %4096 "$files/lz4"
@@ -43,7 +46,7 @@ make_disks() {
     printf '%s\n' 'label: gpt' \
         'start=2048, size=16384, name="selftest-read"' \
         'start=18432, size=8192, name="selftest-write"' \
-        'start=26624, size=6000, name="selftest-lz4"' \
+        'start=26624, size=8000, name="selftest-lz4"' \
         'start=34816, size=4096, name="selftest-journal"' | sfdisk --quiet "$disk"
     printf '%s\n' 'label: gpt' 'start=2048, size=16384, name="selftest-locked"' \
         'start=18432, size=14000, name="selftest-files"' |

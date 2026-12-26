@@ -282,6 +282,7 @@ one so far.
 ```mermaid
 flowchart LR
     program["program, through a ring"] --> range
+    program --> erofs
     erofs[EROFS] --> tree["hash tree: finds changes"] --> range["range: a partition"] --> disk["disk: checks and queues"] --> driver
 ```
 
@@ -308,6 +309,11 @@ A **hash tree** between the two finds every change of an image. The kernel compa
 hash whenever it reads the block, and the hash with those above it, up to a root that must come from a
 place that is trusted. The hashes that were used last stay in memory. The format is that of dm-verity in
 Linux, so `veritysetup` makes the trees. A file system works with a tree or without one.
+
+Programs reach files through handles for directories (RFC 0012). A few tasks of normal priority on every
+CPU do this work, because decompressing and hashing take long enough that they have to take turns with
+programs. They read into memory of the kernel and copy from there, so that no program can change data
+that the kernel still works with.
 
 There is no cache for files yet, so every read of a file reads the disk. The kernel does not start from a
 disk yet. RFC 0006 has the plan.

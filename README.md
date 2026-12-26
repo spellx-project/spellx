@@ -25,7 +25,7 @@ These parts work and are tested in QEMU on AArch64 and RISC-V with every change:
 - Programs are separated from the kernel and from each other. They talk through channels, shared memory and asynchronous rings.
 - A program can end others, and limit the memory and the share of the CPUs that they get.
 - A text console with a menu runs as an ordinary program.
-- The kernel and programs read and write the partitions of virtio disks. The kernel can start a program from a compressed EROFS image.
+- The kernel and programs read and write the partitions of virtio disks. Programs open files and directories in EROFS images and start other programs from there.
 
 An earlier version has also run on a real phone, the [Samsung Galaxy A30s](docs/devices/galaxy-a30s.md), on all eight cores. The current one has not been tried there yet.
 
@@ -43,7 +43,7 @@ scripts/run-qemu-console.sh aarch64
 
 This builds the kernel and its programs, boots them with four cores, presses a few keys in the menu and prints what happens. For RISC-V, use `riscv64`.
 
-The kernel also contains tests of itself. They need `sfdisk`, `mkfs.erofs` and `veritysetup` in addition:
+The kernel also contains tests of itself. They need `cpio`, `sfdisk`, `mkfs.erofs` and `veritysetup` in addition:
 
 ```sh
 SELFTEST_LIGHT_LOAD=1 scripts/run-qemu-selftest.sh aarch64

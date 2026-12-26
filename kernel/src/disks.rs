@@ -14,10 +14,12 @@ use framework::task::{spawn, Priority};
 use storage::gpt::{self, Partition, Table, TableError};
 use storage::Range;
 
-use crate::{print_args, transfers, userland};
+use crate::{files, print_args, transfers, userland};
 
 #[cfg(feature = "selftest")]
-pub use selftest::{hash_speed, run as selftest, run_files as selftest_files};
+pub use selftest::{
+    hash_speed, root as selftest_root, run as selftest, run_files as selftest_files,
+};
 
 /// How long the boot waits for the partition tables. A disk that takes longer is
 /// missing until its table arrives.
@@ -59,7 +61,7 @@ pub fn start(disks: Vec<Disk>) {
         }
     }
     if count != 0 {
-        if let Err(error) = transfers::start() {
+        if let Err(error) = transfers::start().and_then(|()| files::start()) {
             print_args(format_args!("programs may not reach the disks: {error}\n"));
         }
         userland::run_until(SCAN_LIMIT, || scanned.load(Ordering::Acquire) == count);
@@ -360,7 +362,7 @@ mod selftest {
 
     /// The root of the hash tree behind `selftest-lz4`, which the script passes as
     /// `selftest.root=<digest>,<blocks>`.
-    fn root(command_line: &str) -> Option<Root> {
+    pub fn root(command_line: &str) -> Option<Root> {
         let value = command_line
             .split_whitespace()
             .find_map(|word| word.strip_prefix("selftest.root="))?;

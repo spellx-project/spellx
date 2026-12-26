@@ -61,6 +61,7 @@ pub const ERR_UNSUPPORTED: i64 = -9;
 pub const ERR_NOT_FOUND: i64 = -10;
 pub const ERR_CANCELED: i64 = -11;
 pub const ERR_DEVICE: i64 = -12;
+pub const ERR_NOT_DIRECTORY: i64 = -13;
 
 pub const MAX_MESSAGE_BYTES: usize = 256;
 pub const MAX_MESSAGE_HANDLES: usize = 4;
@@ -126,6 +127,108 @@ pub const RING_OP_BLOCK_READ: u32 = 7;
 pub const RING_OP_BLOCK_WRITE: u32 = 8;
 /// `channel` holds the block handle.
 pub const RING_OP_BLOCK_FLUSH: u32 = 9;
+/// `channel` holds the block handle and `flags` the rights for the root directory. With a
+/// `length` of `IMAGE_ROOT_SIZE`, `buffer` holds the address of an `ImageRoot`, otherwise
+/// both are 0.
+pub const RING_OP_FILE_SYSTEM_OPEN: u32 = 10;
+/// `channel` holds the directory handle, `buffer` and `length` the path and `flags` the
+/// rights. The size comes in `length`.
+pub const RING_OP_OPEN: u32 = 11;
+/// `channel` holds the file handle, `buffer` the memory handle, `flags` the offset in this
+/// memory, `reserved` the position in the file and `length` the number of bytes.
+pub const RING_OP_FILE_READ: u32 = 12;
+/// `channel` holds the file handle. The size comes in `length`.
+pub const RING_OP_FILE_LOAD: u32 = 13;
+/// Has the same fields as `RING_OP_FILE_READ` with a directory handle. `reserved` is 0 or the
+/// `next` of an entry.
+pub const RING_OP_DIRECTORY_READ: u32 = 14;
+
+/// The longest path in bytes.
+pub const MAX_PATH: usize = 1024;
+
+pub const KIND_FILE: u32 = 1;
+pub const KIND_DIRECTORY: u32 = 2;
+/// Reading it gives the path that it stands for.
+pub const KIND_SYMBOLIC_LINK: u32 = 3;
+/// A device, a pipe or a socket, which cannot be opened.
+pub const KIND_OTHER: u32 = 4;
+
+pub const IMAGE_ROOT_SIZE: usize = 48;
+
+/// What the kernel needs to check an image that has a hash tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageRoot {
+    pub digest: [u8; 32],
+    /// How many blocks of data the tree covers.
+    pub blocks: u64,
+    /// Where the tree starts in the partition, in bytes.
+    pub tree: u64,
+}
+
+impl ImageRoot {
+    pub fn to_bytes(&self) -> [u8; IMAGE_ROOT_SIZE] {
+        let mut bytes = [0; IMAGE_ROOT_SIZE];
+        if let Some(digest) = bytes.get_mut(..32) {
+            digest.copy_from_slice(&self.digest);
+        }
+        write_u64(&mut bytes, 32, self.blocks);
+        write_u64(&mut bytes, 40, self.tree);
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Some(Self {
+            digest: bytes.get(..32)?.try_into().ok()?,
+            blocks: read_u64(bytes, 32)?,
+            tree: read_u64(bytes, 40)?,
+        })
+    }
+}
+
+const ENTRY_NAME_OFFSET: usize = 16;
+
+/// What `RING_OP_DIRECTORY_READ` writes for each name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry<'a> {
+    /// Where reading goes on behind this entry.
+    pub next: u64,
+    pub kind: u32,
+    pub name: &'a [u8],
+}
+
+impl<'a> DirectoryEntry<'a> {
+    /// The bytes that an entry takes. The next one starts at a multiple of 8.
+    pub const fn size(name_length: usize) -> usize {
+        (ENTRY_NAME_OFFSET + name_length).next_multiple_of(8)
+    }
+
+    /// Writes the entry to the start of `output`. Returns its size, or `None` without room.
+    pub fn write(&self, output: &mut [u8]) -> Option<usize> {
+        let size = Self::size(self.name.len());
+        let output = output.get_mut(..size)?;
+        output.fill(0);
+        write_u64(output, 0, self.next);
+        write_u32(output, 8, self.kind);
+        write_u32(output, 12, u32::try_from(self.name.len()).ok()?);
+        output
+            .get_mut(ENTRY_NAME_OFFSET..ENTRY_NAME_OFFSET + self.name.len())?
+            .copy_from_slice(self.name);
+        Some(size)
+    }
+
+    /// Takes the first entry from `bytes`.
+    pub fn take(bytes: &mut &'a [u8]) -> Option<Self> {
+        let length = read_u32(bytes, 12)? as usize;
+        let end = ENTRY_NAME_OFFSET.checked_add(length)?;
+        let entry = Self {
+            next: read_u64(bytes, 0)?,
+            kind: read_u32(bytes, 8)?,
+            name: bytes.get(ENTRY_NAME_OFFSET..end)?,
+        };
+        *bytes = bytes.get(Self::size(length)..).unwrap_or(&[]);
+        Some(entry)
+    }
+}
 
 pub const PARTITION_INFO_SIZE: usize = 160;
 const PARTITION_NAME_OFFSET: usize = 52;
@@ -209,7 +312,8 @@ pub struct Completion {
     pub status: i64,
     pub length: u64,
     pub handle_count: u32,
-    pub reserved: u32,
+    /// What was opened, one of the `KIND_` numbers.
+    pub kind: u32,
     pub handles: [u64; MAX_MESSAGE_HANDLES],
 }
 
@@ -219,7 +323,7 @@ impl Completion {
         status: 0,
         length: 0,
         handle_count: 0,
-        reserved: 0,
+        kind: 0,
         handles: [0; MAX_MESSAGE_HANDLES],
     };
 }
@@ -447,7 +551,7 @@ impl Completion {
         write_u64(&mut bytes, 8, self.status as u64);
         write_u64(&mut bytes, 16, self.length);
         write_u32(&mut bytes, 24, self.handle_count);
-        write_u32(&mut bytes, 28, self.reserved);
+        write_u32(&mut bytes, 28, self.kind);
         for (index, handle) in self.handles.iter().enumerate() {
             write_u64(&mut bytes, 32 + index * 8, *handle);
         }
@@ -464,7 +568,7 @@ impl Completion {
             status: read_u64(bytes, 8)? as i64,
             length: read_u64(bytes, 16)?,
             handle_count: read_u32(bytes, 24)?,
-            reserved: read_u32(bytes, 28)?,
+            kind: read_u32(bytes, 28)?,
             handles,
         })
     }
@@ -511,7 +615,7 @@ mod tests {
                 status: -1,
                 length: u64::MAX,
                 handle_count: u32::MAX,
-                reserved: u32::MAX,
+                kind: u32::MAX,
                 handles: [u64::MAX; MAX_MESSAGE_HANDLES],
             };
             for id in 0..entries as u64 {
@@ -624,7 +728,7 @@ mod tests {
             status: 5,
             length: 3,
             handle_count: 1,
-            reserved: 0,
+            kind: 0,
             handles: [0x1_0000_0001, 0, 0, 0],
         };
         assert!(ring_push_completion(&mut *memory, completion));
@@ -633,5 +737,52 @@ mod tests {
         assert_eq!(ring_pop_completion(&mut *memory), Some(completion));
         assert_eq!(ring_pop_completion(&mut *memory), None);
         assert_eq!(ring_free_completions(&*memory), Some(8));
+    }
+
+    #[test]
+    fn directory_entries_round_trip() {
+        let names: [&[u8]; 4] = [b"a", b"12345678", b"\xff\0x", &[b'n'; 255]];
+        let mut bytes = [0xaa; 400];
+        let mut length = 0;
+        for (index, name) in names.iter().enumerate() {
+            let entry = DirectoryEntry {
+                next: 7 + index as u64,
+                kind: KIND_DIRECTORY,
+                name,
+            };
+            let size = entry.write(&mut bytes[length..]).unwrap();
+            assert!(size.is_multiple_of(8) && size >= 16 + name.len());
+            length += size;
+        }
+        let last = DirectoryEntry {
+            next: 0,
+            kind: KIND_FILE,
+            name: b"x",
+        };
+        assert_eq!(last.write(&mut [0; 23]), None);
+        assert_eq!(last.write(&mut [0; 24]), Some(24));
+
+        let mut rest = &bytes[..length];
+        for (index, name) in names.iter().enumerate() {
+            let entry = DirectoryEntry::take(&mut rest).unwrap();
+            assert_eq!((entry.next, entry.kind), (7 + index as u64, KIND_DIRECTORY));
+            assert_eq!(entry.name, *name);
+        }
+        assert!(rest.is_empty());
+        assert_eq!(DirectoryEntry::take(&mut rest), None);
+        // A length that leaves the memory.
+        bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(DirectoryEntry::take(&mut &bytes[..]), None);
+    }
+
+    #[test]
+    fn image_roots_round_trip() {
+        let root = ImageRoot {
+            digest: core::array::from_fn(|index| index as u8),
+            blocks: 0x0102_0304_0506_0708,
+            tree: 4096,
+        };
+        assert_eq!(ImageRoot::from_bytes(&root.to_bytes()), Some(root));
+        assert_eq!(ImageRoot::from_bytes(&root.to_bytes()[1..]), None);
     }
 }

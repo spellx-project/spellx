@@ -25,10 +25,12 @@ use framework::timer::{self, Timer};
 use framework::trap::{self, TrapFrame, UserAction, UserEvent};
 use framework::user::{self, UserError, UserSpace};
 use framework::user_abi::*;
+use storage::hash_tree::Root;
 use storage::Range;
 
 use crate::alarms::{self, Alarm, AlarmId};
 use crate::elf::{self, ElfError};
+use crate::files::{self, Opened, Outcome, Work};
 use crate::transfers::{self, Action, Place, Transfer};
 use crate::{disks, stuck, tasks};
 
@@ -45,8 +47,11 @@ const MEMORY_ALLOWED_RIGHTS: u32 =
 const EVENT_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_SIGNAL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const EVENT_ALLOWED_RIGHTS: u32 = EVENT_DEFAULT_RIGHTS;
 const INITRAMFS_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_DUPLICATE | RIGHT_TRANSFER;
-const BLOCK_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
-const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+/// With EXECUTE, programs may be started from the file system on a partition.
+const BLOCK_ALLOWED_RIGHTS: u32 =
+    RIGHT_READ | RIGHT_WRITE | RIGHT_EXECUTE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+const NODE_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_EXECUTE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+pub const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INITRAMFS_PATH: usize = 64;
 /// Room for waiting operations of rings grows by this many at a time.
 const RING_ROOM: usize = 64;
@@ -189,6 +194,7 @@ fn allowed_rights(kind: ObjectKind) -> u32 {
         ObjectKind::Event => EVENT_ALLOWED_RIGHTS,
         ObjectKind::Initramfs => INITRAMFS_ALLOWED_RIGHTS,
         ObjectKind::Disks | ObjectKind::Block => BLOCK_ALLOWED_RIGHTS,
+        ObjectKind::Node => NODE_ALLOWED_RIGHTS,
     }
 }
 
@@ -205,6 +211,8 @@ enum ObjectKind {
     /// The partitions of all disks.
     Disks,
     Block,
+    /// A file or a directory.
+    Node,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,6 +478,12 @@ struct BlockObject {
     _charge: Charge,
 }
 
+struct NodeObject {
+    opened: Opened,
+    refs: AtomicU32,
+    _charge: Charge,
+}
+
 /// There is only one object of this kind, and it exists all the time.
 const DISKS: ObjectKey = ObjectKey {
     kind: ObjectKind::Disks,
@@ -612,7 +626,7 @@ enum RingOperation {
     Timer(Alarm),
     Event(ObjectKey),
     Exit(ObjectKey),
-    /// A disk works on it, and `finish_transfer` brings the result.
+    /// A task of the kernel works on it, and `finish_operation` brings the result.
     Transfer,
     /// Finished, but the ring has no room for the result. A message or a signal is taken
     /// already then, so the result must not be lost.
@@ -883,6 +897,7 @@ static CHANNELS: SpinLock<Slab<Arc<ChannelEndpointObject>>> = SpinLock::new(Slab
 static EVENTS: SpinLock<Slab<Arc<EventObject>>> = SpinLock::new(Slab::new());
 static INITRAMFS: SpinLock<Slab<Arc<InitramfsObject>>> = SpinLock::new(Slab::new());
 static BLOCKS: SpinLock<Slab<Arc<BlockObject>>> = SpinLock::new(Slab::new());
+static NODES: SpinLock<Slab<Arc<NodeObject>>> = SpinLock::new(Slab::new());
 static LOG_PENDING: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
 static LOG_FLUSH: SpinLock<()> = SpinLock::new(());
 static INPUT_ENDPOINT: SpinLock<Option<ObjectKey>> = SpinLock::new(None);
@@ -992,6 +1007,10 @@ fn get_block(key: SlabKey) -> Option<Arc<BlockObject>> {
     BLOCKS.lock().get(key).cloned()
 }
 
+fn get_node(key: SlabKey) -> Option<Arc<NodeObject>> {
+    NODES.lock().get(key).cloned()
+}
+
 fn object_exists(key: ObjectKey) -> bool {
     match key.kind {
         ObjectKind::Process => PROCESSES.lock().contains(key.slot),
@@ -1004,6 +1023,7 @@ fn object_exists(key: ObjectKey) -> bool {
         ObjectKind::Initramfs => INITRAMFS.lock().contains(key.slot),
         ObjectKind::Disks => true,
         ObjectKind::Block => BLOCKS.lock().contains(key.slot),
+        ObjectKind::Node => NODES.lock().contains(key.slot),
     }
 }
 
@@ -1041,6 +1061,11 @@ fn add_ref(key: ObjectKey) {
         }
         ObjectKind::Block => {
             if let Some(object) = get_block(key.slot) {
+                object.refs.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        ObjectKind::Node => {
+            if let Some(object) = get_node(key.slot) {
                 object.refs.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -1134,6 +1159,17 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                 };
                 if previous == 1 {
                     let removed = BLOCKS.lock().remove(key.slot);
+                    drop(removed);
+                }
+            }
+        }
+        ObjectKind::Node => {
+            if let Some(object) = get_node(key.slot) {
+                let Some(previous) = decrement(&object.refs) else {
+                    return;
+                };
+                if previous == 1 {
+                    let removed = NODES.lock().remove(key.slot);
                     drop(removed);
                 }
             }
@@ -1649,7 +1685,7 @@ fn ring_read_once(
             status: 0,
             length: delivered.length as u64,
             handle_count: delivered.handle_count as u32,
-            reserved: 0,
+            kind: 0,
             handles: delivered.handles,
         },
         Err(status) => Completion {
@@ -1769,7 +1805,7 @@ fn complete_ring_operations(process: &ProcessObject, wanted: impl Fn(&RingPendin
                 return;
             };
             if let (None, RingOperation::Finished(arrived)) = (completion, entry.operation) {
-                // The disk has finished in the meantime.
+                // It has finished in the meantime.
                 completion = Some(arrived);
                 continue;
             }
@@ -1845,9 +1881,101 @@ fn post_completion(process: &ProcessObject, ring: ObjectKey, completion: Complet
 /// Called with the number of bytes or an error when a disk has finished. The process may have
 /// ended before.
 pub fn finish_transfer(key: SlabKey, sequence: u64, result: Result<u64, i64>) {
+    finish_operation(key, sequence, |_| {
+        Ok(Completion {
+            length: result?,
+            ..Completion::EMPTY
+        })
+    });
+}
+
+/// Called when an operation on a file or a directory has ended, like `finish_transfer`.
+pub fn finish_file_operation(key: SlabKey, sequence: u64, result: Result<Outcome, i64>) {
+    finish_operation(key, sequence, |process| file_completion(process, result?));
+}
+
+/// Makes a handle for what was opened.
+fn file_completion(process: &ProcessObject, outcome: Outcome) -> Result<Completion, i64> {
+    let (handle, length, kind) = match outcome {
+        Outcome::Bytes(count) => {
+            return Ok(Completion {
+                length: count as u64,
+                ..Completion::EMPTY
+            })
+        }
+        Outcome::Opened(opened, rights) => {
+            let (size, kind) = (opened.size(), opened.kind());
+            let object = NodeObject {
+                opened,
+                refs: AtomicU32::new(1),
+                _charge: process.charge(object_cost::<NodeObject>())?,
+            };
+            let slot = NODES.lock().insert(Arc::new(object)).ok_or(ERR_NO_MEMORY)?;
+            let object = ObjectKey::new(ObjectKind::Node, slot);
+            let handle = insert_handle_for(process, object, rights, false)
+                .inspect_err(|_| release_ref(object))?;
+            (handle, size, kind)
+        }
+        Outcome::Loaded {
+            memory,
+            mut charge,
+            size,
+            rights,
+        } => {
+            if !charge.grow(object_cost::<MemoryObject>()) {
+                return Err(ERR_NO_MEMORY);
+            }
+            let object = MemoryObject::new(MemoryBacking::Frames(Arc::new(memory)), charge);
+            let slot = MEMORIES.lock().insert(Arc::new(object));
+            let object = ObjectKey::new(ObjectKind::Memory, slot.ok_or(ERR_NO_MEMORY)?);
+            // Without WRITE, nobody can change what the kernel has read.
+            let map = if rights & RIGHT_READ != 0 {
+                RIGHT_MAP
+            } else {
+                0
+            };
+            let handle = insert_handle_for(process, object, rights | map, false)
+                .inspect_err(|_| release_ref(object))?;
+            (handle, size as u64, KIND_FILE)
+        }
+    };
+    let mut handles = [0; MAX_MESSAGE_HANDLES];
+    handles[0] = handle;
+    Ok(Completion {
+        length,
+        handle_count: 1,
+        kind,
+        handles,
+        ..Completion::EMPTY
+    })
+}
+
+/// Whether the process still exists and waits for this operation.
+pub fn operation_waits(key: SlabKey, sequence: u64) -> bool {
+    get_process(key).is_some_and(|process| {
+        let state = process.state.lock();
+        !state.killed && state.ring_pending.contains_key(&sequence)
+    })
+}
+
+/// Takes memory from the limits of a process for something that a task of the kernel makes.
+pub fn charge(key: SlabKey, bytes: usize) -> Result<Charge, i64> {
+    get_process(key).ok_or(ERR_NOT_FOUND)?.charge(bytes)
+}
+
+fn finish_operation(
+    key: SlabKey,
+    sequence: u64,
+    complete: impl FnOnce(&ProcessObject) -> Result<Completion, i64>,
+) {
     let Some(process) = get_process(key) else {
         return;
     };
+    // A process that ends in the meantime has closed its handles, and no new one gets in.
+    let completion = complete(&process).unwrap_or_else(|status| Completion {
+        status,
+        ..Completion::EMPTY
+    });
     {
         let mut state = process.state.lock();
         let Some(entry) = state.ring_pending.get_mut(&sequence) else {
@@ -1855,9 +1983,7 @@ pub fn finish_transfer(key: SlabKey, sequence: u64, result: Result<u64, i64>) {
         };
         entry.operation = RingOperation::Finished(Completion {
             id: entry.id,
-            status: result.err().unwrap_or(0),
-            length: result.unwrap_or(0),
-            ..Completion::EMPTY
+            ..completion
         });
     }
     complete_ring_operations(&process, |pending| pending.sequence == sequence);
@@ -3286,6 +3412,7 @@ fn submit_ring_operation(
     submission: &Submission,
 ) {
     let mut transfer = None;
+    let mut file_action = None;
     let operation = match submission.opcode {
         RING_OP_CHANNEL_WRITE => {
             let written = ring_write(process, submission);
@@ -3314,6 +3441,12 @@ fn submit_ring_operation(
                 }
                 Err(error) => Err(error),
             }
+        }
+        RING_OP_FILE_SYSTEM_OPEN..=RING_OP_DIRECTORY_READ => {
+            prepare_file_action(process, submission).map(|action| {
+                file_action = Some(action);
+                RingOperation::Transfer
+            })
         }
         _ => ring_operation(process, submission),
     };
@@ -3345,6 +3478,14 @@ fn submit_ring_operation(
         });
         return;
     }
+    if let Some(action) = file_action {
+        files::add(Work {
+            action,
+            process: key,
+            operation: pending.sequence,
+        });
+        return;
+    }
     complete_ring_operations(process, |own| own.sequence == pending.sequence);
 }
 
@@ -3362,15 +3503,7 @@ fn prepare_transfer(
         }
     };
     let range = find_block(process, submission.channel, block_right)?;
-    let memory = lookup_handle(process, submission.buffer, memory_right)?.object;
-    if memory.kind != ObjectKind::Memory {
-        return Err(ERR_BAD_HANDLE);
-    }
-    let memory = get_memory(memory.slot).ok_or(ERR_BAD_HANDLE)?;
-    let memory = match &*memory.backing.lock() {
-        MemoryBacking::Frames(span) => span.clone(),
-        MemoryBacking::Static(_) => return Err(ERR_INVALID_ARGUMENT),
-    };
+    let memory = find_memory(process, submission.buffer, memory_right)?;
     let block_size = u64::from(range.block_size());
     let (position, length) = (submission.reserved, submission.length);
     let offset = submission.flags as usize;
@@ -3398,6 +3531,129 @@ fn prepare_transfer(
         (range, Action::Read(place))
     } else {
         (range, Action::Write(place))
+    })
+}
+
+/// The frames of a memory object, for a task of the kernel that uses them later.
+fn find_memory(process: &ProcessObject, handle: u64, right: u32) -> Result<Arc<FrameSpan>, i64> {
+    let object = lookup_handle(process, handle, right)?.object;
+    if object.kind != ObjectKind::Memory {
+        return Err(ERR_BAD_HANDLE);
+    }
+    let memory = get_memory(object.slot).ok_or(ERR_BAD_HANDLE)?;
+    let backing = memory.backing.lock();
+    match &*backing {
+        MemoryBacking::Frames(span) => Ok(span.clone()),
+        MemoryBacking::Static(_) => Err(ERR_INVALID_ARGUMENT),
+    }
+}
+
+/// Finds a file or a directory, and the rights of the handle.
+fn find_node(process: &ProcessObject, handle: u64, right: u32) -> Result<(Opened, u32), i64> {
+    let entry = lookup_handle(process, handle, right)?;
+    if entry.object.kind != ObjectKind::Node {
+        return Err(ERR_BAD_HANDLE);
+    }
+    let node = get_node(entry.object.slot).ok_or(ERR_BAD_HANDLE)?;
+    Ok((node.opened.clone(), entry.rights))
+}
+
+/// Checks everything that can be known before the disk is read.
+fn prepare_file_action(
+    process: &ProcessObject,
+    submission: &Submission,
+) -> Result<files::Action, i64> {
+    let handle = submission.channel;
+    // A new handle can do at most what the one can that it comes from.
+    let new_rights = |own: u32| {
+        let rights = submission.flags;
+        if rights & !NODE_ALLOWED_RIGHTS != 0 {
+            Err(ERR_INVALID_ARGUMENT)
+        } else if rights & !own != 0 {
+            Err(ERR_ACCESS_DENIED)
+        } else {
+            Ok(rights)
+        }
+    };
+    let copy = |length| copy_from_process(process, submission.buffer as usize, length);
+    let length = usize::try_from(submission.length).unwrap_or(usize::MAX);
+    let of_kind = |opened: Opened, directory: bool| match (opened.kind(), directory) {
+        (KIND_DIRECTORY, true) => Ok(opened),
+        (KIND_DIRECTORY, false) => Err(ERR_INVALID_ARGUMENT),
+        (_, true) => Err(ERR_NOT_DIRECTORY),
+        (_, false) => Ok(opened),
+    };
+    let place = || {
+        let memory = find_memory(process, submission.buffer, RIGHT_WRITE)?;
+        let offset = submission.flags as usize;
+        let end = offset.checked_add(length);
+        if length == 0 || end.is_none_or(|end| end > memory.len()) {
+            return Err(ERR_INVALID_ARGUMENT);
+        }
+        Ok(files::Place {
+            memory,
+            offset,
+            length,
+        })
+    };
+    Ok(match submission.opcode {
+        RING_OP_FILE_SYSTEM_OPEN => {
+            let range = find_block(process, handle, RIGHT_READ)?;
+            let rights = new_rights(lookup_handle(process, handle, 0)?.rights)?;
+            let tree = match length {
+                0 => None,
+                IMAGE_ROOT_SIZE => {
+                    let root = ImageRoot::from_bytes(&copy(length)?);
+                    let root = root.ok_or(ERR_INVALID_ARGUMENT)?;
+                    let expected = Root {
+                        digest: root.digest,
+                        blocks: root.blocks,
+                    };
+                    Some((expected, root.tree))
+                }
+                _ => return Err(ERR_INVALID_ARGUMENT),
+            };
+            files::Action::OpenFileSystem {
+                range,
+                tree,
+                rights,
+            }
+        }
+        RING_OP_OPEN => {
+            let (directory, own) = find_node(process, handle, RIGHT_READ)?;
+            let directory = of_kind(directory, true)?;
+            let rights = new_rights(own)?;
+            if length > MAX_PATH {
+                return Err(ERR_INVALID_ARGUMENT);
+            }
+            let charge = process.charge(length)?;
+            let path = files::Path::new(copy(length)?, charge).ok_or(ERR_INVALID_ARGUMENT)?;
+            files::Action::Open {
+                directory,
+                path,
+                rights,
+            }
+        }
+        RING_OP_FILE_READ => files::Action::Read {
+            file: of_kind(find_node(process, handle, RIGHT_READ)?.0, false)?,
+            position: submission.reserved,
+            place: place()?,
+        },
+        RING_OP_FILE_LOAD => {
+            let (file, rights) = find_node(process, handle, 0)?;
+            if rights & (RIGHT_READ | RIGHT_EXECUTE) == 0 {
+                return Err(ERR_ACCESS_DENIED);
+            }
+            if file.kind() != KIND_FILE {
+                return Err(ERR_INVALID_ARGUMENT);
+            }
+            files::Action::Load { file, rights }
+        }
+        _ => files::Action::List {
+            directory: of_kind(find_node(process, handle, RIGHT_READ)?.0, true)?,
+            position: submission.reserved,
+            place: place()?,
+        },
     })
 }
 
@@ -5221,7 +5477,7 @@ pub fn run_exit_during_reads_scenario(child_image: &'static [u8]) -> bool {
 pub fn run_disk_scenario(child_image: &'static [u8]) -> bool {
     let before = (MEMORIES.lock().len(), BLOCKS.lock().len());
     let free = framework::mm::frame::GLOBAL.stats().free;
-    let pass = run_on_disks(child_image, 21..29, true);
+    let pass = run_on_disks(child_image, 21..29, Some(29), None);
     pass && (MEMORIES.lock().len(), BLOCKS.lock().len()) == before
         && run_until(Duration::from_secs(10), transfers::all_ended)
         // The heap may have grown, but by less than the memory of a single program.
@@ -5232,26 +5488,67 @@ pub fn run_disk_scenario(child_image: &'static [u8]) -> bool {
 /// started QEMU checks this afterwards.
 #[cfg(feature = "selftest")]
 pub fn run_journal_scenario(child_image: &'static [u8]) -> bool {
-    run_on_disks(child_image, 30..38, false)
+    run_on_disks(child_image, 30..38, None, None)
 }
 
-/// Runs a program with the next of these arguments on every CPU, and with `exiting` another
-/// one that ends early. They all get the handle for the disks.
+/// Programs that use the files of the images that `scripts/selftest-lib.sh` makes. One of these
+/// has a hash tree with this root.
+#[cfg(feature = "selftest")]
+pub fn run_file_scenario(child_image: &'static [u8], root: Root) -> bool {
+    let objects = || {
+        let nodes = NODES.lock().len();
+        (MEMORIES.lock().len(), BLOCKS.lock().len(), nodes)
+    };
+    let before = objects();
+    let free = framework::mm::frame::GLOBAL.stats().free;
+    let root = ImageRoot {
+        digest: root.digest,
+        blocks: root.blocks,
+        tree: root.blocks * 4096,
+    };
+    let pass = run_on_disks(child_image, 56..64, Some(64), Some(&root.to_bytes()));
+    let ended = || transfers::all_ended() && files::all_ended();
+    let ended = run_until(Duration::from_secs(10), ended);
+    pass && ended && objects() == before && framework::mm::frame::GLOBAL.stats().free + 512 > free
+}
+
+#[cfg(feature = "selftest")]
+fn memory_with(data: &[u8]) -> Option<HandleEntry> {
+    let span = FrameSpan::allocate(data.len().div_ceil(PAGE_SIZE))?;
+    span.write_shared(0, data);
+    let object = MemoryObject::new(MemoryBacking::Frames(Arc::new(span)), Charge::none());
+    let slot = MEMORIES.lock().insert(Arc::new(object))?;
+    Some(HandleEntry {
+        object: ObjectKey::new(ObjectKind::Memory, slot),
+        rights: RIGHT_READ | RIGHT_MAP,
+    })
+}
+
+/// Runs a program with the next of these arguments on every CPU, and one with the argument
+/// `exiting`, which ends early. They all get the handle for the disks, and one for a memory
+/// object with `data`.
 #[cfg(feature = "selftest")]
 fn run_on_disks(
     child_image: &'static [u8],
     arguments: core::ops::Range<u64>,
-    exiting: bool,
+    exiting: Option<u64>,
+    data: Option<&[u8]>,
 ) -> bool {
     let mut keys = Vec::new();
     let mut pass = true;
     for (target, argument) in (0..cpu::count()).zip(arguments) {
-        for argument in core::iter::once(argument).chain(exiting.then_some(29)) {
+        for argument in core::iter::once(argument).chain(exiting) {
             let handle = HandleEntry {
                 object: DISKS,
                 rights: BLOCK_ALLOWED_RIGHTS,
             };
-            let handles = alloc::vec![handle];
+            let mut handles = alloc::vec![handle];
+            if let Some(data) = data {
+                let Some(handle) = memory_with(data) else {
+                    return false;
+                };
+                handles.push(handle);
+            }
             match create_process_from_image(child_image, handles, argument, true) {
                 Ok((key, _)) => {
                     if let Some(process) = get_process(key.slot) {
@@ -5265,7 +5562,13 @@ fn run_on_disks(
     }
     for key in keys {
         let _ = wait_for_process_key(cpu::current_id(), key);
-        pass &= get_process(key).is_some_and(|process| exit_code(&process) == Some(EXIT_NORMAL));
+        let code = get_process(key).and_then(|process| exit_code(&process));
+        if code != Some(EXIT_NORMAL) {
+            crate::print_args(format_args!(
+                "selftest: program on a disk ended with {code:?}\n"
+            ));
+            pass = false;
+        }
     }
     reap_pinned();
     pass

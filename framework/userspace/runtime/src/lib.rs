@@ -494,6 +494,103 @@ impl Ring {
         self.push_simple(id, abi::RING_OP_BLOCK_FLUSH, block, 0, 0)
     }
 
+    /// Opens the root directory of the file system on a partition, with `rights` for the new
+    /// handle.
+    pub fn push_file_system_open(&mut self, id: u64, block: u64, rights: u32) -> bool {
+        self.push_raw(abi::Submission {
+            id,
+            opcode: abi::RING_OP_FILE_SYSTEM_OPEN,
+            flags: rights,
+            channel: block,
+            buffer: 0,
+            length: 0,
+            reserved: 0,
+        })
+    }
+
+    /// Like [`Ring::push_file_system_open`], but the kernel checks every block that it reads
+    /// against the hash tree with this root.
+    pub fn push_checked_open(
+        &mut self,
+        id: u64,
+        block: u64,
+        rights: u32,
+        root: &[u8; abi::IMAGE_ROOT_SIZE],
+    ) -> bool {
+        self.push_raw(abi::Submission {
+            id,
+            opcode: abi::RING_OP_FILE_SYSTEM_OPEN,
+            flags: rights,
+            channel: block,
+            buffer: root.as_ptr() as u64,
+            length: root.len() as u64,
+            reserved: 0,
+        })
+    }
+
+    /// Opens what the path below a directory leads to.
+    pub fn push_open(&mut self, id: u64, directory: u64, path: &[u8], rights: u32) -> bool {
+        self.push_raw(abi::Submission {
+            id,
+            opcode: abi::RING_OP_OPEN,
+            flags: rights,
+            channel: directory,
+            buffer: path.as_ptr() as u64,
+            length: path.len() as u64,
+            reserved: 0,
+        })
+    }
+
+    /// Reads up to `length` bytes from any `position` of a file into a memory object.
+    pub fn push_file_read(
+        &mut self,
+        id: u64,
+        file: u64,
+        position: u64,
+        memory: u64,
+        offset: u32,
+        length: u64,
+    ) -> bool {
+        self.push_raw(abi::Submission {
+            id,
+            opcode: abi::RING_OP_FILE_READ,
+            flags: offset,
+            channel: file,
+            buffer: memory,
+            length,
+            reserved: position,
+        })
+    }
+
+    /// Reads a whole file into a new memory object that nobody can write to, as [`spawn`]
+    /// needs it.
+    pub fn push_file_load(&mut self, id: u64, file: u64) -> bool {
+        self.push_simple(id, abi::RING_OP_FILE_LOAD, file, 0, 0)
+    }
+
+    /// Reads names from a directory into a memory object, where [`abi::DirectoryEntry`] finds
+    /// them. `position` is 0 or the `next` of the last entry. The end has been reached when
+    /// nothing comes.
+    pub fn push_directory_read(
+        &mut self,
+        id: u64,
+        directory: u64,
+        position: u64,
+        memory: u64,
+        offset: u32,
+        length: u64,
+    ) -> bool {
+        self.push_raw(abi::Submission {
+            id,
+            opcode: abi::RING_OP_DIRECTORY_READ,
+            flags: offset,
+            channel: directory,
+            buffer: memory,
+            length,
+            reserved: position,
+        })
+    }
+
     fn push_simple(&mut self, id: u64, opcode: u32, handle: u64, buffer: u64, length: u64) -> bool {
         self.push_raw(abi::Submission {
             id,

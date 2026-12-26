@@ -46,6 +46,8 @@ fn main(arg: u64) -> ! {
         52 => run_sharers(),
         54 => run_collector(),
         LIMITED_COLLECTOR => run_limited_collector(),
+        56..=63 => run_file_user(arg - 56),
+        64 => run_exiting_file_reader(),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -2514,6 +2516,396 @@ fn run_exiting_disk_reader() -> ! {
         ring.enter(0).ok()
     })();
     runtime::exit(if ready.is_some() { 0 } else { 1 })
+}
+
+/// The kernel gives the root of the hash tree in the second handle.
+fn image_root() -> Option<[u8; abi::IMAGE_ROOT_SIZE]> {
+    let address = runtime::memory_map(abi::initial_handle(1)).ok()?;
+    let mut root = [0; abi::IMAGE_ROOT_SIZE];
+    for (index, word) in root.chunks_exact_mut(8).enumerate() {
+        word.copy_from_slice(&runtime::read_u64(address, index * 8).to_le_bytes());
+    }
+    Some(root)
+}
+
+/// The result of the only operation in the ring.
+fn only_result(ring: &mut runtime::Ring) -> Result<abi::Completion, i64> {
+    ring.enter(1)?;
+    let done = ring.pop_completion().ok_or(1)?;
+    match done.status {
+        0 => Ok(done),
+        status => Err(status),
+    }
+}
+
+const FILE_RIGHTS: u32 = abi::RIGHT_READ | abi::RIGHT_EXECUTE;
+
+fn open(
+    ring: &mut runtime::Ring,
+    directory: u64,
+    path: &[u8],
+    rights: u32,
+) -> Result<abi::Completion, i64> {
+    if !ring.push_open(0, directory, path, rights) {
+        return Err(1);
+    }
+    only_result(ring)
+}
+
+/// One of the three images that `scripts/selftest-lib.sh` makes: without compression, with it,
+/// and with a hash tree on top.
+fn open_image(ring: &mut runtime::Ring, number: u64) -> Result<u64, i64> {
+    let name: &[u8] = if number == 0 {
+        b"selftest-files"
+    } else {
+        b"selftest-lz4"
+    };
+    let (block, _) = find_partition(name).ok_or(2)?;
+    let root = image_root().ok_or(3)?;
+    let pushed = if number == 2 {
+        ring.push_checked_open(0, block, FILE_RIGHTS, &root)
+    } else {
+        ring.push_file_system_open(0, block, FILE_RIGHTS)
+    };
+    if !pushed {
+        return Err(1);
+    }
+    let done = only_result(ring)?;
+    // The directory works without the handle that it came from.
+    runtime::handle_close(block)?;
+    if (done.kind, done.handle_count) != (abi::KIND_DIRECTORY, 1) {
+        return Err(4);
+    }
+    Ok(done.handles[0])
+}
+
+/// Compares a large file with the partition that has the same contents.
+fn file_has_the_same_contents(ring: &mut runtime::Ring, root: u64) -> Result<bool, i64> {
+    const ROOM: u64 = 512 * 1024;
+    let file = open(ring, root, b"/initramfs.cpio", abi::RIGHT_READ)?;
+    let (block, _) = find_partition(b"selftest-read").ok_or(5)?;
+    let (from_file, file_address) = create_mapped(ROOM as usize + 4096).ok_or(6)?;
+    let (from_disk, disk_address) = create_mapped(ROOM as usize).ok_or(6)?;
+    let mut position = 0;
+    while position < file.length {
+        let expected = (file.length - position).min(ROOM);
+        // An offset that is no multiple of anything on the disk.
+        if !ring.push_file_read(0, file.handles[0], position, from_file, 24, ROOM)
+            || only_result(ring)?.length != expected
+            || !ring.push_block_read(
+                0,
+                block,
+                position,
+                from_disk,
+                0,
+                expected.next_multiple_of(512),
+            )
+        {
+            return Ok(false);
+        }
+        only_result(ring)?;
+        for at in (0..expected as usize & !7).step_by(8) {
+            if runtime::read_u64(file_address, 24 + at) != runtime::read_u64(disk_address, at) {
+                return Ok(false);
+            }
+        }
+        position += expected;
+    }
+    // Nothing is behind the end, and a position in the middle of everything works too.
+    let read_at = |ring: &mut runtime::Ring, position| {
+        let _ = ring.push_file_read(0, file.handles[0], position, from_file, 0, 8);
+        only_result(ring).map(|done| done.length)
+    };
+    let mut ok = read_at(ring, file.length) == Ok(0) && read_at(ring, u64::MAX) == Ok(0);
+    ok &= read_at(ring, file.length - 3) == Ok(3) && read_at(ring, 70_003) == Ok(8);
+    let _ = ring.push_block_read(0, block, 69_632, from_disk, 0, 512);
+    only_result(ring)?;
+    let expected = runtime::read_u64(disk_address, 371) & 0xff;
+    ok &= runtime::read_u64(file_address, 0) & 0xff == expected;
+    Ok(ok)
+}
+
+/// Goes through a directory with little room, so that it takes many operations.
+fn directory_is_complete(ring: &mut runtime::Ring, root: u64) -> Result<bool, i64> {
+    const ROOM: usize = 100;
+    let numbers = open(ring, root, b"numbers", abi::RIGHT_READ)?;
+    let (memory, address) = create_mapped(4096).ok_or(6)?;
+    let mut seen = [false; 301];
+    let mut count = 0;
+    let mut position = 0;
+    loop {
+        if !ring.push_directory_read(0, numbers.handles[0], position, memory, 8, ROOM as u64) {
+            return Ok(false);
+        }
+        let length = only_result(ring)?.length as usize;
+        let mut bytes = [0; ROOM];
+        for (index, byte) in bytes.iter_mut().enumerate().take(length) {
+            *byte = runtime::read_u64(address, 8 + index) as u8;
+        }
+        let mut rest = bytes.get(..length).ok_or(7)?;
+        if rest.is_empty() {
+            break;
+        }
+        while !rest.is_empty() {
+            let entry = abi::DirectoryEntry::take(&mut rest).ok_or(8)?;
+            let mut number = 0;
+            for digit in entry.name {
+                number = number * 10 + usize::from(digit.wrapping_sub(b'0'));
+            }
+            match seen.get_mut(number) {
+                Some(seen) if !*seen && entry.kind == abi::KIND_FILE => *seen = true,
+                _ => return Ok(false),
+            }
+            count += 1;
+            position = entry.next;
+        }
+    }
+    let _ = ring.push_directory_read(0, numbers.handles[0], 0, memory, 0, 16);
+    Ok(count == 300 && only_result(ring).err() == Some(abi::ERR_NO_SPACE))
+}
+
+/// Starts this program from the disk.
+fn program_starts_from_file(ring: &mut runtime::Ring, root: u64) -> Result<bool, i64> {
+    let programs = open(ring, root, b"programs", FILE_RIGHTS)?.handles[0];
+    let file = open(ring, programs, b"child", abi::RIGHT_EXECUTE)?;
+    let _ = ring.push_file_load(0, file.handles[0]);
+    let loaded = only_result(ring)?;
+    let image = loaded.handles[0];
+    let mut ok =
+        loaded.length == file.length && runtime::handle_rights(image)? == abi::RIGHT_EXECUTE;
+    let program = runtime::spawn(image, &[], LARGE_EXIT_CODE)?;
+    ok &= runtime::process_wait(program)? == 5;
+    // What can be read can be mapped, but never changed.
+    let file = open(ring, programs, b"child", abi::RIGHT_READ)?;
+    let _ = ring.push_file_load(0, file.handles[0]);
+    let memory = only_result(ring)?.handles[0];
+    ok &= runtime::handle_rights(memory)? == abi::RIGHT_READ | abi::RIGHT_MAP;
+    let address = runtime::memory_map(memory)?;
+    ok &= runtime::read_u64(address, 0) as u32 == u32::from_le_bytes(*b"\x7fELF");
+    ok &= runtime::spawn(memory, &[], 0).err() == Some(abi::ERR_ACCESS_DENIED);
+    Ok(ok)
+}
+
+fn files_refuse_what_they_should(ring: &mut runtime::Ring, root: u64) -> Result<bool, i64> {
+    let mut ok = true;
+    let numbers = open(ring, root, b"numbers", abi::RIGHT_READ)?.handles[0];
+    // `..` is in every directory of the image, and `numbers` must not lead out of itself.
+    let long = [b'a'; abi::MAX_PATH + 1];
+    for (path, error) in [
+        (b"..".as_slice(), abi::ERR_INVALID_ARGUMENT),
+        (b"../initramfs.cpio", abi::ERR_INVALID_ARGUMENT),
+        (b"/..//numbers/1", abi::ERR_INVALID_ARGUMENT),
+        (b"1/..", abi::ERR_INVALID_ARGUMENT),
+        (b"./1", abi::ERR_INVALID_ARGUMENT),
+        (b"", abi::ERR_INVALID_ARGUMENT),
+        (b"//", abi::ERR_INVALID_ARGUMENT),
+        (long.as_slice(), abi::ERR_INVALID_ARGUMENT),
+        (long.as_slice().get(1..).ok_or(9)?, abi::ERR_NOT_FOUND),
+        (b"301", abi::ERR_NOT_FOUND),
+        (b"1\0", abi::ERR_NOT_FOUND),
+        (b"...", abi::ERR_NOT_FOUND),
+        (b"1/2", abi::ERR_NOT_DIRECTORY),
+    ] {
+        ok &= open(ring, numbers, path, abi::RIGHT_READ).err() == Some(error);
+    }
+    ok &= open(ring, root, b"pipe", abi::RIGHT_READ).err() == Some(abi::ERR_UNSUPPORTED);
+    // Links are read and not followed.
+    ok &= open(ring, root, b"link/1", abi::RIGHT_READ).err() == Some(abi::ERR_NOT_DIRECTORY);
+    let link = open(ring, root, b"link", FILE_RIGHTS)?;
+    ok &= (link.kind, link.length) == (abi::KIND_SYMBOLIC_LINK, 7);
+    let (memory, address) = create_mapped(8192).ok_or(6)?;
+    let _ = ring.push_file_read(0, link.handles[0], 0, memory, 0, 100);
+    ok &= only_result(ring)?.length == 7;
+    ok &= runtime::read_u64(address, 0) == u64::from_le_bytes(*b"numbers\0");
+    let _ = ring.push_file_load(0, link.handles[0]);
+    ok &= only_result(ring).err() == Some(abi::ERR_INVALID_ARGUMENT);
+
+    // A handle never gives more than the one that it came from.
+    for (rights, error) in [
+        (FILE_RIGHTS, abi::ERR_ACCESS_DENIED),
+        (
+            abi::RIGHT_READ | abi::RIGHT_DUPLICATE,
+            abi::ERR_ACCESS_DENIED,
+        ),
+        (abi::RIGHT_WRITE, abi::ERR_INVALID_ARGUMENT),
+        (u32::MAX, abi::ERR_INVALID_ARGUMENT),
+    ] {
+        ok &= open(ring, numbers, b"1", rights).err() == Some(error);
+    }
+    let hidden = open(ring, root, b"numbers", abi::RIGHT_EXECUTE)?.handles[0];
+    ok &= open(ring, hidden, b"1", 0).err() == Some(abi::ERR_ACCESS_DENIED);
+    let file = open(ring, numbers, b"1", abi::RIGHT_READ)?.handles[0];
+    let useless = open(ring, numbers, b"1", 0)?.handles[0];
+    let read_only = runtime::handle_duplicate(memory, abi::RIGHT_READ)?;
+    for (handle, target, offset, length, error) in [
+        (useless, memory, 0, 8, abi::ERR_ACCESS_DENIED),
+        (file, read_only, 0, 8, abi::ERR_ACCESS_DENIED),
+        (file, file, 0, 8, abi::ERR_ACCESS_DENIED),
+        (memory, memory, 0, 8, abi::ERR_BAD_HANDLE),
+        (numbers, memory, 0, 8, abi::ERR_INVALID_ARGUMENT),
+        (file, memory, 0, 0, abi::ERR_INVALID_ARGUMENT),
+        (file, memory, 0, 8193, abi::ERR_INVALID_ARGUMENT),
+        (file, memory, 8192, 1, abi::ERR_INVALID_ARGUMENT),
+        (file, memory, 1, u64::MAX, abi::ERR_INVALID_ARGUMENT),
+    ] {
+        let _ = ring.push_file_read(0, handle, 0, target, offset, length);
+        ok &= only_result(ring).err() == Some(error);
+    }
+    let _ = ring.push_file_load(0, useless);
+    ok &= only_result(ring).err() == Some(abi::ERR_ACCESS_DENIED);
+    let _ = ring.push_directory_read(0, file, 0, memory, 0, 100);
+    ok &= only_result(ring).err() == Some(abi::ERR_NOT_DIRECTORY);
+    let _ = ring.push_directory_read(0, numbers, u64::MAX, memory, 0, 100);
+    ok &= only_result(ring).map(|done| done.length) == Ok(0);
+    ok &= open(ring, file, b"1", 0).err() == Some(abi::ERR_NOT_DIRECTORY);
+
+    // No file system, a wrong root, and a partition without the right to start programs.
+    let (journal, _) = find_partition(b"selftest-read").ok_or(5)?;
+    let _ = ring.push_file_system_open(0, journal, 0);
+    ok &= only_result(ring).err() == Some(abi::ERR_UNSUPPORTED);
+    let (block, _) = find_partition(b"selftest-lz4").ok_or(5)?;
+    for byte in [0, 31, 32, 40] {
+        let mut wrong = image_root().ok_or(3)?;
+        *wrong.get_mut(byte).ok_or(9)? ^= 1;
+        let _ = ring.push_checked_open(0, block, 0, &wrong);
+        ok &= matches!(
+            only_result(ring),
+            Err(abi::ERR_DEVICE | abi::ERR_UNSUPPORTED)
+        );
+    }
+    let data_only = runtime::handle_duplicate(block, abi::RIGHT_READ)?;
+    let _ = ring.push_file_system_open(0, data_only, FILE_RIGHTS);
+    ok &= only_result(ring).err() == Some(abi::ERR_ACCESS_DENIED);
+    Ok(ok)
+}
+
+/// Whatever comes out, every operation has to end, and the kernel must have all its memory
+/// back afterwards.
+fn random_file_operations(ring: &mut runtime::Ring, root: u64) -> Result<bool, i64> {
+    let mut random = Random(runtime::clock_read() | 1);
+    let (memory, address) = create_mapped(8192).ok_or(6)?;
+    let (block, _) = find_partition(b"selftest-lz4").ok_or(5)?;
+    let mut handles = [0; 8];
+    for name in [
+        b"numbers".as_slice(),
+        b"numbers/12",
+        b"programs/child",
+        b"link",
+        b"../.",
+    ] {
+        for (index, byte) in name.iter().enumerate() {
+            let place = random.below(8) * 512 + index as u64;
+            runtime::write_u64(address, place as usize, u64::from(*byte));
+        }
+    }
+    let mut waiting = 0;
+    for _ in 0..600 {
+        let mut pick = || match random.below(12) {
+            index @ 0..=7 => handles.get(index as usize).copied().unwrap_or(0),
+            8 | 9 => root,
+            10 => block,
+            _ => memory,
+        };
+        let (handle, target) = (pick(), pick());
+        let opcode = abi::RING_OP_FILE_SYSTEM_OPEN + random.below(5) as u32;
+        let paths = [
+            b"numbers".as_slice(),
+            b"numbers/12",
+            b"programs/child",
+            b"link",
+        ];
+        let mut buffer = if random.below(3) == 0 { memory } else { target };
+        let mut length = random.below(9000);
+        if opcode == abi::RING_OP_OPEN {
+            let path = paths.get(random.below(4) as usize).copied().unwrap_or(b"");
+            (buffer, length) = (path.as_ptr() as u64, path.len() as u64);
+            if random.below(4) == 0 {
+                (buffer, length) = (address + random.below(8000), random.below(100));
+            }
+        } else if opcode == abi::RING_OP_FILE_SYSTEM_OPEN && random.below(2) == 0 {
+            length = 0;
+        }
+        let pushed = ring.push_raw(abi::Submission {
+            id: 0,
+            opcode,
+            flags: match random.below(3) {
+                0 => FILE_RIGHTS,
+                1 => random.below(9000) as u32,
+                _ => random.next() as u32,
+            },
+            channel: handle,
+            buffer,
+            length,
+            reserved: match random.below(3) {
+                0 => 0,
+                1 => random.below(1 << 22),
+                _ => random.next(),
+            },
+        });
+        waiting += u64::from(pushed);
+        let least = if waiting == 8 { 1 } else { 0 };
+        ring.enter(least)?;
+        while let Some(done) = ring.pop_completion() {
+            waiting -= 1;
+            if done.handle_count == 1 {
+                if let Some(slot) = handles.get_mut(random.below(8) as usize) {
+                    if *slot != 0 {
+                        runtime::handle_close(*slot)?;
+                    }
+                    *slot = done.handles[0];
+                }
+            }
+        }
+    }
+    while waiting != 0 {
+        ring.enter(1)?;
+        while ring.pop_completion().is_some() {
+            waiting -= 1;
+        }
+    }
+    Ok(true)
+}
+
+fn run_file_user(number: u64) -> ! {
+    let Some((_, mut ring)) = create_test_ring() else {
+        runtime::exit(1);
+    };
+    let root = match open_image(&mut ring, number % 3) {
+        Ok(root) => root,
+        Err(error) => runtime::exit(20 + error.abs()),
+    };
+    let checks: [fn(&mut runtime::Ring, u64) -> Result<bool, i64>; 5] = [
+        file_has_the_same_contents,
+        directory_is_complete,
+        program_starts_from_file,
+        files_refuse_what_they_should,
+        random_file_operations,
+    ];
+    for (index, check) in checks.iter().enumerate() {
+        let result = check(&mut ring, root);
+        if result != Ok(true) {
+            let error = result.err().map_or(0, i64::abs);
+            runtime::exit((index as i64 + 2) * 20 + error);
+        }
+    }
+    runtime::exit(0)
+}
+
+/// Ends while the kernel still opens and loads files for it.
+fn run_exiting_file_reader() -> ! {
+    let Some((_, mut ring)) = create_test_ring() else {
+        runtime::exit(1);
+    };
+    let ready = open_image(&mut ring, 2).and_then(|root| {
+        let file = open(&mut ring, root, b"initramfs.cpio", abi::RIGHT_READ)?.handles[0];
+        for id in 0..4 {
+            if !ring.push_file_load(id, file) || !ring.push_open(4 + id, root, b"numbers/7", 0) {
+                return Err(1);
+            }
+        }
+        ring.enter(0)
+    });
+    runtime::exit(i64::from(ready.is_err()))
 }
 
 /// Writes numbered records, each with a flush before its number and one after it. When the

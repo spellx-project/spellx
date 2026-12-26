@@ -11,9 +11,9 @@ Everything here runs on a computer without a board, and CI runs all of it for ev
 | the shell, the display or the keys | also `scripts/run-qemu-console.sh` |
 | the scheduler, interrupts or the number of CPUs | also `scripts/run-qemu-a30s-topology.sh` |
 
-You need rustup and `dtc` for the first line, and QEMU, `sfdisk`, `mkfs.erofs` and `veritysetup` for the others. On
+You need rustup and `dtc` for the first line, and QEMU, `cpio`, `sfdisk`, `mkfs.erofs` and `veritysetup` for the others. On
 Debian and Ubuntu, these are the packages `device-tree-compiler`, `qemu-system-arm`,
-`qemu-system-misc`, `fdisk`, `erofs-utils` and `cryptsetup-bin`.
+`qemu-system-misc`, `cpio`, `fdisk`, `erofs-utils` and `cryptsetup-bin`.
 
 ## Without QEMU
 
@@ -70,8 +70,8 @@ random things to each other and are ended in the middle of it. Afterwards the ke
 many objects as before.
 
 The script gives the kernel two disk images. The kernel and programs read and write them from all CPUs,
-and a program is started from a file system on one of them. One image has a hash tree. The kernel changes
-a bit of it on the disk and has to notice.
+open files and directories in the file systems on them and start programs from there. One image has a
+hash tree. The kernel changes a bit of it on the disk and has to notice.
 
 Each test prints one line, and the last line is the verdict:
 

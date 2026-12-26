@@ -221,7 +221,8 @@ fails with `ERR_INVALID_ARGUMENT` if the memory object is too small or does not 
 | -9 | `ERR_UNSUPPORTED` | not possible with this object |
 | -10 | `ERR_NOT_FOUND` | nothing has this name or number |
 | -11 | `ERR_CANCELED` | the operation or the group has been ended |
-| -12 | `ERR_DEVICE` | the disk has failed |
+| -12 | `ERR_DEVICE` | the disk has failed, or something on it is damaged |
+| -13 | `ERR_NOT_DIRECTORY` | a name in the middle of a path is no directory |
 | 0 | `EXIT_NORMAL` | the program ended by itself |
 | 253 | `EXIT_KILLED` | another program ended it |
 | 254 | `EXIT_FAULT` | it did something that the CPU refused |
@@ -257,6 +258,7 @@ A handle is `(generation << 32) | place`. The first handles of a program have th
 | `MAX_GROUP_SHARE` | 10000, the largest share |
 | `PARTITION_INFO_SIZE` | 160 bytes for the description of a partition |
 | `MAX_PARTITION_NAME` | 108 bytes in the name of a partition |
+| `MAX_PATH` | 1024 bytes in the path of a file |
 | `USER_STACK_TOP` | `0x0010_0000`, the end of the stack |
 | `USER_STACK_PAGES` | 16 pages of stack |
 | `USER_MMAP_BASE` | `0x1000_0000`, the first address of a mapping |

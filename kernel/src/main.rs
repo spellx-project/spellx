@@ -38,6 +38,7 @@ mod alarms;
 #[cfg_attr(any(feature = "selftest-wx", feature = "a30s-probe"), allow(dead_code))]
 mod disks;
 mod elf;
+mod files;
 #[cfg(feature = "selftest")]
 mod latency;
 #[cfg_attr(any(feature = "selftest-wx", feature = "a30s-probe"), allow(dead_code))]
@@ -1377,6 +1378,12 @@ fn kmain(context: framework::BootContext) -> ! {
                             "selftest: programs on disks pass={programs}\n"
                         ));
                         passed &= programs;
+                        let root = context.command_line.and_then(disks::selftest_root);
+                        let files = root.is_some_and(|root| {
+                            userland::run_file_scenario(user_images::CHILD_IMAGE, root)
+                        });
+                        print_args(format_args!("selftest: programs on files pass={files}\n"));
+                        passed &= files;
                         let journals = userland::run_journal_scenario(user_images::CHILD_IMAGE);
                         print_args(format_args!("selftest: journals pass={journals}\n"));
                         passed &= journals;

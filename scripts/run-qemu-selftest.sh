@@ -170,6 +170,7 @@ for expected in \
     "selftest: user preemption pass=true" \
     "selftest: late start of a time slice pass=true" \
     "selftest: placement " \
+    "selftest: programs spread over cpus programs=" \
     "selftest: scheduler " \
     "selftest: user memory free_before=" \
     "selftest: watchdog " \

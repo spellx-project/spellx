@@ -891,9 +891,15 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         placement.promoted,
         placement.pass
     ));
+    let balance = userland::run_balance_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: programs spread over cpus programs={} spread_ms={:?} pass={}\n",
+        balance.programs, balance.spread_ms, balance.pass
+    ));
     let scheduler = userland::scheduler_stats();
     let scheduler_ok = user_preempt_ok
         && placement.pass
+        && balance.pass
         && scheduler.small_placements > 0
         && scheduler.tickless_idle_entries > 0;
     print_args(format_args!(

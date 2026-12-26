@@ -108,6 +108,11 @@ mod policy {
                 candidates.push(*id);
             }
         }
+        if best_load > MIGRATION_LOAD_PENALTY {
+            if let Some(idle) = choose_idle(false) {
+                return idle;
+            }
+        }
         if candidates.is_empty() {
             return online.first().copied().unwrap_or(0);
         }
@@ -141,6 +146,33 @@ mod policy {
             }
         }
         target
+    }
+
+    /// A CPU without work: the fastest for a program that has much to compute, and the slowest
+    /// for others.
+    pub fn choose_idle(fast: bool) -> Option<usize> {
+        let idle = (0..cpu::count().min(MAX_CPUS)).filter(|id| {
+            cpu::is_online(*id) && super::is_idle(*id) && cpu_load(*id) == MIGRATION_LOAD_PENALTY
+        });
+        if fast {
+            idle.max_by_key(|id| cpu::capacity(*id))
+        } else {
+            idle.min_by_key(|id| cpu::capacity(*id))
+        }
+    }
+
+    /// Where a program goes on that has used up its time slice on `current`.
+    pub fn choose_after_slice(current: usize, promoted: bool) -> usize {
+        let others_wait = cpu_load(current) > MIGRATION_LOAD_PENALTY
+            || super::tasks::runnable(current, Priority::Normal);
+        match choose_idle(promoted) {
+            Some(idle)
+                if others_wait || promoted && cpu::capacity(idle) > cpu::capacity(current) =>
+            {
+                idle
+            }
+            _ => current,
+        }
     }
 }
 
@@ -1888,7 +1920,7 @@ pub fn alarm_reached(key: SlabKey, id: AlarmId) {
     if sleeps {
         let cpu = make_runnable(&mut state, 0);
         drop(state);
-        enqueue_on_cpu(cpu, key, &process);
+        enqueue_woken(cpu, key, &process);
         return;
     }
     drop(state);
@@ -1920,7 +1952,7 @@ fn wake_ring_waiters_process(process: &ProcessObject) {
         }
         let cpu = make_runnable(&mut state, available as usize);
         drop(state);
-        enqueue_on_cpu(cpu, process.key(), process);
+        enqueue_woken(cpu, process.key(), process);
     }
 }
 
@@ -1998,7 +2030,7 @@ fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey
             state.state = ProcessState::Runnable;
             state.last_cpu
         };
-        enqueue_on_cpu(cpu, key, process);
+        enqueue_woken(cpu, key, process);
         return;
     }
 }
@@ -2051,7 +2083,7 @@ fn wake_waiters_of(event_object: &EventObject, event: ObjectKey) {
             if waiting && take_signal(event_object) {
                 let cpu = make_runnable(&mut state, 0);
                 drop(state);
-                enqueue_on_cpu(cpu, key, process);
+                enqueue_woken(cpu, key, process);
             }
             event_object.signaled.load(Ordering::Acquire) > 0 || get_event(event.slot).is_none()
         },
@@ -2089,7 +2121,7 @@ fn wake_process_waiters(dead_key: SlabKey, exit_code: i64) {
             if waiting {
                 let cpu = make_runnable(&mut state, exit_code as usize);
                 drop(state);
-                enqueue_on_cpu(cpu, key, process);
+                enqueue_woken(cpu, key, process);
             }
             true
         },
@@ -2432,7 +2464,22 @@ fn enqueue_on_cpu(cpu: usize, key: SlabKey, process: &ProcessObject) {
     }
 }
 
-fn place_runnable(cpu: usize, key: SlabKey, process: &ProcessObject) {
+/// Continues a process that has waited, on the CPU where it ran last. If others already wait
+/// there, it goes to a CPU that has nothing to do.
+fn enqueue_woken(last: usize, key: SlabKey, process: &ProcessObject) {
+    let others_wait =
+        cpu_scheduler(last).is_some_and(|scheduler| !scheduler.queue.lock().is_empty());
+    // A CPU that has not left the process yet still uses its page tables, and the process
+    // could end somewhere else in the meantime.
+    let cpu = if others_wait && current_process_key(last) != Some(key) {
+        let promoted = process.state.lock().promoted;
+        policy::choose_idle(promoted).unwrap_or(last)
+    } else {
+        last
+    };
+    if cpu != last {
+        MIGRATION_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
     enqueue_on_cpu(cpu, key, process);
 }
 
@@ -2533,17 +2580,15 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         state.queued_on = None;
         if full_slice {
             state.full_slices = state.full_slices.saturating_add(1);
-            if !state.promoted && state.full_slices >= policy::PROMOTE_AFTER_FULL_SLICES {
-                if let Some(target) = policy::choose_promotion(cpu) {
-                    state.promoted = true;
-                    PROMOTION_COUNT.fetch_add(1, Ordering::AcqRel);
-                    target
-                } else {
-                    cpu
-                }
-            } else {
-                cpu
+            let promotion = (!state.promoted
+                && state.full_slices >= policy::PROMOTE_AFTER_FULL_SLICES)
+                .then(|| policy::choose_promotion(cpu))
+                .flatten();
+            if promotion.is_some() {
+                state.promoted = true;
+                PROMOTION_COUNT.fetch_add(1, Ordering::AcqRel);
             }
+            promotion.unwrap_or_else(|| policy::choose_after_slice(cpu, state.promoted))
         } else {
             cpu
         }
@@ -3664,7 +3709,7 @@ fn start_created_process(slot: SlabKey, process: &ProcessObject, placement: Opti
     if cpu::capacity(cpu).max(1) == min_capacity {
         SMALL_PLACEMENT_COUNT.fetch_add(1, Ordering::AcqRel);
     }
-    place_runnable(cpu, slot, process);
+    enqueue_on_cpu(cpu, slot, process);
 }
 
 fn spawn_kernel_process(
@@ -5591,6 +5636,60 @@ pub fn run_late_start_scenario(child_image: &'static [u8]) -> bool {
     LONG_START.store(target, Ordering::Relaxed);
     let ran = time_program(child_image, 3, target).is_some();
     ran && PREEMPTION_COUNT.load(Ordering::Acquire) > before
+}
+
+pub struct BalanceReport {
+    pub programs: usize,
+    /// Until every program had a CPU of its own.
+    pub spread_ms: Option<u128>,
+    pub pass: bool,
+}
+
+/// Starts as many programs as there are CPUs, all on one CPU. They have to spread.
+pub fn run_balance_scenario(child_image: &'static [u8]) -> BalanceReport {
+    const ENDLESS: u64 = 39;
+    const LIMIT: Duration = Duration::from_secs(5);
+    let programs = policy::online_cpus().len();
+    let own = cpu::current_id();
+    let started: Vec<SlabKey> = (0..programs)
+        .filter_map(|_| spawn_pinned_on_cpu(child_image, ENDLESS, own).ok())
+        .collect();
+    let running = || {
+        (0..cpu::count().min(MAX_CPUS))
+            .filter(|cpu| {
+                let current = current_process_key(*cpu);
+                current.is_some_and(|key| started.contains(&key))
+                    || cpu_scheduler(*cpu).is_some_and(|scheduler| {
+                        scheduler
+                            .queue
+                            .lock()
+                            .iter()
+                            .any(|key| started.contains(key))
+                    })
+            })
+            .count()
+    };
+    let start = framework::arch::timer_counter();
+    let spread = run_until(LIMIT, || running() == programs);
+    let ticks = framework::arch::timer_counter().wrapping_sub(start);
+    let spread_ms =
+        spread.then(|| timer::ticks_to_duration(ticks, Timer::frequency_hz()).as_millis());
+    for key in &started {
+        if let Some(process) = get_process(*key) {
+            kill_process(*key, &process);
+        }
+    }
+    let ended = run_until(LIMIT, || {
+        started.iter().all(|key| {
+            get_process(*key).is_none_or(|process| process.state.lock().state == ProcessState::Dead)
+        })
+    });
+    reap_pinned();
+    BalanceReport {
+        programs,
+        spread_ms,
+        pass: started.len() == programs && spread && ended,
+    }
 }
 
 /// Two processes on one CPU that keep different values in every floating-point

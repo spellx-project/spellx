@@ -310,6 +310,12 @@ Each CPU has its own run queue. There is no global queue and no global lock.
   slices there, it moves once to a faster CPU.
 - A woken process returns to the CPU it ran on last. That CPU is interrupted only if
   it is idle.
+- When a process has used up its slice and others wait on its CPU, it continues on a CPU that
+  has nothing to do. A woken process does the same if others already wait where it ran last.
+  A process that computes much prefers a faster CPU, also when nobody waits.
+
+Work moves only at these moments, so two programs that take turns with short messages stay on
+one CPU, and a CPU without work never wakes up to look for some.
 
 A process that blocks marks itself as blocked and then looks once more for what it
 waits for. The other side stores its data first and looks for waiters afterwards. A

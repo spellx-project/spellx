@@ -1,0 +1,29 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+
+# Design decisions
+
+An RFC describes a change that breaks an interface, or a large new part of the kernel, before it is
+written. It says what the alternatives were and why they lost.
+
+An RFC is the record of a decision and is not updated when the code moves on. How things work today is
+in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md).
+
+| RFC | Decision | State |
+|---|---|---|
+| [0001](0001-driver-metadata-and-boot-context.md) | Drivers and boards describe themselves in TOML, and registers have types | in use |
+| [0002](0002-runtime-boot-base.md) | The kernel finds out where it was loaded | in use |
+| [0003](0003-in-place-devicetree-walk.md) | The devicetree is read in place, and stacks have a guard page | in use |
+| [0004](0004-handles-ipc-and-user-mode.md) | Programs get handles, channels and rings | in use |
+| [0005](0005-interface-definition-language.md) | Messages are described in a language of their own | in use |
+| [0006](0006-storage.md) | Disks, partitions and file systems | in use, without the eMMC of the phone and without verification |
+| [0007](0007-program-clocks-and-timers.md) | Programs have a clock, and a ring waits for everything | in use |
+| [0008](0008-ending-programs.md) | A program can end others, one by one or as a group | in use |
+| [0009](0009-limits-for-groups.md) | A group has limits for memory and for the number of its programs | in use |
+| [0010](0010-shares-of-the-cpus.md) | CPUs divide their time among groups | in use |
+
+## Writing one
+
+1. Copy [the template](0000-template.md) to the next free number.
+2. Keep it short. Say what breaks and what you decided against.
+3. Send it together with the change, or before it if you want to hear opinions first.
+4. Name the number in the body of the commit, and add a line to the table above.

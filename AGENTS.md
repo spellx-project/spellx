@@ -1,56 +1,44 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 
-# Guidelines for Agents
+# Guidelines for agents
 
-These rules apply to automated agents and human contributors working in this repository.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rules for code, commits and documentation. They apply to
+everybody. This page adds what an agent needs to know.
 
-## Layout
+## Where things are
 
-- `framework/`: boot, MMIO, interrupts, FDT parsing, executor and other primitives. The only directory that may contain `unsafe`. The programs in `framework/userspace/` belong to it.
-- `kernel/`: kernel services and the bare-metal binary.
-- `class/<class>/`: traits shared by every driver of a kind, for example `class/serial/`.
-- `drivers/<class>/<name>/`: one driver per crate, for example `drivers/serial/pl011/`.
-- `bus/`: bus cores, one crate each, for example `bus/virtio/`. Controller and device drivers on a bus are separate crates with explicit dependencies.
-- `storage/`: partitions and file systems. Everything they read is untrusted input.
-- `chips/`: support shared by boards with the same SoC.
-- `devices/<name>/`: board definitions with `device.toml` and a devicetree.
-- `tools/metadata/`: host crate that parses and validates `device.toml` and `driver.toml` and generates driver tables at build time.
-- `idl/`: interface definitions and the code generator.
-- `docs/`: design documents. `docs/ARCHITECTURE.md` is the entry, `docs/writing-a-driver.md` and `docs/adding-a-board.md` are guides, and driver documentation is under `docs/drivers/`. Change them together with the code they describe.
-- `docs/rfc/`: RFCs for breaking changes, with `0000-template.md` as the template.
+| Path | What |
+|---|---|
+| `framework/src/` | boot, memory, traps, tasks, scheduling. The only place for `unsafe`, see `ci/unsafe-allowlist` |
+| `framework/userspace/` | the programs, one folder each. `runtime/` is their library, `child/` their tests |
+| `framework/src/user_abi.rs` | the numbers that the kernel and programs share |
+| `kernel/src/userland.rs` | system calls, handles, channels, rings, processes |
+| `kernel/src/main.rs` | the start of the kernel and most of the selftest |
+| `kernel/build.rs` | choice of the board, generated driver tables, programs, initramfs |
+| `class/`, `drivers/`, `bus/` | the interface of each kind of driver, the drivers, the buses |
+| `storage/` | partitions, EROFS, LZ4. Everything they read may be hostile |
+| `devices/`, `chips/` | boards, and facts about chips with their sources |
+| `tools/metadata/` | the rules for `device.toml` and `driver.toml` |
+| `docs/README.md` | the index of the documentation |
 
-## Code rules
+## Working
 
-- Every source file starts with an SPDX license identifier: `GPL-2.0-only` for kernel, framework, drivers, chips and devices, and `MIT OR Apache-2.0` for IDL, SDK and client libraries.
-- Only crates under `framework/` may use `unsafe`. Each such crate must be allowlisted by directory prefix in `ci/unsafe-allowlist`, and `scripts/check-unsafe.sh` fails CI on unsafe code anywhere else. Every other crate keeps `#![forbid(unsafe_code)]`.
-- Do not copy code from other kernels. Use datasheets, specifications and public documentation, and name the source in the commit message.
-- Comments explain why, not what. Do not add filler comments, restate the code or leave commented-out code.
-- Drivers are safe and asynchronous: methods return futures with `Result` errors. Do not use `panic!`, `unwrap`, `expect` or slice indexing; return an error instead.
-- Hardware access goes through the framework's safe abstractions (`MmioRegion`, `Irq`), never through raw pointers or inline assembly.
-- Driver bindings use `[[match]]` entries in `driver.toml`, either a devicetree `compatible` string or bus IDs (`bus`, `vendor`, `product`, `class`). Driver quirks use `[[quirks]]` entries with `name`, `documentation`, `test` and exactly one selector, `ids` or `family`. Metadata validation lives in `tools/metadata`.
-- Kernel driver crates are optional and selected by board features `qemu-virt-aarch64`, `qemu-virt-aarch64-gic-v2`, `qemu-virt-riscv64` and `galaxy-a30s`. Pass the matching board feature to build and clippy commands.
-- Internal interfaces and the IDL are unstable before 1.0. A breaking change needs a short RFC in `docs/rfc/` using `docs/rfc/0000-template.md`, and the commit message must mark the RFC number.
-- List any new dependency in the commit message and explain why it is needed.
+- Read the page that describes a part before you change it, and change the page with the code.
+- Pass the feature of a board to every build of the kernel. Without one it does not build.
+- Facts about hardware need a source. If you have none, say so and do not guess.
+- A change of an interface needs an RFC first, see `docs/rfc/README.md`.
+- Do not push, flash a device or change files outside the repository unless you were asked to.
 
-## Commits
+## Before you report
 
-- Make small, focused commits, one logical change per commit.
-- Subject line: `area: short description`, under 72 characters, for example `drivers: add PL011 serial driver`.
-- The body explains what changed and why.
-- Breaking changes mark the RFC number in the commit body.
-- Sign off every commit with `git commit -s` (Developer Certificate of Origin).
-- Do not push. Leave commits local unless the user explicitly asks for a push.
-
-## Verification
-
-Before reporting a change as done, run the checks under "Before a commit" in `docs/testing.md`, and the QEMU scripts that cover the change. For anything in `framework/` or `kernel/`, these are at least:
+Run `scripts/check.sh` and the QEMU scripts for your change, see `docs/testing.md`. For the kernel or the
+framework, these are at least:
 
 ```sh
-scripts/run-qemu-selftest.sh aarch64
-scripts/run-qemu-selftest.sh riscv64
+SELFTEST_LIGHT_LOAD=1 scripts/run-qemu-selftest.sh aarch64
+SELFTEST_LIGHT_LOAD=1 scripts/run-qemu-selftest.sh riscv64
 scripts/run-qemu-console.sh aarch64
 ```
 
-The selftest measures timing, so run it while the computer is otherwise idle and set `SELFTEST_LIGHT_LOAD=1`.
-
-Report any command that could not be run and why. Do not claim a check passed without running it.
+The selftest measures time, so nothing else should run next to it. Say which commands you have run, and
+which you could not run and why. A check that did not run has not passed.

@@ -4,9 +4,8 @@
 
 ## Testing
 
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --workspace --all-targets`
-- [ ] Builds for aarch64 and riscv64
-- [ ] Booted in QEMU (if relevant)
+- [ ] `scripts/check.sh`
+- [ ] `scripts/run-qemu-selftest.sh` for `aarch64` and `riscv64`, if the kernel, the framework or a program has changed
+- [ ] the documentation says the same as the code
 
 All commits are signed off (`git commit -s`).

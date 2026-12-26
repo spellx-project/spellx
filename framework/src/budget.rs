@@ -114,13 +114,18 @@ impl Charge {
         }
     }
 
-    /// Fails if a limit is in the way.
-    pub fn new(budget: Option<&Arc<Budget>>, resource: Resource, amount: usize) -> Option<Self> {
-        let mut charge = Self {
+    /// Nothing yet, for something that grows.
+    pub fn empty(budget: Option<&Arc<Budget>>, resource: Resource) -> Self {
+        Self {
             budget: budget.cloned(),
             resource,
             amount: 0,
-        };
+        }
+    }
+
+    /// Fails if a limit is in the way.
+    pub fn new(budget: Option<&Arc<Budget>>, resource: Resource, amount: usize) -> Option<Self> {
+        let mut charge = Self::empty(budget, resource);
         charge.grow(amount).then_some(charge)
     }
 

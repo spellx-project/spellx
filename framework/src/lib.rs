@@ -25,6 +25,7 @@ pub mod fdt;
 pub mod font;
 pub mod framebuffer;
 pub mod gicv3;
+pub mod handles;
 pub mod initramfs;
 pub mod ipi;
 pub mod irq;

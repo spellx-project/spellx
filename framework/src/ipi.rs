@@ -3,6 +3,7 @@
 //! Inter-processor interrupts for wakeup and reschedule.
 
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cpu;
 use crate::spin::IrqSpinLock;
@@ -25,6 +26,9 @@ impl fmt::Display for IpiError {
         })
     }
 }
+
+/// The CPUs that have been asked for the calls they are in, as bits.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 static HANDLER: IrqSpinLock<Option<fn()>> = IrqSpinLock::new(None);
 
@@ -74,11 +78,45 @@ pub fn send(target_cpu: usize) -> Result<(), IpiError> {
     }
 }
 
+/// Asks another CPU to print the calls it is in. Nothing comes from one that has its
+/// interrupts masked.
+pub fn ask_for_calls(target_cpu: usize) {
+    ASKED.fetch_or(1 << target_cpu, Ordering::Relaxed);
+    let _ = send(target_cpu);
+}
+
+/// Takes the question back, because what the CPU does now would be a misleading answer.
+pub fn forget_calls(target_cpu: usize) {
+    ASKED.fetch_and(!(1 << target_cpu), Ordering::Relaxed);
+}
+
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+fn answer_with_calls(cpu_id: usize) {
+    let own = 1 << cpu_id;
+    if ASKED.load(Ordering::Relaxed) & own == 0
+        || ASKED.fetch_and(!own, Ordering::Relaxed) & own == 0
+    {
+        return;
+    }
+    let mut report = crate::log::Text::<4096>::new();
+    let _ = fmt::Write::write_fmt(&mut report, format_args!("cpu {cpu_id} "));
+    crate::backtrace::write(&mut report);
+    crate::console::write_report(report.as_bytes());
+}
+
 /// Runs the per-CPU IPI action; called from the controller or trap dispatcher.
 pub(crate) fn handle() {
     let cpu_id = cpu::current_id();
     cpu::note_ipi_wake(cpu_id);
     cpu::ipi_probe_arrive(cpu_id, crate::arch::timer_counter());
+    #[cfg(all(
+        target_os = "none",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    answer_with_calls(cpu_id);
     let handler = *HANDLER.lock();
     if let Some(handler) = handler {
         handler();

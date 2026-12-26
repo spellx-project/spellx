@@ -159,6 +159,10 @@ fn check_others(own: usize) -> Duration {
             let _ = framework::pstore::write_error_record(line.as_bytes());
         }
         framework::console::write_report(line.as_bytes());
+        match report.finding {
+            Finding::Stuck(_) => framework::ipi::ask_for_calls(report.cpu),
+            Finding::Back => framework::ipi::forget_calls(report.cpu),
+        }
     }
     let Some(rounds) = IDLE_ROUNDS.get(own) else {
         return LONGEST_INTERVAL;

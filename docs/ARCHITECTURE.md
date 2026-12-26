@@ -369,7 +369,8 @@ cpu 2 has not reacted for 12004 ms, program 2, system call 2, locks made at kern
 
 The locks are those that the CPU holds or waits for, the last one at the end, and are only
 known with debug assertions. Usually several CPUs are reported, because they wait for a lock
-of the one that causes it: the one in a system call is the first to look at. The check runs
+of the one that causes it: the one in a system call is the first to look at. A CPU that still
+takes interrupts then prints the calls it is in, as after a panic. The check runs
 in the timer interrupt and uses neither the heap nor a table of the kernel, so it still works
 when their locks are the problem. Nothing is stopped or reset.
 

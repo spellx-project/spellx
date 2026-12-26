@@ -821,6 +821,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: limits for groups code={limits_code} pass={limited}\n"
     ));
+    let (shares_code, shared) = userland::run_shares_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: shares of groups code={shares_code} pass={shared}\n"
+    ));
     let (crowds_code, crowds) = userland::run_crowds_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: random programs code={crowds_code} pass={crowds}\n"
@@ -995,6 +999,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && killed
         && nested
         && limited
+        && shared
         && crowds
         && damaged
         && placement.pass

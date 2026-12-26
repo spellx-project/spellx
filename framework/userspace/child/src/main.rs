@@ -43,6 +43,7 @@ fn main(arg: u64) -> ! {
         48 => run_taker(),
         49 => run_limited_starter(),
         50 => run_crowds(),
+        52 => run_sharers(),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
     }
@@ -372,6 +373,64 @@ fn run_limited_starter() -> ! {
     runtime::exit(i64::from(refused != Ok(true)))
 }
 
+fn run_sharers() -> ! {
+    let mut failed = 0;
+    let mut check = |number, pass: bool| {
+        if !pass && failed == 0 {
+            failed = number;
+        }
+    };
+    if check_shares(&mut check).is_err() {
+        check(100, false);
+    }
+    runtime::exit(failed)
+}
+
+/// Keeps all CPUs busy with programs of two groups, one of which has the larger share.
+fn check_shares(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    const PROGRAMS: usize = 16;
+    const LARGE: u32 = 3 * abi::DEFAULT_GROUP_SHARE;
+    let image = abi::initial_handle(0);
+    let used = |group| runtime::group_usage(group, abi::RESOURCE_CPU_TIME);
+
+    let [large, small] = [runtime::group_create()?, runtime::group_create()?];
+    check(1, used(large) == Ok(0));
+    check(
+        2,
+        runtime::group_share(large, 0) == Err(abi::ERR_INVALID_ARGUMENT),
+    );
+    let too_much = runtime::group_share(large, abi::MAX_GROUP_SHARE + 1);
+    check(3, too_much == Err(abi::ERR_INVALID_ARGUMENT));
+    let weak = runtime::handle_duplicate(large, abi::RIGHT_READ | abi::RIGHT_WRITE)?;
+    check(
+        4,
+        runtime::group_share(weak, 1) == Err(abi::ERR_ACCESS_DENIED),
+    );
+    check(5, runtime::group_share(image, 1).is_err());
+    runtime::handle_close(weak)?;
+
+    runtime::group_share(large, LARGE)?;
+    for index in 0..PROGRAMS {
+        // New programs go to one CPU after the other, so each gets some of both groups.
+        let group = if index < PROGRAMS / 2 { large } else { small };
+        let program = start_with(group, Some(image), *ENDLESS.start())?;
+        runtime::handle_close(program)?;
+    }
+    // They have to find a CPU first.
+    runtime::sleep_until(runtime::clock_read() + 100_000_000, 0)?;
+    let before = [used(large)?, used(small)?];
+    runtime::sleep_until(runtime::clock_read() + 300_000_000, 0)?;
+    let ran = [used(large)? - before[0], used(small)? - before[1]];
+    check(6, ran[1] > 0);
+    // How the programs lie on the CPUs moves this around the real ratio. The tests of `share`
+    // in the framework check it on one CPU.
+    let tenths = (ran[0] * 10 / ran[1].max(1)).min(100);
+    check(101 + tenths as i64, (15..=90).contains(&tenths));
+    runtime::kill(large)?;
+    runtime::kill(small)?;
+    Ok(())
+}
+
 /// Limits groups and starts programs in them that want more.
 fn run_limiter() -> ! {
     let mut failed = 0;
@@ -441,7 +500,7 @@ fn check_limits(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
     check(12, runtime::group_limit(weak, MEMORY, 0) == Err(abi::ERR_ACCESS_DENIED));
     check(13, used(weak, MEMORY) == Err(abi::ERR_ACCESS_DENIED));
     check(14, runtime::group_limit(group, 2, 0) == Err(abi::ERR_INVALID_ARGUMENT));
-    check(15, used(group, 2) == Err(abi::ERR_INVALID_ARGUMENT));
+    check(15, used(group, 3) == Err(abi::ERR_INVALID_ARGUMENT));
     check(16, used(image, MEMORY).is_err());
     runtime::handle_close(weak)?;
 
@@ -1562,9 +1621,9 @@ fn run_abuse() -> ! {
     let mut round = 0u32;
     while round < 6_000 {
         // Exit is left out, and so are the calls that wait: read and the two waits.
-        let number = match random.below(28) {
+        let number = match random.below(31) {
             0 | 3 | 11 | 14 => 1,
-            value if value < 24 => value,
+            value if value < 27 => value,
             _ => random.next(),
         };
         let mut args = [0u64; 6];
@@ -1625,6 +1684,7 @@ fn start_crowd(random: &mut Random) -> Result<(), i64> {
     let group = runtime::group_create()?;
     runtime::group_limit(group, abi::RESOURCE_MEMORY, 8 * 1024 * 1024)?;
     runtime::group_limit(group, abi::RESOURCE_PROGRAMS, 12)?;
+    runtime::group_share(group, 1 + random.below(1000) as u32)?;
     let (first, second) = runtime::channel_create()?;
     let event = runtime::event_create()?;
     let shared = [
@@ -1777,7 +1837,7 @@ fn run_crowd_member(seed: u64) -> ! {
                 for (slot, handle) in near.iter_mut().zip(handles) {
                     *slot = handle;
                 }
-                let number = 1 + random.below(24);
+                let number = 1 + random.below(26);
                 let mut args = [0; 6];
                 for slot in &mut args {
                     *slot = random_argument(&mut random, &near, area);

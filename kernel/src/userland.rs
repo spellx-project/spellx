@@ -16,6 +16,7 @@ use framework::framebuffer::{DamageRect, Framebuffer};
 use framework::initramfs;
 use framework::mm::paging::{Mapping, PAGE_SIZE};
 use framework::mm::{FrameSpan, SharedBytes};
+use framework::share::{Clock, RunQueue, Share};
 use framework::slab::{Slab, SlabKey};
 use framework::spin::SpinLock;
 use framework::task::Priority;
@@ -722,6 +723,7 @@ struct ProcessStateData {
     ring_sequence: u64,
     queued_on: Option<usize>,
     last_cpu: usize,
+    clock: Clock,
     full_slices: u32,
     promoted: bool,
 }
@@ -734,6 +736,7 @@ struct GroupObject {
     members: SpinLock<GroupMembers>,
     /// What the processes and the groups inside use.
     budget: Arc<Budget>,
+    share: Arc<Share>,
     /// What the group itself takes from the one around it.
     _charge: Charge,
     refs: AtomicU32,
@@ -747,6 +750,8 @@ struct GroupMembers {
 }
 
 impl GroupObject {
+    const COST: usize = object_cost::<Self>() + object_cost::<Share>();
+
     /// Creates a group inside `parent`.
     fn new(parent: Option<Arc<GroupObject>>) -> Result<Arc<Self>, i64> {
         let depth = parent.as_ref().map_or(1, |parent| parent.depth + 1);
@@ -754,10 +759,11 @@ impl GroupObject {
             return Err(ERR_NO_SPACE);
         }
         let around = parent.as_ref().map(|parent| &parent.budget);
-        let charge =
-            Charge::new(around, Resource::Memory, object_cost::<Self>()).ok_or(ERR_NO_MEMORY)?;
+        let charge = Charge::new(around, Resource::Memory, Self::COST).ok_or(ERR_NO_MEMORY)?;
+        let share = parent.as_ref().map(|parent| parent.share.clone());
         let group = Arc::new(Self {
             budget: Arc::new(Budget::new(around.cloned())),
+            share: Arc::new(Share::new(share)),
             _charge: charge,
             parent,
             depth,
@@ -846,6 +852,7 @@ impl ProcessObject {
                 ring_sequence: 0,
                 queued_on: None,
                 last_cpu: 0,
+                clock: Clock::new(),
                 full_slices: 0,
                 promoted: false,
             }),
@@ -859,6 +866,10 @@ impl ProcessObject {
     /// Takes memory from the limits of its group.
     fn charge(&self, bytes: usize) -> Result<Charge, i64> {
         charge_group(self.group.as_deref(), Resource::Memory, bytes).ok_or(ERR_NO_MEMORY)
+    }
+
+    fn share(&self) -> Option<&Arc<Share>> {
+        self.group.as_ref().map(|group| &group.share)
     }
 
     fn key(&self) -> SlabKey {
@@ -880,7 +891,9 @@ impl ProcessObject {
 }
 
 struct CpuScheduler {
-    queue: SpinLock<VecDeque<SlabKey>>,
+    queue: SpinLock<RunQueue<SlabKey>>,
+    /// When the program that runs got the CPU, or 0.
+    since: AtomicU64,
     current: SpinLock<Option<SlabKey>>,
     idle: AtomicBool,
     preempt: AtomicBool,
@@ -897,7 +910,8 @@ const NO_CALL: u64 = u64::MAX;
 impl CpuScheduler {
     const fn new() -> Self {
         Self {
-            queue: SpinLock::new(VecDeque::new()),
+            queue: SpinLock::new(RunQueue::new()),
+            since: AtomicU64::new(0),
             current: SpinLock::new(None),
             idle: AtomicBool::new(true),
             preempt: AtomicBool::new(false),
@@ -2445,18 +2459,15 @@ fn enqueue_on_cpu(cpu: usize, key: SlabKey, process: &ProcessObject) {
             state.queued_on = None;
             return;
         }
-        if let Some(queued) = state.queued_on {
-            if queued != cpu {
-                state.queued_on = None;
-            } else {
-                return;
-            }
+        if state.queued_on == Some(cpu) {
+            return;
         }
         state.queued_on = Some(cpu);
         state.last_cpu = cpu;
-    }
-    if index.queue.lock().iter().all(|queued| *queued != key) {
-        index.queue.lock().push_back(key);
+        let mut queue = index.queue.lock();
+        if !queue.contains(key) {
+            queue.push(cpu, key, process.share(), &mut state.clock);
+        }
     }
     sleep_wake_fence();
     if index.idle.load(Ordering::Acquire) {
@@ -2565,6 +2576,7 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
     let Some(process) = get_process(key) else {
         return;
     };
+    count_time(cpu, &process);
     if full_slice {
         PREEMPTION_COUNT.fetch_add(1, Ordering::AcqRel);
     }
@@ -2600,6 +2612,20 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         framework::user::switch_to_kernel_page_tables();
     }
     enqueue_on_cpu(target, key, &process);
+}
+
+/// Counts the time since `process` got this CPU, once.
+fn count_time(cpu: usize, process: &ProcessObject) {
+    let Some(scheduler) = cpu_scheduler(cpu) else {
+        return;
+    };
+    let since = scheduler.since.swap(0, Ordering::Relaxed);
+    if since != 0 {
+        let ticks = framework::arch::timer_counter().saturating_sub(since);
+        let time = timer::ticks_to_duration(ticks, Timer::frequency_hz());
+        let mut state = process.state.lock();
+        state.clock.advance(process.share(), cpu, time);
+    }
 }
 
 /// Remembers which system call this CPU is in while it runs.
@@ -2646,6 +2672,8 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         if let Some(scheduler) = cpu_scheduler(cpu) {
             let _ = scheduler.current.lock().take();
         }
+        // Whoever waits for the end may ask right afterwards how much time the group has used.
+        count_time(cpu, &process);
         mark_process_dead(process_key, code, false);
         return DispatchOutcome::Leave;
     }
@@ -2654,6 +2682,7 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
             let _ = scheduler.current.lock().take();
         }
         timer::set_tick_deadline(cpu, None);
+        count_time(cpu, &process);
         {
             let mut state = process.state.lock();
             state.saved_frame = Some(*frame);
@@ -2712,6 +2741,10 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         }),
         SYSCALL_GROUP_USAGE => DispatchOutcome::Return(match group_usage(&process, args) {
             Ok(used) => SyscallReturn::ok(used),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_GROUP_SHARE => DispatchOutcome::Return(match set_group_share(&process, args) {
+            Ok(()) => SyscallReturn::ok(0),
             Err(error) => SyscallReturn::error(error),
         }),
         SYSCALL_BLOCK_SIZE => syscall_block_size(&process, args),
@@ -3527,13 +3560,12 @@ fn syscall_group_create(process: &ProcessObject) -> DispatchOutcome {
     }
 }
 
-fn find_budget(process: &ProcessObject, handle: u64, rights: u32) -> Result<Arc<Budget>, i64> {
+fn find_group(process: &ProcessObject, handle: u64, rights: u32) -> Result<Arc<GroupObject>, i64> {
     let object = lookup_handle(process, handle, rights)?.object;
     if object.kind != ObjectKind::Group {
         return Err(ERR_BAD_HANDLE);
     }
-    let group = get_group(object.slot).ok_or(ERR_BAD_HANDLE)?;
-    Ok(Arc::clone(&group.budget))
+    get_group(object.slot).ok_or(ERR_BAD_HANDLE)
 }
 
 fn find_resource(number: usize) -> Result<Resource, i64> {
@@ -3546,14 +3578,27 @@ fn find_resource(number: usize) -> Result<Resource, i64> {
 
 /// Needs the right to end the group, because a limit can stop it just as well.
 fn limit_group(process: &ProcessObject, args: [usize; 6]) -> Result<(), i64> {
-    let budget = find_budget(process, args[0] as u64, RIGHT_KILL)?;
-    budget.set_limit(find_resource(args[1])?, args[2]);
+    let group = find_group(process, args[0] as u64, RIGHT_KILL)?;
+    group.budget.set_limit(find_resource(args[1])?, args[2]);
     Ok(())
 }
 
+/// Needs the same right as a limit.
+fn set_group_share(process: &ProcessObject, args: [usize; 6]) -> Result<(), i64> {
+    let group = find_group(process, args[0] as u64, RIGHT_KILL)?;
+    if group.share.set_weight(args[1]) {
+        Ok(())
+    } else {
+        Err(ERR_INVALID_ARGUMENT)
+    }
+}
+
 fn group_usage(process: &ProcessObject, args: [usize; 6]) -> Result<i64, i64> {
-    let budget = find_budget(process, args[0] as u64, RIGHT_READ)?;
-    Ok(budget.used(find_resource(args[1])?) as i64)
+    let group = find_group(process, args[0] as u64, RIGHT_READ)?;
+    if args[1] as u64 == RESOURCE_CPU_TIME {
+        return Ok(i64::try_from(group.share.used().as_nanos()).unwrap_or(i64::MAX));
+    }
+    Ok(group.budget.used(find_resource(args[1])?) as i64)
 }
 
 fn syscall_process_wait(
@@ -4190,7 +4235,7 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
 fn pop_runnable(cpu: usize) -> Option<SlabKey> {
     let scheduler = cpu_scheduler(cpu)?;
     loop {
-        let key = { scheduler.queue.lock().pop_front()? };
+        let (key, _share) = { scheduler.queue.lock().pop(cpu)? };
         let Some(process) = get_process(key) else {
             continue;
         };
@@ -4315,7 +4360,10 @@ fn run_process(cpu: usize, key: SlabKey) {
         return;
     }
     scheduler.program.store(process.pid, Ordering::Relaxed);
+    let now = framework::arch::timer_counter();
+    scheduler.since.store(now, Ordering::Relaxed);
     let _ = user::enter_user(root, &frame);
+    count_time(cpu, &process);
     scheduler.program.store(0, Ordering::Relaxed);
     #[cfg(feature = "selftest")]
     if let Some(cpus) =
@@ -4526,16 +4574,7 @@ pub fn warm_up() {
     const OTHER_OBJECTS: usize = 1024;
     for id in 0..cpu::count().min(MAX_CPUS) {
         if let Some(scheduler) = cpu_scheduler(id) {
-            let mut queue = scheduler.queue.lock();
-            for _ in 0..PROGRAMS {
-                queue.push_back(SlabKey {
-                    index: u32::MAX,
-                    generation: 0,
-                });
-            }
-            for _ in 0..PROGRAMS {
-                let _ = queue.pop_front();
-            }
+            scheduler.queue.lock().reserve(PROGRAMS);
         }
     }
     let process_keys = (0..PROGRAMS)
@@ -5441,6 +5480,12 @@ pub fn run_nesting_scenario(child_image: &'static [u8]) -> (i64, bool) {
     run_with_image(child_image, 46)
 }
 
+/// A program that gives groups different shares of the CPUs and compares what they get.
+#[cfg(feature = "selftest")]
+pub fn run_shares_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 52)
+}
+
 /// A program that limits groups and starts others in them that want more.
 #[cfg(feature = "selftest")]
 pub fn run_limits_scenario(child_image: &'static [u8]) -> (i64, bool) {
@@ -5660,11 +5705,8 @@ pub fn run_balance_scenario(child_image: &'static [u8]) -> BalanceReport {
                 let current = current_process_key(*cpu);
                 current.is_some_and(|key| started.contains(&key))
                     || cpu_scheduler(*cpu).is_some_and(|scheduler| {
-                        scheduler
-                            .queue
-                            .lock()
-                            .iter()
-                            .any(|key| started.contains(key))
+                        let queue = scheduler.queue.lock();
+                        started.iter().any(|key| queue.contains(*key))
                     })
             })
             .count()

@@ -305,7 +305,8 @@ The kernel keeps the data of each CPU in a `PerCpu` record.
 
 Each CPU has its own run queue. There is no global queue and no global lock.
 
-- A process gets a time slice and goes to the back of the queue when it is used up.
+- A process gets a time slice and goes back into the queue when it is used up. The next one is
+  the one that has had the least of its share, see below.
 - A new process starts on the smallest CPU that is not busy. When it uses its full
   slices there, it moves once to a faster CPU.
 - A woken process returns to the CPU it ran on last. That CPU is interrupted only if
@@ -327,7 +328,16 @@ the cost of a wakeup does not depend on how many processes exist. One CPU at a t
 through such a list. When the object changes again meanwhile, another CPU leaves a note, and
 the first one starts over.
 
-There are no priorities between programs and no energy model yet.
+### Shares
+
+A CPU divides its time among the groups that stand next to each other, and each group divides
+what it gets among the programs and groups inside. Every one of them has a clock that advances
+while the CPU works for it, more slowly for a larger share, and the scheduler takes the one that
+is furthest behind. A program that has slept is put one time slice behind the others, so it
+soon gets the CPU but has saved nothing up. RFC 0010 describes the rules, and
+`framework/src/share.rs` contains them.
+
+There are no deadlines for programs and no energy model yet.
 
 ## Memory shared between CPUs
 

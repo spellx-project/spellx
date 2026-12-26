@@ -180,6 +180,7 @@ the second return register sets it to 0.
 | 23 | `group_create` | none | Group handle | `ERR_NO_MEMORY`, `ERR_NO_SPACE`, `ERR_CANCELED` |
 | 24 | `group_limit` | `group`, `resource`, `limit` | 0 | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT` |
 | 25 | `group_usage` | `group`, `resource` | how much is in use | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT` |
+| 26 | `group_share` | `group`, `share` | 0 | `ERR_BAD_HANDLE`, `ERR_ACCESS_DENIED`, `ERR_INVALID_ARGUMENT` |
 
 Details:
 
@@ -251,6 +252,10 @@ Details:
   largest number means no limit. Calls that would use more memory then fail with
   `ERR_NO_MEMORY`, and `spawn` fails with `ERR_NO_SPACE` when there are too many programs. A
   limit below what is in use ends nothing. `group_usage` needs READ. RFC 0009 says what counts.
+- `group_share` sets how much of a CPU a group gets compared with the groups and programs next
+  to it, from 1 to 10000. A new group has 100, and a program counts as much. The call needs
+  KILL. With resource 2, `group_usage` returns the nanoseconds that the CPUs have worked for a
+  group. RFC 0010 says who gets the CPU next.
 - `yield` gives up the CPU to another runnable process.
 - `clock_read` returns nanoseconds from about the start of the machine, the same for all
   programs. The clock never goes back and knows nothing about the date.

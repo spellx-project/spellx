@@ -241,7 +241,14 @@ pub fn group_limit(group: u64, resource: u64, limit: u64) -> Result<(), i64> {
     result(syscall_raw(abi::SYSCALL_GROUP_LIMIT, group, resource, limit, 0, 0, 0).0).map(|_| ())
 }
 
-/// How much of a resource a group uses now. Needs READ.
+/// Sets how much of the time of a CPU a group gets compared with the groups and programs next
+/// to it, which have `DEFAULT_GROUP_SHARE`. Needs KILL.
+pub fn group_share(group: u64, share: u32) -> Result<(), i64> {
+    result(syscall_raw(abi::SYSCALL_GROUP_SHARE, group, u64::from(share), 0, 0, 0, 0).0).map(|_| ())
+}
+
+/// How much of a resource a group uses now, or how much time of the CPUs it has used so far.
+/// Needs READ.
 pub fn group_usage(group: u64, resource: u64) -> Result<u64, i64> {
     result(syscall_raw(abi::SYSCALL_GROUP_USAGE, group, resource, 0, 0, 0, 0).0)
 }

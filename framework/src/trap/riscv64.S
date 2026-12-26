@@ -5,14 +5,28 @@
 .global spellx_vectors
 
 // sscratch always holds the per-CPU pointer. The tp of a program is its own, so
-// the kernel never uses the value that was in tp when a trap arrived. A trap taken
-// on the exception stack starts again at its top: only a kernel fault does that,
-// and it is reported and never returns.
+// the kernel never uses the value that was in tp when a trap arrived.
+//
+// A trap starts at the top of the exception stack. A fault on that stack goes on below the
+// frames there, because the report needs them, unless less than 16 KiB of it are left. The
+// stack pointer of a program is never used, whatever it holds.
 spellx_vectors:
     csrrw tp, sscratch, tp
     sd sp, 16(tp)
+    sd t0, 24(tp)
+    csrr t0, sstatus
+    andi t0, t0, 0x100
+    beqz t0, 1f
+    ld t0, 0(tp)
+    sub t0, t0, sp
+    srli t0, t0, 12
+    sltiu t0, t0, 12
+    bnez t0, 2f
+1:
     ld sp, 0(tp)
+2:
     addi sp, sp, -544
+    ld t0, 24(tp)
     sd t0, 40(sp)
     ld t0, 16(tp)
     sd t0, 16(sp)

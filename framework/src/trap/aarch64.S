@@ -64,9 +64,16 @@ spellx_vectors:
     str x1, [x0, #16]
     mov x1, sp
     str x1, [x0, #24]
-    ldr x1, [x0, #16]
+    // A fault on the exception stack goes on below the frames there, because the report
+    // needs them, unless less than 16 KiB of the stack are left.
     ldr x0, [x0, #0]
+    sub x1, x0, x1
+    cmp x1, #12, lsl #12
+    b.lo 1f
     mov sp, x0
+1:
+    mrs x0, tpidr_el1
+    ldr x1, [x0, #16]
     sub sp, sp, #816
     stp x1, x2, [sp, #8]
     stp x3, x4, [sp, #24]

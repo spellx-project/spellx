@@ -866,6 +866,12 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         latency.heap_all_cpus.as_nanos()
     ));
     print_args(format_args!(
+        "latency: fewest/most lock_turns={}/{} lock_wait_us={}\n",
+        latency.lock_turns.0,
+        latency.lock_turns.1,
+        latency.lock_wait.as_micros()
+    ));
+    print_args(format_args!(
         "selftest: latency measured pass={}\n",
         latency.complete
     ));

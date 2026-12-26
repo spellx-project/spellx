@@ -12,6 +12,7 @@ use core::time::Duration;
 
 use framework::arch::timer_counter;
 use framework::cpu;
+use framework::spin::SpinLock;
 use framework::task::{spawn, Priority};
 use framework::timer::{duration_to_ticks, ticks_to_duration, Timer};
 
@@ -25,6 +26,8 @@ const SAMPLES: usize = 101;
 /// Small objects that each CPU allocates and frees again, a few at a time.
 const HEAP_OBJECTS: u32 = 32_000;
 const HEAP_LIVE: usize = 16;
+/// How long all CPUs ask for one lock.
+const LOCK_TIME: Duration = Duration::from_millis(20);
 const LIMIT: Duration = Duration::from_secs(5);
 
 pub struct Report {
@@ -38,6 +41,10 @@ pub struct Report {
     /// One small object allocated and freed, on one CPU and on all at the same time.
     pub heap_one_cpu: Duration,
     pub heap_all_cpus: Duration,
+    /// How often the CPU with the fewest and the one with the most turns got a lock that all
+    /// want at the same time.
+    pub lock_turns: (u64, u64),
+    pub lock_wait: Duration,
     pub complete: bool,
 }
 
@@ -150,16 +157,14 @@ fn timer_latency(target: usize) -> Option<Spread> {
         .flatten()
 }
 
-/// Allocates and frees small objects on the first `cpus` CPUs at the same time.
-/// Returns the time of the slowest CPU.
-fn heap_time(cpus: usize) -> Option<u64> {
-    let times: Arc<Vec<AtomicU64>> = Arc::new((0..cpus).map(|_| AtomicU64::new(0)).collect());
+/// Runs `work` on the first `cpus` CPUs at the same time and returns what each of them did.
+fn together<T: Send + 'static>(cpus: usize, work: fn() -> T) -> Option<Vec<T>> {
+    let results = Arc::new(SpinLock::new(Vec::new()));
     let ready = Arc::new(AtomicU64::new(0));
     for target in 0..cpus {
-        let times = times.clone();
+        let results = results.clone();
         let ready = ready.clone();
         spawn(target, Priority::Normal, async move {
-            let mut live = [const { None::<Box<[u8; 64]>> }; HEAP_LIVE];
             ready.fetch_add(1, Ordering::AcqRel);
             let start = timer_counter();
             // The others may never come when the measurement has failed.
@@ -170,24 +175,58 @@ fn heap_time(cpus: usize) -> Option<u64> {
                 }
                 core::hint::spin_loop();
             }
-            let start = timer_counter();
-            for _ in 0..HEAP_OBJECTS / HEAP_LIVE as u32 {
-                for slot in &mut live {
-                    *slot = core::hint::black_box(Some(Box::new([0; 64])));
-                }
-                live = [const { None }; HEAP_LIVE];
-            }
-            let elapsed = timer_counter().wrapping_sub(start);
-            if let Some(time) = times.get(target) {
-                time.store(elapsed.max(1), Ordering::Release);
-            }
+            let result = work();
+            results.lock().push(result);
         })
         .ok()?;
     }
-    let measured = || times.iter().all(|time| time.load(Ordering::Acquire) != 0);
-    userland::run_until(LIMIT, measured)
-        .then(|| times.iter().map(|time| time.load(Ordering::Acquire)).max())
-        .flatten()
+    userland::run_until(LIMIT, || results.lock().len() == cpus)
+        .then(|| core::mem::take(&mut *results.lock()))
+}
+
+/// Allocates and frees small objects on the first `cpus` CPUs at the same time.
+/// Returns the time of the slowest CPU.
+fn heap_time(cpus: usize) -> Option<u64> {
+    let times = together(cpus, || {
+        let mut live = [const { None::<Box<[u8; 64]>> }; HEAP_LIVE];
+        let start = timer_counter();
+        for _ in 0..HEAP_OBJECTS / HEAP_LIVE as u32 {
+            for slot in &mut live {
+                *slot = core::hint::black_box(Some(Box::new([0; 64])));
+            }
+            live = [const { None }; HEAP_LIVE];
+        }
+        timer_counter().wrapping_sub(start)
+    })?;
+    times.into_iter().max()
+}
+
+/// What a CPU got of a lock that all CPUs want all the time.
+struct Turns {
+    count: u64,
+    longest_wait: u64,
+}
+
+fn take_turns() -> Turns {
+    static LOCK: SpinLock<u64> = SpinLock::new(0);
+
+    let ticks = duration_to_ticks(Timer::frequency_hz(), LOCK_TIME);
+    let mut turns = Turns {
+        count: 0,
+        longest_wait: 0,
+    };
+    let start = timer_counter();
+    let mut before = start;
+    while before.wrapping_sub(start) < ticks {
+        let mut value = LOCK.lock();
+        let now = timer_counter();
+        *value = core::hint::black_box(value.wrapping_add(1));
+        drop(value);
+        turns.count += 1;
+        turns.longest_wait = turns.longest_wait.max(now.wrapping_sub(before));
+        before = timer_counter();
+    }
+    turns
 }
 
 pub fn run(child_image: &'static [u8]) -> Report {
@@ -202,6 +241,7 @@ pub fn run(child_image: &'static [u8]) -> Report {
     let timer = timer_latency(target);
     let heap_one = heap_time(1);
     let heap_all = heap_time(cpu::count());
+    let turns = together(cpu::count(), take_turns);
     let complete = process.is_some()
         && calls.is_some()
         && same.is_some()
@@ -210,7 +250,10 @@ pub fn run(child_image: &'static [u8]) -> Report {
         && busy.is_some()
         && timer.is_some()
         && heap_one.is_some()
-        && heap_all.is_some();
+        && heap_all.is_some()
+        && turns.is_some();
+    let turns = turns.unwrap_or_default();
+    let counts = || turns.iter().map(|turns| turns.count);
     let process = duration(process.unwrap_or(0));
     Report {
         process,
@@ -222,6 +265,14 @@ pub fn run(child_image: &'static [u8]) -> Report {
         timer: timer.unwrap_or_default(),
         heap_one_cpu: duration(heap_one.unwrap_or(0)) / HEAP_OBJECTS,
         heap_all_cpus: duration(heap_all.unwrap_or(0)) / HEAP_OBJECTS,
+        lock_turns: (counts().min().unwrap_or(0), counts().max().unwrap_or(0)),
+        lock_wait: duration(
+            turns
+                .iter()
+                .map(|turns| turns.longest_wait)
+                .max()
+                .unwrap_or(0),
+        ),
         complete,
     }
 }

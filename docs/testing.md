@@ -111,6 +111,8 @@ The lines that start with `latency:` are measurements, not tests:
 | `timer_late_ns` | how late a sleep of one millisecond ends |
 | `heap_ns` | allocating a small object and freeing it again |
 | `heap_all_cpus_ns` | the same while every CPU does it |
+| `lock_turns` | how often the CPU with the fewest and the one with the most turns got a lock that all want for 20 ms |
+| `lock_wait_us` | the longest that one of them waited for it |
 | `disk_read_us` | the median time to read 4 KiB from a disk |
 | `disk_mb_per_s` | reading a partition in requests of 1 MiB |
 | `file_mb_per_s` | reading a file, once from an image without compression and once with it |

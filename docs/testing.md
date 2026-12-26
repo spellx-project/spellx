@@ -11,9 +11,9 @@ Everything here runs on a computer without a board, and CI runs all of it for ev
 | the shell, the display or the keys | also `scripts/run-qemu-console.sh` |
 | the scheduler, interrupts or the number of CPUs | also `scripts/run-qemu-a30s-topology.sh` |
 
-You need rustup and `dtc` for the first line, and QEMU, `sfdisk` and `mkfs.erofs` for the others. On
+You need rustup and `dtc` for the first line, and QEMU, `sfdisk`, `mkfs.erofs` and `veritysetup` for the others. On
 Debian and Ubuntu, these are the packages `device-tree-compiler`, `qemu-system-arm`,
-`qemu-system-misc`, `fdisk` and `erofs-utils`.
+`qemu-system-misc`, `fdisk`, `erofs-utils` and `cryptsetup-bin`.
 
 ## Without QEMU
 
@@ -70,7 +70,8 @@ random things to each other and are ended in the middle of it. Afterwards the ke
 many objects as before.
 
 The script gives the kernel two disk images. The kernel and programs read and write them from all CPUs,
-and a program is started from a file system on one of them.
+and a program is started from a file system on one of them. One image has a hash tree. The kernel changes
+a bit of it on the disk and has to notice.
 
 Each test prints one line, and the last line is the verdict:
 
@@ -128,7 +129,8 @@ phone.
 | `lock_wait_us` | the longest that one of them waited for it |
 | `disk_read_us` | reading 4 KiB from a disk, the median |
 | `disk_mb_per_s` | reading a partition in requests of 1 MiB |
-| `file_mb_per_s` | reading a file, from an image without compression and from one with it |
+| `sha256_mb_per_s` | hashing blocks of 4 KiB. `in_hardware` says whether the CPU has instructions for it |
+| `file_mb_per_s` | reading a file: from an image without compression, from one with it, and from that one with a hash tree |
 
 `wake_ns`, `wake_busy_ns` and `timer_late_ns` show the median and the worst of 101 samples.
 

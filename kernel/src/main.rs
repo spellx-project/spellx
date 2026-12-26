@@ -1346,12 +1346,19 @@ fn kmain(context: framework::BootContext) -> ! {
                             report.read_us, report.megabytes_per_second
                         ));
                         passed &= report.pass;
-                        for report in
-                            disks::selftest_files(framework::boot::initramfs_bytes(&context))
-                        {
+                        print_args(format_args!(
+                            "latency: sha256_mb_per_s={} in_hardware={}\n",
+                            disks::hash_speed(),
+                            framework::sha256::in_hardware()
+                        ));
+                        for report in disks::selftest_files(
+                            framework::boot::initramfs_bytes(&context),
+                            context.command_line,
+                        ) {
                             print_args(format_args!(
-                                "selftest: files image={} read={} file_mb_per_s={} started={} pass={}\n",
+                                "selftest: files image={} checked={} read={} file_mb_per_s={} started={} pass={}\n",
                                 report.image,
+                                report.checked,
                                 report.files,
                                 report.megabytes_per_second,
                                 report.started,

@@ -17,7 +17,7 @@ use storage::Range;
 use crate::{print_args, transfers, userland};
 
 #[cfg(feature = "selftest")]
-pub use selftest::{run as selftest, run_files as selftest_files};
+pub use selftest::{hash_speed, run as selftest, run_files as selftest_files};
 
 /// How long the boot waits for the partition tables. A disk that takes longer is
 /// missing until its table arrives.
@@ -110,7 +110,8 @@ mod selftest {
     use framework::task::{spawn, Priority};
     use framework::timer::{ticks_to_duration, Timer};
     use storage::erofs::{Erofs, FsError, Kind};
-    use storage::Range;
+    use storage::hash_tree::{Checked, Root};
+    use storage::{Range, Source};
 
     use super::DISKS;
     use crate::userland;
@@ -297,19 +298,25 @@ mod selftest {
     #[derive(Default)]
     pub struct FilesReport {
         pub image: &'static str,
+        /// Every block was compared with its hash.
+        pub checked: bool,
         pub files: usize,
         pub megabytes_per_second: u128,
         pub started: bool,
         pub pass: bool,
     }
 
-    async fn read_file(files: &Erofs, path: &[u8], limit: usize) -> Result<Vec<u8>, FsError> {
+    async fn read_file(
+        files: &Erofs<impl Source>,
+        path: &[u8],
+        limit: usize,
+    ) -> Result<Vec<u8>, FsError> {
         let node = files.find(path).await?;
         files.read_all(&node, limit).await
     }
 
     /// Each file in this folder holds its own name.
-    async fn check_numbers(files: &Erofs) -> Result<usize, FsError> {
+    async fn check_numbers(files: &Erofs<impl Source>) -> Result<usize, FsError> {
         let folder = files.find(b"numbers").await?;
         let mut count = 0;
         let mut block = 0;
@@ -328,16 +335,10 @@ mod selftest {
     }
 
     /// Reads every file of an image, compares it, and starts a program from there.
-    fn read_files(image: &'static str, expected: &'static [u8]) -> FilesReport {
-        let mut report = FilesReport {
-            image,
-            ..FilesReport::default()
-        };
-        let Some(range) = partition(image) else {
-            return report;
-        };
+    fn read_files(source: impl Source + 'static, expected: &'static [u8]) -> FilesReport {
+        let mut report = FilesReport::default();
         let work = async move {
-            let files = Erofs::open(range).await?;
+            let files = Erofs::open(source).await?;
             let start = timer_counter();
             let archive = read_file(&files, b"initramfs.cpio", expected.len()).await?;
             let time = duration(timer_counter().wrapping_sub(start)).as_micros();
@@ -357,9 +358,105 @@ mod selftest {
         report
     }
 
-    /// One image without compression and one with it.
-    pub fn run_files(initramfs: Option<&'static [u8]>) -> [FilesReport; 2] {
-        ["selftest-files", "selftest-lz4"].map(|image| read_files(image, initramfs.unwrap_or(&[])))
+    /// The root of the hash tree behind `selftest-lz4`, which the script passes as
+    /// `selftest.root=<digest>,<blocks>`.
+    fn root(command_line: &str) -> Option<Root> {
+        let value = command_line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("selftest.root="))?;
+        let (hex, blocks) = value.split_once(',')?;
+        let mut digest = [0; 32];
+        if hex.len() != 64 {
+            return None;
+        }
+        for (byte, digits) in digest.iter_mut().zip(hex.as_bytes().chunks(2)) {
+            *byte = u8::from_str_radix(core::str::from_utf8(digits).ok()?, 16).ok()?;
+        }
+        Some(Root {
+            digest,
+            blocks: blocks.parse().ok()?,
+        })
+    }
+
+    fn open_checked(range: &Range, root: Root) -> Option<Checked> {
+        let range = range.clone();
+        // The blocks of the image have 4 KiB, and the tree follows them.
+        one(Checked::open(range, root.blocks * 4096, root))?.ok()
+    }
+
+    /// Changes one bit on the disk, which only the reads of its block may notice, and changes
+    /// it back.
+    fn finds_damage(range: &Range, checked: &Checked) -> bool {
+        const PLACE: u64 = 20;
+        const NEXT: u64 = 24 * 512;
+        let (range, checked) = (range.clone(), checked.clone());
+        let flip = |range: Range| async move {
+            let mut buffer = range.read(PLACE, 1, range.buffer(1)?).await?;
+            if let Some(byte) = buffer.as_mut_slice().get_mut(100) {
+                *byte ^= 0x10;
+            }
+            range.write(PLACE, 1, buffer).await.map(|_| ())
+        };
+        one(async move {
+            let mut byte = [0];
+            let place = PLACE * u64::from(range.block_size());
+            checked.read_bytes(place, &mut byte).await?;
+            flip(range.clone()).await?;
+            let changed = checked.read_bytes(place, &mut byte).await;
+            let next = checked.read_bytes(NEXT, &mut byte).await;
+            flip(range).await?;
+            checked.read_bytes(place, &mut byte).await?;
+            Ok::<_, BlockError>(changed == Err(BlockError::Damaged) && next.is_ok())
+        }) == Some(Ok(true))
+    }
+
+    /// One image without compression and one with it, and the second one again with a check of
+    /// every block.
+    pub fn run_files(
+        initramfs: Option<&'static [u8]>,
+        command_line: Option<&str>,
+    ) -> [FilesReport; 3] {
+        let expected = initramfs.unwrap_or(&[]);
+        let read = |image| {
+            let report = partition(image).map(|range| read_files(range, expected));
+            FilesReport {
+                image,
+                ..report.unwrap_or_default()
+            }
+        };
+        let checked = || {
+            let range = partition("selftest-lz4")?;
+            let root = root(command_line?)?;
+            let mut wrong = root;
+            wrong.digest[0] ^= 1;
+            let refused = open_checked(&range, wrong).is_none();
+            let checked = open_checked(&range, root)?;
+            let damage = finds_damage(&range, &checked);
+            let mut report = read_files(checked, expected);
+            report.pass &= refused && damage;
+            Some(report)
+        };
+        [
+            read("selftest-files"),
+            read("selftest-lz4"),
+            FilesReport {
+                image: "selftest-lz4",
+                checked: true,
+                ..checked().unwrap_or_default()
+            },
+        ]
+    }
+
+    /// How many megabytes a CPU can hash in a second.
+    pub fn hash_speed() -> u128 {
+        const ROUNDS: usize = 256;
+        let block = [0x5a; 4096];
+        let start = timer_counter();
+        for _ in 0..ROUNDS {
+            core::hint::black_box(framework::sha256::sha256(core::hint::black_box(&block)));
+        }
+        let time = duration(timer_counter().wrapping_sub(start)).as_micros();
+        (block.len() * ROUNDS) as u128 / time.max(1)
     }
 
     fn duration(ticks: u64) -> Duration {

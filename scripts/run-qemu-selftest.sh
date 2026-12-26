@@ -156,8 +156,10 @@ for expected in \
     "partitions: 2, read-only, first copy of the table damaged" \
     "selftest: disks count=2 " \
     "write_refused=true pass=true" \
-    "selftest: files image=selftest-files " \
-    "selftest: files image=selftest-lz4 " \
+    "latency: sha256_mb_per_s=" \
+    "selftest: files image=selftest-files checked=false " \
+    "selftest: files image=selftest-lz4 checked=false " \
+    "selftest: files image=selftest-lz4 checked=true " \
     "started=true pass=true" \
     "selftest: programs on disks pass=true" \
     "selftest: journals pass=true" \

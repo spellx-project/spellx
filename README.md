@@ -43,7 +43,7 @@ scripts/run-qemu-console.sh aarch64
 
 This builds the kernel and its programs, boots them with four cores, presses a few keys in the menu and prints what happens. For RISC-V, use `riscv64`.
 
-The kernel also contains tests of itself. They need `sfdisk` and `mkfs.erofs` in addition:
+The kernel also contains tests of itself. They need `sfdisk`, `mkfs.erofs` and `veritysetup` in addition:
 
 ```sh
 SELFTEST_LIGHT_LOAD=1 scripts/run-qemu-selftest.sh aarch64

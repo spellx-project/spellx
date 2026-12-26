@@ -4,7 +4,7 @@
 # What the scripts that run the selftest in QEMU have in common. They source this file
 # with `repo_root` set.
 
-for tool in sfdisk mkfs.erofs; do
+for tool in sfdisk mkfs.erofs veritysetup; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: $tool not found" >&2
         exit 1
@@ -15,11 +15,12 @@ done
 #
 # Makes two disks for the storage tests and puts what QEMU needs for them into `disk_args`.
 # Both hold a copy of the initramfs, once in a partition and once as a file, which the
-# kernel compares with the one in memory. The files are compressed on the first disk, whose
-# last partition is for the power cut test. The second one is read-only, and its first
-# partition table is damaged.
+# kernel compares with the one in memory. The files are compressed on the first disk and
+# have a hash tree behind them, whose root goes to the kernel on the command line. The last
+# partition of this disk is for the power cut test. The second disk is read-only, and its
+# first partition table is damaged.
 make_disks() {
-    local name="$1" initrd="$2" files number locked
+    local name="$1" initrd="$2" files number locked blocks root
     disk="$repo_root/target/$name.img"
     locked="$repo_root/target/$name-locked.img"
     writes="$repo_root/target/$name-writes.log"
@@ -35,6 +36,10 @@ make_disks() {
     done
     mkfs.erofs --quiet "$files/plain" "$files/tree"
     mkfs.erofs --quiet -zlz4hc -C65536 "$files/lz4" "$files/tree"
+    truncate -s %4096 "$files/lz4"
+    blocks=$(($(stat -c %s "$files/lz4") / 4096))
+    root="$(veritysetup format "$files/lz4" "$files/lz4" --data-blocks "$blocks" \
+        --hash-offset "$((blocks * 4096))" | sed -n 's/^Root hash:[[:space:]]*//p')"
     printf '%s\n' 'label: gpt' \
         'start=2048, size=16384, name="selftest-read"' \
         'start=18432, size=8192, name="selftest-write"' \
@@ -50,6 +55,7 @@ make_disks() {
     dd if=/dev/zero of="$locked" bs=512 seek=1 count=1 conv=notrunc status=none
     rm -rf "$files"
     disk_args=(
+        -append "selftest.root=$root,$blocks"
         -global virtio-mmio.force-legacy=false
         -blockdev "driver=file,filename=$disk,node-name=disk-file,cache.no-flush=on"
         -blockdev "driver=file,filename=$writes,node-name=writes,cache.no-flush=on"

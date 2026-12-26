@@ -2,9 +2,9 @@
 
 # Writing a driver
 
-A driver is a crate of safe Rust. It gets the registers, the interrupt and the memory
-for devices of one device, and it implements the trait of its class. It cannot reach
-anything else. `drivers/serial/pl011/` is a complete example of 140 lines.
+A driver is a crate of safe Rust. It gets the registers and the interrupt of one device, and
+memory that the device can access. It implements the trait of its class and cannot reach anything
+else. `drivers/serial/pl011/` is a complete example of 130 lines.
 
 ## 1. Describe the device
 
@@ -140,8 +140,10 @@ documentation, the devices it applies to and the name of its test.
 2. In `kernel/Cargo.toml`, add it as an optional dependency, add a feature
    `driver-<name>`, and add that feature to the boards that have the device.
 3. In `kernel/build.rs`, add the driver to `driver_feature_env`.
-4. Describe it in `docs/drivers/<class>/<name>.md`: how it binds, the registers it uses
-   and what it does not support yet.
+4. Describe it in `docs/drivers/<class>/<name>.md`, in the form of
+   [the others](drivers/serial/pl011.md): how it binds, the registers it uses, what one cannot see
+   in the code at once, what it does not support, and the sources. Add it to the list in
+   [docs/README.md](README.md).
 
 The build fails if a board has a matching device and the feature is missing, or if two
 drivers match the same string. When the kernel starts, it reports every device that fails to

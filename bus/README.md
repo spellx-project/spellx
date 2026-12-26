@@ -1,14 +1,14 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 
-# Bus layer
+# Buses
 
-A bus core finds devices at runtime and gives each one to its driver. Every bus is a crate of its own, separate from the drivers of the devices on it.
+A bus finds its devices while the kernel runs and gives each of them to a driver. Every bus is a crate of
+its own, and the drivers of its devices are separate crates in `drivers/`.
 
-| Crate | State |
+| Crate | What it does |
 |---|---|
-| `virtio` | devices of a hypervisor over MMIO: the registers of a slot and the split virtqueue |
-| `usb-core`, `pci-core` | do not exist yet; `driver.toml` already accepts their IDs |
+| `virtio` | devices of virtual machines: the registers of a slot, and the queue |
 
-Bus drivers get DMA memory through the types in `framework/src/dma.rs`, so they never handle raw addresses or mappings.
+`driver.toml` already accepts the IDs of USB and PCI devices, but there is no code for these buses yet.
 
-With the feature `test-support`, `virtio::testing` provides a device that a driver test controls by hand.
+With the feature `test-support`, `virtio::testing` has a device that a test controls by hand.

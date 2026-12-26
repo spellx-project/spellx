@@ -83,8 +83,8 @@ Without a serial port, use the framebuffer console or read the panic records aft
 reset. [Galaxy A30s](devices/galaxy-a30s.md) shows both, and how to get back to the
 previous system.
 
-Then run the selftest on the board. It covers what QEMU cannot show: real caches, real
+Then run the [selftest](testing.md#the-selftest) on the board. It covers what QEMU cannot show: real caches, real
 timing and the real interrupt controller.
 
 Describe the board in `docs/devices/<name>.md`: how to build, install and restore, and what
-does not work yet.
+does not work yet. Facts about the chip that other boards could use go to `chips/<name>/README.md`.

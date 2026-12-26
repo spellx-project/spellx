@@ -650,9 +650,25 @@ impl FrameSpan {
             unsafe { core::ptr::write_volatile(address as *mut u32, u32::from_ne_bytes(word)) };
             return true;
         }
-        for (index, byte) in input.iter().enumerate() {
-            // SAFETY: as above, for a single byte.
-            unsafe { core::ptr::write_volatile((address + index) as *mut u8, *byte) };
+        let mut address = address;
+        let mut input = input;
+        while let Some((byte, tail)) = input.split_first() {
+            let word = input
+                .first_chunk::<8>()
+                .filter(|_| address.is_multiple_of(8));
+            if let Some(word) = word {
+                // SAFETY: as above, for eight bytes.
+                unsafe {
+                    core::ptr::write_volatile(address as *mut u64, u64::from_ne_bytes(*word));
+                }
+                input = input.get(8..).unwrap_or(&[]);
+                address += 8;
+            } else {
+                // SAFETY: as above, for a single byte.
+                unsafe { core::ptr::write_volatile(address as *mut u8, *byte) };
+                input = tail;
+                address += 1;
+            }
         }
         true
     }

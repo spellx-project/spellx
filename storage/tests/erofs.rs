@@ -303,6 +303,13 @@ fn find_pieces(folder: &Folder, image: &Erofs) {
     let file = now(image.find("/a/b//c/d/e/имя".as_bytes())).unwrap();
     assert_eq!(now(image.read_all(&file, 100)).unwrap(), b"deep");
     assert_eq!(now(image.read_all(&file, 3)), Err(FsError::OutOfMemory));
+    let directory = now(image.find(b"a/b")).unwrap();
+    let same = now(image.find_below(directory, "c/d/e/имя".as_bytes()));
+    assert_eq!(same, Ok(file));
+    assert_eq!(
+        now(image.find_below(directory, b"a")),
+        Err(FsError::NotFound)
+    );
     for (path, error) in [
         (&b"a/x"[..], FsError::NotFound),
         (b"!", FsError::NotFound),

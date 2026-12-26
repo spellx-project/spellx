@@ -112,7 +112,12 @@ impl<S: Source> Erofs<S> {
     /// Finds the node at a path from the root. The path has no `.` and `..`, and a
     /// symbolic link on the way is not followed.
     pub async fn find(&self, path: &[u8]) -> Result<Node, FsError> {
-        let mut node = self.root().await?;
+        self.find_below(self.root().await?, path).await
+    }
+
+    /// Like `find`, but from any directory.
+    pub async fn find_below(&self, directory: Node, path: &[u8]) -> Result<Node, FsError> {
+        let mut node = directory;
         for name in path.split(|byte| *byte == b'/') {
             if !name.is_empty() {
                 node = self.lookup(&node, name).await?;

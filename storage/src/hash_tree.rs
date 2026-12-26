@@ -31,8 +31,9 @@ const MAX_LEVELS: usize = 16;
 
 /// Data that is read and checked at a time.
 const STEP: u32 = 128 * 1024;
-/// Blocks of the tree that stay in memory. One with 4 KiB is enough for 512 KiB of data.
-const CACHED: usize = 32;
+/// Memory for the blocks of the tree that were used last. 4 KiB of them are enough for 512 KiB
+/// of data.
+pub const CACHE_SIZE: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeError {
@@ -287,7 +288,7 @@ impl Cache {
         if self.blocks.iter().any(same) {
             return;
         }
-        if self.blocks.len() < CACHED {
+        if self.blocks.len() < (CACHE_SIZE / contents.len().max(1)).max(1) {
             let mut copy = Vec::new();
             if self.blocks.try_reserve(1).is_ok() && copy.try_reserve_exact(contents.len()).is_ok()
             {

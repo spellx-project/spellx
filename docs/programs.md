@@ -1,0 +1,188 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+
+# Programs and handles
+
+This page explains what a program can do on SpellX and why it works this way. To write one, start
+with [Writing a program](writing-a-program.md). The exact numbers are in
+[System calls](system-calls.md) and [Rings](rings.md).
+
+## The idea
+
+A program can use only what it was given. It has no way to ask for something by name: there is no
+global file tree, no list of processes and no superuser. What it was given are **handles**, and a
+handle always means one object of the kernel together with the right to do certain things with it.
+
+```mermaid
+flowchart LR
+    init -- "log, display, keys" --> shell
+    init -- "one partition" --> storage[a file service]
+    init -- "log, one end of a channel" --> hello
+```
+
+`init` is the first program. The kernel gives it handles for everything that programs can use, and
+it passes on to others only what each of them needs. The shell above can draw and read keys, but it
+cannot reach a disk, because nobody gave it a handle for one.
+
+There are no file descriptors, no `fork`, no signals and no user IDs.
+
+## Handles
+
+A handle is a number of 64 bits that means something only in the program that owns it. The lower
+half is a place in the table of handles, which has 64 places. The upper half is a generation that
+changes whenever the place is used again, so an old number fails with `ERR_BAD_HANDLE` and never
+reaches a new object by accident.
+
+- **Duplicating.** `handle_duplicate` makes a second handle for the same object, with the same rights
+  or fewer. Nothing can add a right.
+- **Passing on.** A handle that is sent in a message or given to a new program moves: the sender does
+  not have it any more. Whoever wants to keep an object duplicates the handle first.
+- **Closing.** `handle_close` gives the place back. An object goes away with its last use.
+
+A program finds its first handles in the places 0, 1, 2 and so on, in the order in which its parent
+listed them. `initial_handle(n)` of the runtime computes the number.
+
+### Rights
+
+| Right | Lets the program |
+|---|---|
+| READ | receive messages, read memory, a file, a partition or how much a group uses |
+| WRITE | send messages, write memory or a partition, use a ring, start programs in a group |
+| DUPLICATE | make another handle |
+| TRANSFER | pass the handle on |
+| MAP | map memory |
+| WAIT | wait for an event or for the end of a process |
+| SIGNAL | signal an event |
+| EXECUTE | start a program from this memory |
+| KILL | end a process or a group, and limit a group |
+
+## Objects
+
+| Object | Purpose | Comes from | Possible rights |
+|---|---|---|---|
+| Process | a running program | `spawn` | DUPLICATE, TRANSFER, WAIT, KILL |
+| Group | several programs that are limited or ended together | `group_create` | READ, WRITE, DUPLICATE, TRANSFER, KILL |
+| Channel | one end of a connection for messages | `channel_create` | READ, WRITE, DUPLICATE, TRANSFER |
+| Event | a counter to wake somebody up | `event_create` | WAIT, SIGNAL, DUPLICATE, TRANSFER |
+| Memory | memory that programs can share | `memory_create`, `initramfs_open` | READ, WRITE, DUPLICATE, TRANSFER, MAP, EXECUTE |
+| Initramfs | the files that the bootloader has loaded | the kernel, for `init` | READ, DUPLICATE, TRANSFER |
+| Disks | all partitions | the kernel, for `init` | READ, WRITE, DUPLICATE, TRANSFER |
+| Block | one partition | `partition_open` | READ, WRITE, DUPLICATE, TRANSFER |
+
+A new object comes with all rights that are possible for it, with these exceptions: memory from
+`memory_create` has no EXECUTE, memory from `initramfs_open` has only READ and EXECUTE, and a
+partition has the rights of the handle for all disks, without WRITE if the disk is read-only.
+
+### Channels
+
+A channel has two ends, and what is written to one can be read from the other. A message has at most
+256 bytes and 4 handles, and stays whole: one write is one read. Each end keeps up to 8 messages
+that nobody has read yet. When this queue is full, a write fails with `ERR_NO_SPACE` and the sender
+decides what to do.
+
+When the last handle for one end is closed, the other can still read what has arrived. After that,
+both reading and writing fail with `ERR_PEER_CLOSED`.
+
+A channel can carry channels. The kernel refuses a message that would put a channel into its own
+queue, even through others, because nobody could ever read it.
+
+### Events
+
+An event counts signals. `event_signal` adds one, and `event_wait` takes one or sleeps until there
+is one. A signal that comes before anybody waits is not lost, and each signal wakes one waiter.
+
+### Memory
+
+A memory object holds up to 16 MiB, filled with zeros at first. `memory_map` makes it appear in the
+address space of the program. If another program gets a handle for it, both see the same memory. A
+mapping is never executable, and the page behind each one stays free, so that running over the end
+is a fault.
+
+### Processes and groups
+
+A process has its own address space and its own table of handles. It starts with the handles that
+its parent lists and with nothing else, and it has a single thread.
+
+It ends when it calls `exit`, when it does something that the CPU refuses, or when somebody with the
+KILL right ends it. A crash prints one line and leaves everything else running. Whoever has a handle
+with WAIT learns the exit code: 254 after a crash, 253 when somebody has ended the process.
+
+Every process belongs to the group of its parent, or to one that the parent chose. It cannot leave.
+Groups can lie inside each other, eight deep. For a group, whoever has KILL can
+
+- end all programs in it at once, also those that they have started,
+- limit the memory that they use together and how many of them run,
+- set which share of the CPUs the group gets compared with others.
+
+RFCs [0008](rfc/0008-ending-programs.md), [0009](rfc/0009-limits-for-groups.md) and
+[0010](rfc/0010-shares-of-the-cpus.md) give the reasons.
+
+### Partitions
+
+A handle for all disks opens single partitions with `partition_open`. A service that keeps files
+gets the handle for its own partition and cannot touch the others. Data moves straight between the
+disk and a memory object, through a [ring](rings.md).
+
+## Waiting
+
+`channel_read`, `event_wait`, `process_wait` and `sleep_until` each wait for one thing. A program
+that has to wait for several uses a ring: it writes down everything that it is interested in, and one
+call sleeps until something has happened. A time limit is just one more entry in the ring.
+
+Time is counted in nanoseconds from about the start of the machine. A deadline is a point in time
+and not a duration, so that something that repeats does not drift. RFC
+[0007](rfc/0007-program-clocks-and-timers.md) describes the clock.
+
+## What the kernel checks
+
+- **Pointers.** The kernel never follows an address that a program gives it. It looks the range up
+  in the page tables of the program and copies through its own mapping of memory. It copies first
+  and checks afterwards, so a program cannot change data between the check and the use.
+- **Memory.** No page is writable and executable. Programs cannot take the last 4 MiB of memory,
+  which belong to the kernel. The calls that need more fail with `ERR_NO_MEMORY`, and those that
+  only read, wait or close keep working.
+- **Registers.** A new program starts with zero in every register except for the stack pointer and
+  its argument. The floating-point registers and the thread pointer belong to each program alone.
+
+A program can only harm itself with a wrong argument. The selftest calls the kernel with random ones
+to check this.
+
+## The first program
+
+The kernel starts `/init` from the initramfs and gives it these handles:
+
+| Place | Object | Rights | Used for |
+|---|---|---|---|
+| 0 | log | WRITE, DUPLICATE, TRANSFER | text, or events of `idl/shell.idl` |
+| 1 | initramfs | READ | `initramfs_open` |
+| 2 | display | READ, WRITE, DUPLICATE, TRANSFER | the messages of `idl/display.idl` |
+| 3 | keys | READ, DUPLICATE, TRANSFER | the messages of `idl/input.idl` |
+| 4 | all disks | READ, WRITE, DUPLICATE, TRANSFER | `partition_open` |
+
+The log, the display and the keys are channels with the kernel at the other end. The log takes no
+handles. It holds up to 8 KiB that the kernel has not printed yet, and after that a write fails with
+`ERR_NO_SPACE`.
+
+`init` starts the console shell with its own handles for the log, the display and the keys, and starts
+it again after a crash, at most three times. [Screen, keys and console](console.md) describes these
+services.
+
+An initramfs is an uncompressed `cpio` archive in the `newc` format. The kernel reads it in place and
+refuses the whole archive if anything is wrong with it:
+
+- It has at most 128 entries, with relative names of 1 to 255 bytes and without `..`.
+- No name appears twice, and all data lies inside the archive.
+- `TRAILER!!!` ends it, followed only by zeros.
+
+A leading `./` is ignored, and so are owners, times, types and permissions. The archive has no
+signature, so it is trusted as much as the kernel image.
+
+## Address space
+
+| Address | Content |
+|---|---|
+| `0x0001_0000` | the program, as its ELF file says |
+| `0x000f_0000` to `0x0010_0000` | the stack, 64 KiB |
+| from `0x1000_0000` | mappings, each at the lowest free place |
+
+The kernel accepts static ELF files for its own architecture. Segments start at a page boundary, lie
+below the stack, do not overlap, can be read and are not both writable and executable.

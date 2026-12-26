@@ -46,7 +46,7 @@ AddressSpace, MemoryObject, ChannelEndpoint and Event/Port. Each type has a
 fixed set of allowed rights bits: READ, WRITE, DUPLICATE, TRANSFER, MAP, WAIT,
 SIGNAL and EXECUTE. A handle carries the rights it was granted, and
 `handle_duplicate` may only reduce them. The complete rights table and ABI
-reference are in `docs/handles.md`.
+reference are in `docs/system-calls.md`.
 
 A ChannelEndpoint carries messages of at most 256 bytes and four handles, with
 a queue depth of 8. `channel_write` moves listed handles out of the sender into
@@ -79,7 +79,7 @@ submission opcode `CHANNEL_READ` names a channel handle and output buffer, and
 the completion reports status, byte count and up to four received handles.
 `ring_enter` consumes pending submissions, blocks while a submitted channel
 read has no message, and returns the available completion count. Channel read
-completions are the completion path described in `docs/handles.md`.
+completions are the completion path described in `docs/rings.md`.
 
 A user fault, including a bad user pointer that cannot be translated or a
 permission fault, kills the faulting process, logs one line and returns control
@@ -114,7 +114,7 @@ POSIX-style programs cannot run unchanged.
 ## Migration
 
 New userspace code uses the handle and system call reference in
-`docs/handles.md` and the constants in `framework/src/user_abi.rs`. Existing
+`docs/system-calls.md` and the constants in `framework/src/user_abi.rs`. Existing
 kernel code keeps using the framework objects directly. No driver, board or
 metadata source changes.
 

@@ -68,7 +68,6 @@ pub const MAX_CHANNEL_QUEUE: usize = 8;
 pub const MAX_CHANNEL_NESTING: usize = 64;
 pub const MAX_HANDLE_TABLE: usize = 64;
 pub const MAX_INITIAL_HANDLES: usize = 8;
-pub const MAX_PROCESS_HANDLES: usize = 64;
 /// The share of a new group, and the largest one.
 pub const DEFAULT_GROUP_SHARE: u32 = 100;
 pub const MAX_GROUP_SHARE: u32 = 10_000;

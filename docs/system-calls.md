@@ -1,0 +1,263 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+
+# System calls
+
+This is the reference for the interface between programs and the kernel. [Programs and
+handles](programs.md) explains the ideas behind it, and [Rings](rings.md) describes the shared memory
+that `ring_enter` works on.
+
+The numbers live in `framework/src/user_abi.rs`, which the kernel and the runtime for programs
+share, and a test compares this page with them. The interface may still change before 1.0.
+
+## Convention
+
+| | AArch64 | RISC-V |
+|---|---|---|
+| instruction | `svc #0` | `ecall` |
+| number of the call | `x8` | `a7` |
+| arguments | `x0` to `x5` | `a0` to `a5` |
+| results | `x0` and `x1` | `a0` and `a1` |
+
+A negative first result is an error. Calls with one result set the second one to 0. The kernel keeps
+all other registers as they are.
+
+In the tables below, *Needs* is the right that the first handle must have. These errors are possible
+wherever they make sense and are not repeated for each call:
+
+| Error | Reason |
+|---|---|
+| `ERR_BAD_HANDLE` | the handle does not exist, was closed, or means an object of another type |
+| `ERR_ACCESS_DENIED` | the handle lacks a right |
+| `ERR_BAD_POINTER` | the program may not read or write this memory |
+| `ERR_NO_MEMORY` | the machine has no memory left for programs, or the group has reached its limit |
+| `ERR_NO_SPACE` | the table of handles is full |
+
+For handles of the wrong type, `memory_map`, `ring_enter`, `process_wait`, `initramfs_open`,
+`partition_open` and `spawn` return `ERR_INVALID_ARGUMENT` instead.
+
+## Handles
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 4 | `handle_duplicate` (`handle`, `rights`) | DUPLICATE | the new handle |
+| 5 | `handle_close` (`handle`) | | 0 |
+| 6 | `handle_rights` (`handle`) | | the rights as a number |
+
+`handle_duplicate` fails with `ERR_ACCESS_DENIED` if `rights` is 0 or contains one that the original
+does not have.
+
+## Channels
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 1 | `channel_create` () | | the handles of both ends |
+| 2 | `channel_write` (`channel`, `bytes`, `length`, `handles`, `count`) | WRITE | the number of bytes |
+| 3 | `channel_read` (`channel`, `bytes`, `length`, `handles`, `count`) | READ | the number of bytes, the number of handles |
+
+`channel_write` sends one message and never waits. `handles` points to `count` handles of 64 bits
+each, which need TRANSFER and move into the message. If the call fails, the program still has them.
+
+| Error of `channel_write` | Reason |
+|---|---|
+| `ERR_MESSAGE_TOO_LARGE` | more than 256 bytes or 4 handles |
+| `ERR_NO_SPACE` | 8 messages already wait, or the channels in the message contain more than 64 others |
+| `ERR_PEER_CLOSED` | nobody can read it any more |
+| `ERR_INVALID_ARGUMENT` | a handle is listed twice, or the channel would end up in its own queue |
+| `ERR_UNSUPPORTED` | handles for the log of the kernel |
+
+`channel_read` takes the oldest message and sleeps until there is one. `length` and `count` say how
+much room the program has. The received handles are new ones, and their numbers are written to
+`handles`.
+
+| Error of `channel_read` | Reason |
+|---|---|
+| `ERR_MESSAGE_TOO_LARGE` | the message has more than `length` bytes. It stays in the queue |
+| `ERR_NO_SPACE` | the message has more handles than `count` or the table of handles has room for. It stays in the queue |
+| `ERR_PEER_CLOSED` | the queue is empty, and nobody can write any more |
+
+## Events
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 10 | `event_create` () | | the handle |
+| 11 | `event_wait` (`event`) | WAIT | 0 |
+| 12 | `event_signal` (`event`) | SIGNAL | 0 |
+
+`event_wait` takes one signal and sleeps until there is one.
+
+## Memory
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 7 | `memory_create` (`size`) | | the handle |
+| 8 | `memory_map` (`memory`) | MAP, READ | the address |
+| 16 | `memory_unmap` (`address`) | | 0 |
+| 17 | `initramfs_open` (`initramfs`, `path`, `length`) | READ | a handle for the file |
+
+- `memory_create` takes from 1 byte to 16 MiB, otherwise it fails with `ERR_INVALID_ARGUMENT`. The
+  size is rounded up to whole pages of 4 KiB, and all bytes are zero.
+- `memory_map` maps the whole object. Programs can write to it if the handle has WRITE. It fails with
+  `ERR_NO_SPACE` when the address space is full, and with `ERR_INVALID_ARGUMENT` for a file of the
+  initramfs.
+- `memory_unmap` needs the address that `memory_map` returned and removes the whole mapping. When it
+  returns, no CPU can reach the memory through this address any more. Do not unmap a buffer that a
+  waiting ring operation still writes to.
+- `initramfs_open` finds a file by its path of 1 to 64 bytes. A `/` or `./` at the beginning does not
+  matter. It fails with `ERR_NOT_FOUND` if there is no such file, and with `ERR_UNSUPPORTED` if the
+  archive is damaged. The handle can be given to `spawn`.
+
+## Programs
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 13 | `spawn` (`image`, `handles`, `count`, `argument`, `group`) | EXECUTE | the handle of the process, its number |
+| 0 | `exit` (`code`) | | never returns |
+| 14 | `process_wait` (`process`) | WAIT | the exit code |
+| 22 | `kill` (`target`) | KILL | 0 |
+| 15 | `yield` () | | 0 |
+
+- `spawn` starts the program in the memory object `image`. The listed handles need TRANSFER and move
+  into the new program, in this order. The handle for the image is closed. If the call fails because
+  of its arguments, the program keeps all of them. `argument` is a number for the new program, and
+  `group` is a Group handle with WRITE, or 0 for the group of the caller.
+- `exit` keeps only the low 8 bits of `code`.
+- `process_wait` sleeps until the process has ended. A process cannot wait for itself:
+  `ERR_INVALID_ARGUMENT`.
+- `kill` ends a process, or every process in a group and in the groups inside it. It does not wait
+  for the end, but none of them runs its own code again. Ending something that has already ended
+  succeeds.
+- `yield` lets another program run first.
+
+| Error of `spawn` | Reason |
+|---|---|
+| `ERR_INVALID_ARGUMENT` | the image is not a valid program, or a handle is listed twice |
+| `ERR_NO_SPACE` | more than 8 handles, or the group has as many programs as it may |
+| `ERR_CANCELED` | the group has been ended |
+
+## Groups
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 23 | `group_create` () | | the handle |
+| 24 | `group_limit` (`group`, `resource`, `limit`) | KILL | 0 |
+| 25 | `group_usage` (`group`, `resource`) | READ | how much is in use |
+| 26 | `group_share` (`group`, `share`) | KILL | 0 |
+
+- `group_create` makes a group inside that of the caller. It fails with `ERR_NO_SPACE` if that would
+  be the ninth level, and with `ERR_CANCELED` if the group of the caller has been ended.
+- `group_limit` holds for all programs in the group and in those inside it together. The largest
+  number removes the limit. A limit below what is in use ends nothing, but the group cannot grow.
+- `group_share` takes a number from 1 to 10000. A new group has 100, and a program without a group of
+  its own counts as much.
+
+| `resource` | Name | Counts |
+|---|---|---|
+| 0 | `RESOURCE_MEMORY` | bytes |
+| 1 | `RESOURCE_PROGRAMS` | programs that run |
+| 2 | `RESOURCE_CPU_TIME` | nanoseconds that all CPUs have worked, only for `group_usage` |
+
+## Time
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 18 | `clock_read` () | | nanoseconds from about the start of the machine |
+| 19 | `sleep_until` (`deadline`, `slack`) | | 0 |
+
+The clock is the same for all programs and never goes back. It does not know the date.
+
+`sleep_until` never ends early, and a deadline in the past ends it at once. `slack` allows the kernel
+to be late by this many nanoseconds, so that deadlines close together share one interrupt.
+
+## Disks
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 20 | `partition_open` (`disks`, `index`, `info`) | | the handle |
+| 21 | `block_size` (`block`) | | the number of blocks, the bytes in each |
+
+The partitions of all disks have the numbers 0, 1, 2 and so on. A program finds all of them by
+counting up until `ERR_NOT_FOUND`. A number stays the same until the next start of the machine, so
+remember the identifier of a partition and not its number.
+
+`partition_open` writes this description to `info`:
+
+| Offset | Size | Field | Content |
+|---|---|---|---|
+| 0 | 8 | `blocks` | the number of blocks |
+| 8 | 4 | `block_size` | in bytes |
+| 12 | 4 | `disk` | the number of the disk |
+| 16 | 16 | `kind` | the GUID that says what the partition is for |
+| 32 | 16 | `id` | the GUID of this partition |
+| 48 | 4 | `name_length` | in bytes |
+| 52 | 108 | `name` | in UTF-8 |
+
+A GUID has the byte order of the partition table: its first three groups are little-endian. Reading
+and writing happen through a [ring](rings.md).
+
+## Rings
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 9 | `ring_enter` (`ring`, `min_complete`) | WRITE | the number of results that are ready |
+
+The call takes the operations that the program has put into the ring and starts them. If fewer than
+`min_complete` results are ready and an operation still runs, it sleeps until there are enough. It
+fails with `ERR_INVALID_ARGUMENT` if the memory object is too small or does not contain a ring.
+
+## Numbers
+
+### Errors and exit codes
+
+| Value | Name | Meaning |
+|---|---|---|
+| -1 | `ERR_INVALID_ARGUMENT` | a number or an object that does not fit the call, or an unknown call |
+| -2 | `ERR_BAD_HANDLE` | no such handle |
+| -3 | `ERR_ACCESS_DENIED` | a right is missing |
+| -4 | `ERR_BAD_POINTER` | memory that the program may not use |
+| -5 | `ERR_MESSAGE_TOO_LARGE` | a message that does not fit |
+| -6 | `ERR_PEER_CLOSED` | the other end of the channel is gone |
+| -7 | `ERR_NO_MEMORY` | no memory |
+| -8 | `ERR_NO_SPACE` | a table or a queue is full |
+| -9 | `ERR_UNSUPPORTED` | not possible with this object |
+| -10 | `ERR_NOT_FOUND` | nothing has this name or number |
+| -11 | `ERR_CANCELED` | the operation or the group has been ended |
+| -12 | `ERR_DEVICE` | the disk has failed |
+| 0 | `EXIT_NORMAL` | the program ended by itself |
+| 253 | `EXIT_KILLED` | another program ended it |
+| 254 | `EXIT_FAULT` | it did something that the CPU refused |
+
+### Rights
+
+| Bit | Name | Value |
+|---|---|---|
+| 0 | `RIGHT_READ` | `0x01` |
+| 1 | `RIGHT_WRITE` | `0x02` |
+| 2 | `RIGHT_DUPLICATE` | `0x04` |
+| 3 | `RIGHT_TRANSFER` | `0x08` |
+| 4 | `RIGHT_MAP` | `0x10` |
+| 5 | `RIGHT_WAIT` | `0x20` |
+| 6 | `RIGHT_SIGNAL` | `0x40` |
+| 7 | `RIGHT_EXECUTE` | `0x80` |
+| 8 | `RIGHT_KILL` | `0x100` |
+
+A handle is `(generation << 32) | place`. The first handles of a program have the generation 1.
+
+### Limits
+
+| Name | Value |
+|---|---|
+| `MAX_HANDLE_TABLE` | 64 handles of a program |
+| `MAX_INITIAL_HANDLES` | 8 handles for a new program |
+| `MAX_MESSAGE_BYTES` | 256 bytes in a message |
+| `MAX_MESSAGE_HANDLES` | 4 handles in a message |
+| `MAX_CHANNEL_QUEUE` | 8 messages that wait at each end of a channel |
+| `MAX_CHANNEL_NESTING` | 64 channels in a message, with those that wait in their queues |
+| `MAX_GROUP_DEPTH` | 8 groups inside each other |
+| `DEFAULT_GROUP_SHARE` | 100, the share of a new group |
+| `MAX_GROUP_SHARE` | 10000, the largest share |
+| `PARTITION_INFO_SIZE` | 160 bytes for the description of a partition |
+| `MAX_PARTITION_NAME` | 108 bytes in the name of a partition |
+| `USER_STACK_TOP` | `0x0010_0000`, the end of the stack |
+| `USER_STACK_PAGES` | 16 pages of stack |
+| `USER_MMAP_BASE` | `0x1000_0000`, the first address of a mapping |
+| `USER_MMAP_END` | `0x40_0000_0000`, the end of the addresses for mappings |

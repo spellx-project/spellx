@@ -11,8 +11,7 @@ Build an Android boot v0 image for the Galaxy A30s from a built arm64 Linux
 Image or ELF64 little-endian AArch64 executable. ELF kernels are converted to
 raw Image bytes by bootimg. This script never talks to the phone.
 
-Defaults match the backed-up current BOOT image (working Linux/uniLoader
-droidloom, not stock Android):
+Defaults match a BOOT image that is known to start on the phone:
   kernel       ${A30S_KERNEL:-target/aarch64-unknown-none/debug/spellx}
   output       ${A30S_BOOT_IMAGE:-target/a30s/boot.img}
   header       version 0, page size 2048, 1632-byte header padded to a page

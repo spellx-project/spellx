@@ -42,9 +42,9 @@ print_download_mode() {
     cat <<'EOF' >&2
 Enter Download mode on the Galaxy A30s:
   1. Power the phone off.
-  2. Hold Volume Down + Power until the warning screen appears.
-  3. Press Volume Up to confirm and enter Download mode.
-  4. Connect the USB cable to the PC.
+  2. Hold Volume Up + Volume Down and connect the USB cable to the PC.
+  3. Release the keys when the warning screen appears.
+  4. Press Volume Up to confirm and enter Download mode.
 EOF
 }
 

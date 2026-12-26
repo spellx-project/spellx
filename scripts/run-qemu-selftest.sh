@@ -180,6 +180,7 @@ for expected in \
         exit 1
     fi
 done
+reject_failed_tests "$log"
 
 if ! grep -qE 'selftest: stack size=[1-9][0-9]* peak=[1-9][0-9]* pass=true' "$log"; then
     echo "error: stack selftest did not report a passing measured peak" >&2

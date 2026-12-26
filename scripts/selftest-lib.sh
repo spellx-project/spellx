@@ -110,3 +110,13 @@ run_until_verdict() {
         exit 1
     fi
 }
+
+# A test that is not part of the verdict must not fail unnoticed. The timer test runs up to
+# three times and counts if one run passes.
+reject_failed_tests() {
+    local log="$1"
+    if grep -a '^selftest: .*pass=false' "$log" | grep -av '^selftest: timer interval ' >&2; then
+        echo "error: the tests above have failed" >&2
+        return 1
+    fi
+}

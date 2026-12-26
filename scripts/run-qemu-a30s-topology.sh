@@ -90,6 +90,7 @@ for expected in \
         exit 1
     fi
 done
+reject_failed_tests "$log"
 
 ipi_lines="$(grep -cE '^selftest: ipi target=[0-9]+ latency_ticks=[0-9]+ latency_us=[0-9]+ pass=true$' "$log" || true)"
 if [[ "$ipi_lines" -ne 7 ]]; then

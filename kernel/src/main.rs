@@ -993,6 +993,9 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && exhausted
         && forgotten
         && killed
+        && nested
+        && limited
+        && crowds
         && damaged
         && placement.pass
         && scheduler_ok

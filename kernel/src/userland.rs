@@ -3194,10 +3194,19 @@ fn syscall_event_create(process: &ProcessObject) -> DispatchOutcome {
     }
 }
 
+/// A handle for a process can carry WAIT too, and its slot can be that of an event of somebody
+/// else.
+fn lookup_event(process: &ProcessObject, handle: u64, right: u32) -> Result<ObjectKey, i64> {
+    let object = lookup_handle(process, handle, right)?.object;
+    (object.kind == ObjectKind::Event)
+        .then_some(object)
+        .ok_or(ERR_BAD_HANDLE)
+}
+
 fn syscall_event_signal(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
     let handle = args[0] as u64;
-    let event = match lookup_handle(process, handle, RIGHT_SIGNAL) {
-        Ok(entry) => entry.object,
+    let event = match lookup_event(process, handle, RIGHT_SIGNAL) {
+        Ok(event) => event,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
     let Some(event_object) = get_event(event.slot) else {
@@ -3214,8 +3223,8 @@ fn syscall_event_wait(
     args: [usize; 6],
 ) -> DispatchOutcome {
     let handle = args[0] as u64;
-    let event = match lookup_handle(process, handle, RIGHT_WAIT) {
-        Ok(entry) => entry.object,
+    let event = match lookup_event(process, handle, RIGHT_WAIT) {
+        Ok(event) => event,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
     let Some(event_object) = get_event(event.slot) else {

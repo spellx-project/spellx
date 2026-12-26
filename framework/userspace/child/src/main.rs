@@ -204,6 +204,8 @@ fn run_ender() -> ! {
     let weak = runtime::handle_duplicate(child, abi::RIGHT_WAIT).unwrap_or(0);
     check(7, runtime::kill(weak) == Err(abi::ERR_ACCESS_DENIED));
     check(8, runtime::kill(image).is_err());
+    // It has the right to wait, but not for an event.
+    check(18, runtime::event_wait(weak) == Err(abi::ERR_BAD_HANDLE));
     check(9, runtime::kill(child).is_ok() && ended(weak));
 
     // A group takes along what its members start, wherever they put it.

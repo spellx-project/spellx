@@ -173,6 +173,7 @@ for expected in \
     "selftest: late start of a time slice pass=true" \
     "selftest: placement " \
     "selftest: programs spread over cpus programs=" \
+    "selftest: full tables code=0 pass=true" \
     "selftest: shares of groups code=0 pass=true" \
     "selftest: scheduler " \
     "selftest: user memory free_before=" \

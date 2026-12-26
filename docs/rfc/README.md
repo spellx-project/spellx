@@ -20,6 +20,7 @@ in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md)
 | [0008](0008-ending-programs.md) | A program can end others, one by one or as a group | in use |
 | [0009](0009-limits-for-groups.md) | A group has limits for memory and for the number of its programs | in use |
 | [0010](0010-shares-of-the-cpus.md) | CPUs divide their time among groups | in use |
+| [0011](0011-larger-rings-and-handle-tables.md) | Programs choose the size of rings, and tables grow | in use |
 
 ## Writing one
 

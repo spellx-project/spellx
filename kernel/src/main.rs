@@ -817,6 +817,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: channels in channels code={nesting_code} pass={nested}\n"
     ));
+    let (tables_code, tables) = userland::run_collector_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: full tables code={tables_code} pass={tables}\n"
+    ));
     let (limits_code, limited) = userland::run_limits_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: limits for groups code={limits_code} pass={limited}\n"
@@ -999,6 +1003,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && killed
         && nested
         && limited
+        && tables
         && shared
         && crowds
         && damaged

@@ -246,7 +246,7 @@ A handle is `(generation << 32) | place`. The first handles of a program have th
 
 | Name | Value |
 |---|---|
-| `MAX_HANDLE_TABLE` | 64 handles of a program |
+| `MAX_HANDLE_TABLE` | 4096 handles of a program |
 | `MAX_INITIAL_HANDLES` | 8 handles for a new program |
 | `MAX_MESSAGE_BYTES` | 256 bytes in a message |
 | `MAX_MESSAGE_HANDLES` | 4 handles in a message |

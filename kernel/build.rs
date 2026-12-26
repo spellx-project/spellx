@@ -253,51 +253,43 @@ fn main() -> Result<(), io::Error> {
     );
     fs::write(path, generated)?;
 
-    let user_images = build_userspace(&repo_root, &out_dir, &target_arch)?;
-    let initramfs = build_initramfs(&user_images, &out_dir)?;
-    let images_source = format!(
-        "pub static INIT_IMAGE: &[u8] = include_bytes!(\"{}\");\n\
-         pub static CHILD_IMAGE: &[u8] = include_bytes!(\"{}\");\n\
-         #[allow(dead_code)]\n\
-         pub static SHELL_IMAGE: &[u8] = include_bytes!(\"{}\");\n\
-         #[allow(dead_code)]\n\
-         pub static INITRAMFS_IMAGE: &[u8] = include_bytes!(\"{}\");\n",
-        user_images.0.display(),
-        user_images.1.display(),
-        user_images.2.display(),
-        initramfs.display()
+    let programs = build_userspace(&repo_root, &out_dir, &target_arch)?;
+    let initramfs = build_initramfs(&programs, &out_dir)?;
+    let mut images_source = format!(
+        "#[allow(dead_code)]\npub static INITRAMFS_IMAGE: &[u8] = include_bytes!({initramfs:?});\n"
     );
+    // The selftest starts these without the archive.
+    for (constant, name) in [("INIT_IMAGE", "init"), ("CHILD_IMAGE", "child")] {
+        let image = programs
+            .get(name)
+            .ok_or_else(|| invalid_data(format!("no program '{name}' in framework/userspace")))?;
+        images_source.push_str(&format!(
+            "pub static {constant}: &[u8] = include_bytes!({image:?});\n"
+        ));
+    }
     fs::write(out_dir.join("user_images.rs"), images_source)?;
 
     Ok(())
 }
 
+/// Builds the programs, which are the folders in `framework/userspace/` with a
+/// `src/main.rs`. Returns the file of each by its name.
 fn build_userspace(
     repo_root: &Path,
     out_dir: &Path,
     target_arch: &str,
-) -> Result<(PathBuf, PathBuf, PathBuf), io::Error> {
+) -> Result<BTreeMap<String, PathBuf>, io::Error> {
     let user_dir = repo_root.join("framework").join("userspace");
     let runtime_source = user_dir.join("runtime").join("src").join("lib.rs");
-    let init_source = user_dir.join("init").join("src").join("main.rs");
-    let child_source = user_dir.join("child").join("src").join("main.rs");
-    let shell_source = user_dir.join("shell").join("src").join("main.rs");
     let linker_script = user_dir.join("linker.ld");
-    let abi_source = repo_root.join("framework").join("src").join("user_abi.rs");
-    let font_source = repo_root.join("framework").join("src").join("font.rs");
-    let generated_idl = repo_root
-        .join("idl")
-        .join("generated")
-        .join("spellx_ipc.rs");
+    let framework_source = repo_root.join("framework").join("src");
+    let idl = repo_root.join("idl").join("generated");
+    // The runtime contains these files as modules.
     for path in [
-        &runtime_source,
-        &init_source,
-        &child_source,
-        &shell_source,
-        &linker_script,
-        &abi_source,
-        &font_source,
-        &generated_idl,
+        &user_dir,
+        &framework_source.join("user_abi.rs"),
+        &framework_source.join("font.rs"),
+        &idl.join("spellx_ipc.rs"),
     ] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
@@ -339,44 +331,35 @@ fn build_userspace(
             String::from_utf8_lossy(&runtime_output.stderr)
         )));
     }
-    let init_elf = built.join("init.elf");
-    build_user_binary(
-        &rustc,
-        target,
-        &runtime_rlib,
-        &built,
-        &linker_script,
-        "init",
-        &init_source,
-        &init_elf,
-    )?;
-    let child_elf = built.join("child.elf");
-    build_user_binary(
-        &rustc,
-        target,
-        &runtime_rlib,
-        &built,
-        &linker_script,
-        "child",
-        &child_source,
-        &child_elf,
-    )?;
-    let shell_elf = built.join("shell.elf");
-    build_user_binary(
-        &rustc,
-        target,
-        &runtime_rlib,
-        &built,
-        &linker_script,
-        "shell",
-        &shell_source,
-        &shell_elf,
-    )?;
-    Ok((init_elf, child_elf, shell_elf))
+    let mut programs = BTreeMap::new();
+    for entry in fs::read_dir(&user_dir)? {
+        let entry = entry?;
+        let source = entry.path().join("src").join("main.rs");
+        if !source.is_file() {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|name| invalid_data(format!("program name {name:?} is not UTF-8")))?;
+        let elf = built.join(format!("{name}.elf"));
+        build_user_binary(
+            &rustc,
+            target,
+            &runtime_rlib,
+            &built,
+            &linker_script,
+            &name,
+            &source,
+            &elf,
+        )?;
+        programs.insert(name, elf);
+    }
+    Ok(programs)
 }
 
 fn build_initramfs(
-    user_images: &(PathBuf, PathBuf, PathBuf),
+    programs: &BTreeMap<String, PathBuf>,
     out_dir: &Path,
 ) -> Result<PathBuf, io::Error> {
     let archive_path = match env::var_os("SPELLX_INITRAMFS_OUT") {
@@ -394,11 +377,7 @@ fn build_initramfs(
     }
     let mut archive = Vec::new();
     let mut inode = 1u32;
-    for (name, path) in [
-        ("init", &user_images.0),
-        ("shell", &user_images.2),
-        ("child", &user_images.1),
-    ] {
+    for (name, path) in programs {
         let data = fs::read(path)?;
         append_newc_entry(&mut archive, name, &data, inode)?;
         inode = inode.saturating_add(1);
@@ -463,6 +442,9 @@ fn build_user_binary(
         .arg("opt-level=2")
         .arg("-C")
         .arg("debuginfo=0")
+        // The core library brings its own, more than all the code of a small program.
+        .arg("-C")
+        .arg("strip=symbols")
         .arg("-C")
         .arg("panic=abort")
         .arg("-C")

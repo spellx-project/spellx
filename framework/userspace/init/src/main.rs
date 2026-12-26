@@ -39,6 +39,30 @@ fn spawn_shell(
     }
 }
 
+/// Starts `hello` and talks to it.
+fn greet(log: u64, initramfs: u64) -> Result<(), i64> {
+    let (ours, theirs) = runtime::channel_create()?;
+    let its_log = runtime::handle_duplicate(log, abi::RIGHT_WRITE | abi::RIGHT_TRANSFER)?;
+    let image = runtime::initramfs_open(initramfs, b"hello")?;
+    let hello = runtime::spawn(image, &[its_log, theirs], 0)?;
+
+    runtime::channel_write(ours, b"init\n", &[])?;
+    let mut answer = [0; 64];
+    for expected in [&b"hello, "[..], &b"init\n"[..]] {
+        let (length, _) = runtime::channel_read(ours, &mut answer, &mut [])?;
+        if &answer[..length] != expected {
+            return Err(abi::ERR_INVALID_ARGUMENT);
+        }
+        runtime::log_line(log, expected)?;
+    }
+
+    // Without the other end of its channel, the program ends.
+    runtime::handle_close(ours)?;
+    let code = runtime::process_wait(hello)?;
+    runtime::handle_close(hello)?;
+    if code == 0 { Ok(()) } else { Err(code) }
+}
+
 fn supervise(log: u64, initramfs: u64, display: u64, input: u64, test_crash: bool) -> ! {
     let mut restarts = 0u32;
     let mut first = true;
@@ -126,6 +150,9 @@ fn legacy_handshake(log: u64, initramfs: u64) -> ! {
     let _ = runtime::log_line(log, b"user: init child exited\n");
     let _ = runtime::handle_close(a);
     let _ = runtime::handle_close(event);
+    if greet(log, initramfs).is_err() {
+        fail(log, b"user: init failed: hello\n");
+    }
     let _ = runtime::log_line(log, b"user: init exiting\n");
     runtime::exit(0)
 }

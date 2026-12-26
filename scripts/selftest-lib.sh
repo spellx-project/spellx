@@ -13,20 +13,22 @@ done
 
 # make_disks <name> <initramfs>
 #
-# Makes two disks for the storage tests and puts what QEMU needs for them into `disk_args`.
-# Both hold a copy of the initramfs, once in a partition and once as a file, which the
+# Makes three disks for the storage tests and puts what QEMU needs for them into `disk_args`.
+# The first two hold a copy of the initramfs, once in a partition and once as a file, which the
 # kernel compares with the one in memory. The files are compressed on the first disk and
 # have a hash tree behind them, whose root goes to the kernel on the command line. The last
 # partition of this disk is for the power cut test. The second disk is read-only, and its
-# first partition table is damaged.
+# first partition table is damaged. The third one has two sectors that QEMU never reads or
+# writes: one is in the middle of a large file, the other in a partition without files.
 make_disks() {
-    local name="$1" initrd="$2" files number locked blocks root
+    local name="$1" initrd="$2" files number locked broken blocks root
     disk="$repo_root/target/$name.img"
     locked="$repo_root/target/$name-locked.img"
+    broken="$repo_root/target/$name-broken.img"
     writes="$repo_root/target/$name-writes.log"
-    rm -f "$disk" "$locked" "$writes"
+    rm -f "$disk" "$locked" "$broken" "$writes"
     truncate -s 20M "$disk"
-    truncate -s 16M "$locked"
+    truncate -s 16M "$locked" "$broken"
     : >"$writes"
     files="$(mktemp -d)"
     mkdir -p "$files/tree/numbers" "$files/tree/programs"
@@ -51,6 +53,9 @@ make_disks() {
     printf '%s\n' 'label: gpt' 'start=2048, size=16384, name="selftest-locked"' \
         'start=18432, size=14000, name="selftest-files"' |
         sfdisk --quiet "$locked"
+    printf '%s\n' 'label: gpt' 'start=2048, size=14000, name="selftest-broken"' \
+        'start=18432, size=2048, name="selftest-unwritable"' | sfdisk --quiet "$broken"
+    dd if="$files/plain" of="$broken" bs=512 seek=2048 conv=notrunc status=none
     dd if="$initrd" of="$disk" bs=1M seek=1 conv=notrunc status=none
     dd if="$initrd" of="$locked" bs=1M seek=1 conv=notrunc status=none
     dd if="$files/lz4" of="$disk" bs=512 seek=26624 conv=notrunc status=none
@@ -66,7 +71,18 @@ make_disks() {
         -device virtio-blk-device,drive=disk
         -drive "if=none,id=locked,format=raw,readonly=on,file=$locked"
         -device virtio-blk-device,drive=locked
+        -blockdev "driver=file,filename=$broken,node-name=broken-file,cache.no-flush=on"
+        -blockdev "driver=blkdebug,image=broken-file,node-name=broken,$(broken_sector 0 read 5000),$(broken_sector 1 write 18532)"
+        -device virtio-blk-device,drive=broken,request-merging=off
     )
+}
+
+# QEMU puts requests for neighbouring sectors together and would let all of them fail, so this
+# is off for the broken disk.
+#
+# broken_sector <number> <read|write> <sector>
+broken_sector() {
+    echo "inject-error.$1.event=none,inject-error.$1.iotype=$2,inject-error.$1.sector=$3,inject-error.$1.errno=5"
 }
 
 # check_disks

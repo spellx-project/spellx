@@ -82,7 +82,7 @@ for expected in \
     "selftest: timer interval busy_cpus=1 ticks=300 observed=300" \
     "selftest: user selftests pass=true" \
     "selftest: user preemption pass=true" \
-    "selftest: disks count=2" \
+    "selftest: disks count=3" \
     "selftest: journals pass=true" \
     "SELFTEST PASS"; do
     if ! grep -qF -- "$expected" "$log"; then

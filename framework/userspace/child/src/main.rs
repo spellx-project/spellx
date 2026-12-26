@@ -48,6 +48,7 @@ fn main(arg: u64) -> ! {
         LIMITED_COLLECTOR => run_limited_collector(),
         56..=63 => run_file_user(arg - 56),
         64 => run_exiting_file_reader(),
+        65 => run_with_failures(),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -584,13 +585,20 @@ fn run_limiter() -> ! {
             failed = number;
         }
     };
-    if check_limits(&mut check).is_err() {
+    let group = runtime::group_create();
+    let result = group.and_then(|group| {
+        let result = check_limits(group, &mut check);
+        // Nothing of it may run on if something was wrong.
+        let _ = runtime::kill(group);
+        result
+    });
+    if result.is_err() {
         check(100, false);
     }
     runtime::exit(failed)
 }
 
-fn check_limits(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+fn check_limits(group: u64, check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
     const MEMORY: u64 = abi::RESOURCE_MEMORY;
     const PROGRAMS: u64 = abi::RESOURCE_PROGRAMS;
     let image = abi::initial_handle(0);
@@ -607,7 +615,6 @@ fn check_limits(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
         false
     };
 
-    let group = runtime::group_create()?;
     check(1, empty(group));
     runtime::group_limit(group, MEMORY, TAKER_LIMIT)?;
     let taker = start_with(group, None, TAKER)?;
@@ -653,20 +660,23 @@ fn check_limits(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
     const ROOM: u64 = 4 * 1024 * 1024;
     runtime::group_limit(group, MEMORY, ROOM)?;
     runtime::group_limit(group, PROGRAMS, 8)?;
-    let starters = [start(group, STARTER)?, start(group, STARTER)?];
+    let first = start(group, STARTER)?;
+    // The first one can be so fast that it has filled the group already.
+    let second = start(group, STARTER);
+    check(17, matches!(second, Ok(_) | Err(abi::ERR_NO_SPACE)));
     let mut most = 0;
     for _ in 0..30 {
         most = most.max(used(group, PROGRAMS)?);
-        check(17, used(group, MEMORY)? <= ROOM);
+        check(18, used(group, MEMORY)? <= ROOM);
         runtime::sleep_until(runtime::clock_read() + 1_000_000, 0)?;
     }
-    check(18, most > 2 && most <= 8);
+    check(19, most > 2 && most <= 8);
     runtime::kill(group)?;
-    for starter in starters {
-        check(19, runtime::process_wait(starter) == Ok(abi::EXIT_KILLED));
+    for starter in [Ok(first), second].into_iter().flatten() {
+        check(20, runtime::process_wait(starter) == Ok(abi::EXIT_KILLED));
         runtime::handle_close(starter)?;
     }
-    check(20, empty(group));
+    check(21, empty(group));
     Ok(())
 }
 
@@ -2338,18 +2348,19 @@ fn run_selftests() -> ! {
 }
 
 fn find_partition(name: &[u8]) -> Option<(u64, abi::PartitionInfo)> {
-    let mut found = None;
-    for index in 0.. {
-        match runtime::partition_open(abi::initial_handle(0), index) {
-            Ok((handle, info)) if info.name() == name => found = Some((handle, info)),
-            Ok((handle, _)) => {
-                let _ = runtime::handle_close(handle);
-            }
-            Err(abi::ERR_NOT_FOUND) => return found,
-            Err(_) => return None,
+    look_for_partition(name).ok()
+}
+
+fn look_for_partition(name: &[u8]) -> Result<(u64, abi::PartitionInfo), i64> {
+    let mut index = 0;
+    loop {
+        let (handle, info) = runtime::partition_open(abi::initial_handle(0), index)?;
+        if info.name() == name {
+            return Ok((handle, info));
         }
+        runtime::handle_close(handle)?;
+        index += 1;
     }
-    None
 }
 
 fn create_mapped(size: usize) -> Option<(u64, u64)> {
@@ -2448,6 +2459,66 @@ fn read_much_from_disk() -> Option<bool> {
     Some(ok && runtime::read_u64(first, 0).to_le_bytes().starts_with(b"070701"))
 }
 
+/// `scripts/selftest-lib.sh` knows the two sectors that do not work.
+fn broken_disk_costs_only_what_is_broken(number: u64) -> Option<bool> {
+    const FILE_SECTOR: u64 = (5000 - 2048) * 512;
+    const SECTOR: u64 = (18532 - 18432) * 512;
+    let (files, _) = find_partition(b"selftest-broken")?;
+    let (block, _) = find_partition(b"selftest-unwritable")?;
+    let (_, mut ring) = create_test_ring()?;
+    let (memory, address) = create_mapped(8192)?;
+    let mut ok = true;
+    for _ in 0..20 {
+        // The operations next to it go on at the same time.
+        for id in 0..8 {
+            let at = FILE_SECTOR - 4 * 512 + id * 512;
+            ok &= ring.push_block_read(id, files, at, memory, id as u32 * 512, 512);
+        }
+        for _ in 0..8 {
+            ring.enter(1).ok()?;
+            let done = ring.pop_completion()?;
+            let expected = if done.id == 4 { abi::ERR_DEVICE } else { 0 };
+            ok &= done.status == expected;
+        }
+    }
+    let status = |ring: &mut runtime::Ring, pushed: bool| if pushed { only_status(ring) } else { 1 };
+    // A larger request that covers it fails as a whole.
+    let pushed = ring.push_block_read(0, files, FILE_SECTOR - 2048, memory, 0, 8192);
+    ok &= status(&mut ring, pushed) == abi::ERR_DEVICE;
+
+    let own = (number + 1) * 8 * 1024;
+    runtime::write_u64(address, 0, number | 0xfa11_0000);
+    let pushed = ring.push_block_write(0, block, SECTOR, memory, 0, 512);
+    ok &= status(&mut ring, pushed) == abi::ERR_DEVICE;
+    let pushed = ring.push_block_write(0, block, SECTOR + own, memory, 0, 512);
+    ok &= status(&mut ring, pushed) == 0;
+    let pushed = ring.push_block_flush(0, block);
+    ok &= status(&mut ring, pushed) == 0;
+    let pushed = ring.push_block_read(0, block, SECTOR + own, memory, 512, 512);
+    ok &= status(&mut ring, pushed) == 0;
+    ok &= runtime::read_u64(address, 512) == number | 0xfa11_0000;
+
+    // The file that has the sector is lost, at least there. The others are not.
+    let pushed = ring.push_file_system_open(0, files, abi::RIGHT_READ);
+    let root = if pushed { only_result(&mut ring).ok()?.handles[0] } else { 0 };
+    let small = open(&mut ring, root, b"numbers/17", abi::RIGHT_READ).ok()?;
+    let _ = ring.push_file_read(0, small.handles[0], 0, memory, 0, 100);
+    ok &= only_result(&mut ring).map(|done| done.length) == Ok(3);
+    let large = open(&mut ring, root, b"initramfs.cpio", abi::RIGHT_READ).ok()?;
+    let (mut good, mut bad) = (0, 0);
+    for position in (0..large.length).step_by(8192) {
+        let _ = ring.push_file_read(0, large.handles[0], position, memory, 0, 8192);
+        match only_result(&mut ring) {
+            Ok(_) => good += 1,
+            Err(abi::ERR_DEVICE) => bad += 1,
+            Err(_) => ok = false,
+        }
+    }
+    let _ = ring.push_file_load(0, large.handles[0]);
+    ok &= only_result(&mut ring).err() == Some(abi::ERR_DEVICE);
+    Some(ok && bad == 1 && good > 100)
+}
+
 fn disk_refuses_what_it_should() -> Option<bool> {
     let (block, info) = find_partition(b"selftest-write")?;
     let (locked, _) = find_partition(b"selftest-locked")?;
@@ -2495,6 +2566,7 @@ fn disk_refuses_what_it_should() -> Option<bool> {
 fn run_disk_user(number: u64) -> ! {
     let checks = [
         disk_refuses_what_it_should(),
+        broken_disk_costs_only_what_is_broken(number),
         write_and_read_disk(number),
         read_much_from_disk(),
     ];
@@ -2519,13 +2591,13 @@ fn run_exiting_disk_reader() -> ! {
 }
 
 /// The kernel gives the root of the hash tree in the second handle.
-fn image_root() -> Option<[u8; abi::IMAGE_ROOT_SIZE]> {
-    let address = runtime::memory_map(abi::initial_handle(1)).ok()?;
+fn image_root() -> Result<[u8; abi::IMAGE_ROOT_SIZE], i64> {
+    let address = runtime::memory_map(abi::initial_handle(1))?;
     let mut root = [0; abi::IMAGE_ROOT_SIZE];
     for (index, word) in root.chunks_exact_mut(8).enumerate() {
         word.copy_from_slice(&runtime::read_u64(address, index * 8).to_le_bytes());
     }
-    Some(root)
+    Ok(root)
 }
 
 /// The result of the only operation in the ring.
@@ -2560,8 +2632,8 @@ fn open_image(ring: &mut runtime::Ring, number: u64) -> Result<u64, i64> {
     } else {
         b"selftest-lz4"
     };
-    let (block, _) = find_partition(name).ok_or(2)?;
-    let root = image_root().ok_or(3)?;
+    let (block, _) = look_for_partition(name)?;
+    let root = image_root()?;
     let pushed = if number == 2 {
         ring.push_checked_open(0, block, FILE_RIGHTS, &root)
     } else {
@@ -2583,7 +2655,7 @@ fn open_image(ring: &mut runtime::Ring, number: u64) -> Result<u64, i64> {
 fn file_has_the_same_contents(ring: &mut runtime::Ring, root: u64) -> Result<bool, i64> {
     const ROOM: u64 = 512 * 1024;
     let file = open(ring, root, b"/initramfs.cpio", abi::RIGHT_READ)?;
-    let (block, _) = find_partition(b"selftest-read").ok_or(5)?;
+    let (block, _) = look_for_partition(b"selftest-read")?;
     let (from_file, file_address) = create_mapped(ROOM as usize + 4096).ok_or(6)?;
     let (from_disk, disk_address) = create_mapped(ROOM as usize).ok_or(6)?;
     let mut position = 0;
@@ -2760,12 +2832,12 @@ fn files_refuse_what_they_should(ring: &mut runtime::Ring, root: u64) -> Result<
     ok &= open(ring, file, b"1", 0).err() == Some(abi::ERR_NOT_DIRECTORY);
 
     // No file system, a wrong root, and a partition without the right to start programs.
-    let (journal, _) = find_partition(b"selftest-read").ok_or(5)?;
-    let _ = ring.push_file_system_open(0, journal, 0);
+    let (other, _) = look_for_partition(b"selftest-read")?;
+    let _ = ring.push_file_system_open(0, other, 0);
     ok &= only_result(ring).err() == Some(abi::ERR_UNSUPPORTED);
-    let (block, _) = find_partition(b"selftest-lz4").ok_or(5)?;
+    let (block, _) = look_for_partition(b"selftest-lz4")?;
     for byte in [0, 31, 32, 40] {
-        let mut wrong = image_root().ok_or(3)?;
+        let mut wrong = image_root()?;
         *wrong.get_mut(byte).ok_or(9)? ^= 1;
         let _ = ring.push_checked_open(0, block, 0, &wrong);
         ok &= matches!(
@@ -2784,7 +2856,7 @@ fn files_refuse_what_they_should(ring: &mut runtime::Ring, root: u64) -> Result<
 fn random_file_operations(ring: &mut runtime::Ring, root: u64) -> Result<bool, i64> {
     let mut random = Random(runtime::clock_read() | 1);
     let (memory, address) = create_mapped(8192).ok_or(6)?;
-    let (block, _) = find_partition(b"selftest-lz4").ok_or(5)?;
+    let (block, _) = look_for_partition(b"selftest-lz4")?;
     let mut handles = [0; 8];
     for name in [
         b"numbers".as_slice(),
@@ -2906,6 +2978,84 @@ fn run_exiting_file_reader() -> ! {
         ring.enter(0)
     });
     runtime::exit(i64::from(ready.is_err()))
+}
+
+/// Does the step again if there was no memory the first time. Only one step in the whole kernel
+/// fails, so the second try has to work, and nothing of the first may be in its way.
+fn twice<T>(failures: &mut i64, mut step: impl FnMut() -> Result<T, i64>) -> Result<T, i64> {
+    match step() {
+        Err(abi::ERR_NO_MEMORY) => {
+            *failures += 1;
+            step()
+        }
+        result => result,
+    }
+}
+
+/// Uses everything that takes memory of the kernel.
+fn use_everything(failures: &mut i64) -> Result<bool, i64> {
+    let (first, second) = twice(failures, runtime::channel_create)?;
+    let event = twice(failures, runtime::event_create)?;
+    twice(failures, || runtime::channel_write(first, b"message", &[event]))?;
+    let mut bytes = [0; 16];
+    let mut handles = [0; abi::MAX_MESSAGE_HANDLES];
+    let read = runtime::channel_read(second, &mut bytes, &mut handles)?;
+    let mut ok = read == (7, 1);
+    // A second part of the table of handles.
+    for _ in 0..70 {
+        twice(failures, || runtime::handle_duplicate(handles[0], abi::RIGHT_WAIT))?;
+    }
+    let memory = twice(failures, || runtime::memory_create(3 * 4096))?;
+    let address = twice(failures, || runtime::memory_map(memory))?;
+    runtime::write_u64(address, 8192, 5);
+    ok &= runtime::read_u64(address, 8192) == 5;
+    runtime::memory_unmap(address)?;
+
+    // More operations that wait than the first part of the room for them.
+    let mut ring = twice(failures, || runtime::Ring::create(128))?;
+    for id in 0..100 {
+        ok &= ring.push_event_wait(id, handles[0]);
+    }
+    ring.enter(0)?;
+    while let Some(done) = ring.pop_completion() {
+        ok &= done.status == abi::ERR_NO_MEMORY;
+        *failures += 1;
+    }
+
+    let group = twice(failures, runtime::group_create)?;
+    let image = abi::initial_handle(2);
+    let execute = abi::RIGHT_EXECUTE;
+    let copy = twice(failures, || runtime::handle_duplicate(image, execute))?;
+    let program = twice(failures, || runtime::spawn_in(group, copy, &[], LARGE_EXIT_CODE))?;
+    ok &= runtime::process_wait(program)? == 5;
+
+    let mut ring = twice(failures, || runtime::Ring::create(8))?;
+    let root = twice(failures, || open_image(&mut ring, 2))?;
+    let path = b"programs/child";
+    let file = twice(failures, || open(&mut ring, root, path, FILE_RIGHTS))?.handles[0];
+    let loaded = twice(failures, || {
+        let _ = ring.push_file_load(0, file);
+        only_result(&mut ring)
+    })?;
+    let image = loaded.handles[0];
+    let target = twice(failures, || runtime::memory_create(128 * 1024))?;
+    twice(failures, || {
+        let _ = ring.push_file_read(0, file, 0, target, 0, 128 * 1024);
+        only_result(&mut ring)
+    })?;
+    let program = twice(failures, || runtime::spawn(image, &[], LARGE_EXIT_CODE))?;
+    ok &= runtime::process_wait(program)? == 5;
+    Ok(ok)
+}
+
+fn run_with_failures() -> ! {
+    let mut failures = 0;
+    let result = use_everything(&mut failures);
+    runtime::exit(match (result, failures) {
+        (Ok(true), 0..=1) => failures,
+        (Ok(_), _) => 2,
+        (Err(error), _) => 100 + error.abs(),
+    })
 }
 
 /// Writes numbered records, each with a flush before its number and one after it. When the

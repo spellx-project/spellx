@@ -154,7 +154,7 @@ for expected in \
     "selftest: latency measured pass=true" \
     "selftest: malformed system calls pass=true" \
     "partitions: 2, read-only, first copy of the table damaged" \
-    "selftest: disks count=2 " \
+    "selftest: disks count=3 " \
     "write_refused=true pass=true" \
     "latency: sha256_mb_per_s=" \
     "selftest: files image=selftest-files checked=false " \
@@ -162,6 +162,8 @@ for expected in \
     "selftest: files image=selftest-lz4 checked=true " \
     "started=true pass=true" \
     "selftest: programs on disks pass=true" \
+    "selftest: programs on files pass=true" \
+    "selftest: no memory failures=" \
     "selftest: journals pass=true" \
     "selftest: task stacks size=" \
     "selftest: cpu protections checked=4 lost=0 pass=true" \

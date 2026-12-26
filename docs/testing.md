@@ -11,7 +11,8 @@ Everything here runs on a computer without a board, and CI runs all of it for ev
 | the shell, the display or the keys | also `scripts/run-qemu-console.sh` |
 | the scheduler, interrupts or the number of CPUs | also `scripts/run-qemu-a30s-topology.sh` |
 
-You need rustup and `dtc` for the first line, and QEMU, `cpio`, `sfdisk`, `mkfs.erofs` and `veritysetup` for the others. On
+You need rustup and `dtc` for the first line, and QEMU, `cpio`, `sfdisk`, `mkfs.erofs` and
+`veritysetup` for the others. On
 Debian and Ubuntu, these are the packages `device-tree-compiler`, `qemu-system-arm`,
 `qemu-system-misc`, `cpio`, `fdisk`, `erofs-utils` and `cryptsetup-bin`.
 
@@ -69,7 +70,7 @@ system call, crash, take all memory and call the kernel with random arguments. G
 random things to each other and are ended in the middle of it. Afterwards the kernel must have as
 many objects as before.
 
-The script gives the kernel two disk images. The kernel and programs read and write them from all CPUs,
+The script gives the kernel three disk images. The kernel and programs read and write them from all CPUs,
 open files and directories in the file systems on them and start programs from there. One image has a
 hash tree. The kernel changes a bit of it on the disk and has to notice.
 
@@ -107,6 +108,19 @@ the data, a flush, the number, another flush. QEMU logs every write and every fl
 `storage/examples/power_cuts.rs` goes through this log. For each moment, it builds eight disks that a
 power cut could have left behind, with some of the writes since the last flush and without the others.
 On each of them, the record with the last number has to be complete.
+
+### Failures on demand
+
+Nothing may go wrong for the kernel because something else has.
+
+**No memory.** A program uses everything once: channels, rings, groups, files and other programs. It runs
+again and again, and each time another place in the kernel gets no memory, about 80 of them. The program
+must get `ERR_NO_MEMORY` and succeed when it tries again. Afterwards the kernel must have exactly as many
+objects and as much free memory as before, so this finds leaks too. The places are those that ask
+`faults::strikes` in the framework.
+
+**A broken disk.** QEMU never reads one sector of the third disk and never writes another. Only operations
+that need these sectors may fail, and only the file that contains one is damaged.
 
 ### Latency
 

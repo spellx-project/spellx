@@ -5503,15 +5503,31 @@ pub fn run_file_scenario(child_image: &'static [u8], root: Root) -> bool {
     };
     let before = objects();
     let free = framework::mm::frame::GLOBAL.stats().free;
+    let pass = run_on_disks(child_image, 56..64, Some(64), Some(&image_root(root)));
+    let ended = || transfers::all_ended() && files::all_ended();
+    let ended = run_until(Duration::from_secs(10), ended);
+    pass && ended && objects() == before && framework::mm::frame::GLOBAL.stats().free + 512 > free
+}
+
+/// For images whose blocks have 4 KiB and whose tree follows them.
+#[cfg(feature = "selftest")]
+fn image_root(root: Root) -> [u8; IMAGE_ROOT_SIZE] {
     let root = ImageRoot {
         digest: root.digest,
         blocks: root.blocks,
         tree: root.blocks * 4096,
     };
-    let pass = run_on_disks(child_image, 56..64, Some(64), Some(&root.to_bytes()));
-    let ended = || transfers::all_ended() && files::all_ended();
-    let ended = run_until(Duration::from_secs(10), ended);
-    pass && ended && objects() == before && framework::mm::frame::GLOBAL.stats().free + 512 > free
+    root.to_bytes()
+}
+
+#[cfg(feature = "selftest")]
+fn program_image(image: &'static [u8]) -> Option<HandleEntry> {
+    let object = MemoryObject::new(MemoryBacking::Static(image), Charge::none());
+    let slot = MEMORIES.lock().insert(Arc::new(object))?;
+    Some(HandleEntry {
+        object: ObjectKey::new(ObjectKind::Memory, slot),
+        rights: MEMORY_ALLOWED_RIGHTS,
+    })
 }
 
 #[cfg(feature = "selftest")]
@@ -5795,6 +5811,100 @@ fn run_with_image(child_image: &'static [u8], argument: u64) -> (i64, bool) {
     reap_pinned();
     let gone = run_until(Duration::from_secs(5), || count() == before);
     (code.unwrap_or(-1), gone && code == Some(EXIT_NORMAL))
+}
+
+#[cfg(feature = "selftest")]
+#[derive(Default)]
+pub struct FailureReport {
+    /// How many times something has failed.
+    pub failures: u64,
+    /// How many of them no program has noticed.
+    pub unnoticed: u64,
+    pub pass: bool,
+}
+
+/// Runs a program that uses everything once, again and again, and each time another place in
+/// the kernel finds no memory. The program has to get an error that it can deal with, and the
+/// kernel must have as much memory afterwards as before.
+#[cfg(feature = "selftest")]
+pub fn run_failure_scenario(child_image: &'static [u8], root: Root) -> FailureReport {
+    const MOST: u64 = 2000;
+    let root = image_root(root);
+    let mut report = FailureReport::default();
+    let run = |after: Option<u64>| {
+        let handles = alloc::vec![
+            HandleEntry {
+                object: DISKS,
+                rights: BLOCK_ALLOWED_RIGHTS,
+            },
+            memory_with(&root)?,
+            program_image(child_image)?,
+        ];
+        let objects: Vec<_> = handles.iter().map(|handle| handle.object).collect();
+        if let Some(after) = after {
+            framework::faults::arm(after);
+        }
+        Some(
+            match create_process_from_image(child_image, handles, 65, true) {
+                Ok((key, _)) => {
+                    if let Some(process) = get_process(key.slot) {
+                        start_created_process(key.slot, &process, None);
+                    }
+                    let _ = wait_for_process_key(cpu::current_id(), key.slot);
+                    let code = get_process(key.slot).and_then(|process| exit_code(&process));
+                    reap_pinned();
+                    Ok(code)
+                }
+                Err(error) => {
+                    // They still belong to whoever wanted the program.
+                    objects.into_iter().for_each(release_ref);
+                    Err(error)
+                }
+            },
+        )
+    };
+    let memory = || {
+        framework::mm::heap::release_cached();
+        let objects = framework::mm::heap::objects();
+        (objects, framework::mm::frame::GLOBAL.stats().free)
+    };
+    let settle = |wanted: &dyn Fn() -> bool| {
+        run_until(Duration::from_secs(5), || {
+            transfers::all_ended() && files::all_ended() && wanted()
+        })
+    };
+    // The kernel keeps room in lists that have grown once.
+    for _ in 0..2 {
+        if !matches!(run(None), Some(Ok(Some(EXIT_NORMAL)))) || !settle(&|| true) {
+            return report;
+        }
+    }
+    let before = memory();
+    for after in 0..MOST {
+        let result = run(Some(after));
+        let failed = framework::faults::disarm();
+        let good = match result {
+            Some(Ok(Some(EXIT_NORMAL))) => {
+                report.unnoticed += u64::from(failed);
+                true
+            }
+            Some(Ok(Some(1)) | Err(ERR_NO_MEMORY)) => failed,
+            _ => false,
+        };
+        if !good || !settle(&|| memory() == before) {
+            crate::print_args(format_args!(
+                "selftest: failure {after} ended with {result:?}, memory {before:?} {:?}\n",
+                memory()
+            ));
+            return report;
+        }
+        if !failed {
+            report.pass = true;
+            return report;
+        }
+        report.failures += 1;
+    }
+    report
 }
 
 /// Runs a program that takes all memory the kernel is willing to give.

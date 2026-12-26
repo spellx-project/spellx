@@ -1384,6 +1384,14 @@ fn kmain(context: framework::BootContext) -> ! {
                         });
                         print_args(format_args!("selftest: programs on files pass={files}\n"));
                         passed &= files;
+                        let report = root.map_or_else(userland::FailureReport::default, |root| {
+                            userland::run_failure_scenario(user_images::CHILD_IMAGE, root)
+                        });
+                        print_args(format_args!(
+                            "selftest: no memory failures={} unnoticed={} pass={}\n",
+                            report.failures, report.unnoticed, report.pass
+                        ));
+                        passed &= report.pass;
                         let journals = userland::run_journal_scenario(user_images::CHILD_IMAGE);
                         print_args(format_args!("selftest: journals pass={journals}\n"));
                         passed &= journals;

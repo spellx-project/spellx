@@ -53,50 +53,50 @@ fn run() -> Result<()> {
 
 fn print_usage() {
     println!(
-        "usage: bootimg <command> [options]\n\
-\n\
-commands:\n\
-  inspect <boot.img>                 report header fields, sections and DTB placement\n\
-  validate-kernel <Image|ELF>        validate an arm64 Linux Image header (accepts ELF64 AArch64)\n\
-  check <boot.img> [--require-kernel-header] [--no-id]\n\
-                                     validate boot image layout, SHA-1 id and kernel header\n\
-  arm64-header <Image>               validate an arm64 Linux Image header\n\
-  arm64-header --payload <file> --output <Image> [--code0 N] [--code1 N]\n\
-               [--text-offset N] [--image-size N] [--flags N]\n\
-                                     generate an arm64 Linux Image header around a payload\n\
-  build --kernel <Image|ELF> --output <boot.img> [options]\n\
-                                     build a boot image from a kernel and DTB\n\
-  hash <file>                        print the SHA-256 digest of a file\n\
-  ci-mark --image <boot.img> --marker <file> --commit <sha> --run-id <id>\n\
-                                     write a CI verification marker for a valid image\n\
-  ci-verify --image <boot.img> --marker <file>\n\
-                                     verify that a CI marker matches the image\n\
-\n\
-build options:\n\
-  --dtb <file>                       device tree blob (required unless dtb mode is none)\n\
-  --template <boot.img>              inherit header fields, DTB placement and trailer\n\
-  --device-toml <file>               read [boot_image] defaults from device.toml\n\
-  --header-version <0|1|2>           boot image header version\n\
-  --page-size <bytes>                page size (power of two)\n\
-  --kernel-addr <addr>               kernel load address\n\
-  --ramdisk-addr <addr>              ramdisk load address\n\
-  --second-addr <addr>               second stage load address\n\
-  --tags-addr <addr>                 kernel tags address\n\
-  --dtb-addr <addr>                  DTB load address (header version 2, separate DTB)\n\
-  --os-version <value>               os_version header field\n\
-  --name <string>                    boot image name (at most 16 bytes)\n\
-  --cmdline <string>                 kernel command line\n\
-  --dtb-mode <separate|appended|none>\n\
-                                     where the DTB lives in the image\n\
-  --dtb-offset <bytes>               offset of an appended DTB inside the kernel section\n\
-  --ramdisk <file>                   optional ramdisk payload\n\
-  --second <file>                    optional second stage payload\n\
-  --recovery-dtbo <file>             optional recovery DTBO payload (header version 1+)\n\
-  --trailer <file>                   optional trailing bytes after the image pages\n\
-  --no-trailer                       drop any trailer inherited from the template\n\
-  --allow-header-change              allow repack differences from the template header\n\
-\n\
-The CI marker is a sidecar file bound to the image SHA-256. Only a marker with\n\
+        "usage: bootimg <command> [options]
+
+commands:
+  inspect <boot.img>                 report header fields, sections and DTB placement
+  validate-kernel <Image|ELF>        validate an arm64 Linux Image header (accepts ELF64 AArch64)
+  check <boot.img> [--require-kernel-header] [--no-id]
+                                     validate boot image layout, SHA-1 id and kernel header
+  arm64-header <Image>               validate an arm64 Linux Image header
+  arm64-header --payload <file> --output <Image> [--code0 N] [--code1 N]
+               [--text-offset N] [--image-size N] [--flags N]
+                                     generate an arm64 Linux Image header around a payload
+  build --kernel <Image|ELF> --output <boot.img> [options]
+                                     build a boot image from a kernel and DTB
+  hash <file>                        print the SHA-256 digest of a file
+  ci-mark --image <boot.img> --marker <file> --commit <sha> --run-id <id>
+                                     write a CI verification marker for a valid image
+  ci-verify --image <boot.img> --marker <file>
+                                     verify that a CI marker matches the image
+
+build options:
+  --dtb <file>                       device tree blob (required unless dtb mode is none)
+  --template <boot.img>              inherit header fields, DTB placement and trailer
+  --device-toml <file>               read [boot_image] defaults from device.toml
+  --header-version <0|1|2>           boot image header version
+  --page-size <bytes>                page size (power of two)
+  --kernel-addr <addr>               kernel load address
+  --ramdisk-addr <addr>              ramdisk load address
+  --second-addr <addr>               second stage load address
+  --tags-addr <addr>                 kernel tags address
+  --dtb-addr <addr>                  DTB load address (header version 2, separate DTB)
+  --os-version <value>               os_version header field
+  --name <string>                    boot image name (at most 16 bytes)
+  --cmdline <string>                 kernel command line
+  --dtb-mode <separate|appended|none>
+                                     where the DTB lives in the image
+  --dtb-offset <bytes>               offset of an appended DTB inside the kernel section
+  --ramdisk <file>                   optional ramdisk payload
+  --second <file>                    optional second stage payload
+  --recovery-dtbo <file>             optional recovery DTBO payload (header version 1+)
+  --trailer <file>                   optional trailing bytes after the image pages
+  --no-trailer                       drop any trailer inherited from the template
+  --allow-header-change              allow repack differences from the template header
+
+The CI marker is a sidecar file bound to the image SHA-256. Only a marker with
 status=passed written by CI is accepted by ci-verify and scripts/a30s-flash.sh."
     );
 }

@@ -21,6 +21,7 @@ pub mod console;
 pub mod cpu;
 pub mod dma;
 pub mod executor;
+pub mod faults;
 pub mod fdt;
 pub mod font;
 pub mod framebuffer;

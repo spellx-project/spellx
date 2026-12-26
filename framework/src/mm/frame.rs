@@ -6,6 +6,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::boot::MemoryRegion;
+use crate::faults;
 use crate::spin::SpinLock;
 
 pub const FRAME_SIZE: usize = 4096;
@@ -598,7 +599,8 @@ pub struct FrameSpan {
 
 impl FrameSpan {
     pub fn allocate(pages: usize) -> Option<Self> {
-        if pages == 0 || GLOBAL.stats().free < pages.checked_add(KERNEL_RESERVE)? {
+        let short = GLOBAL.stats().free < pages.checked_add(KERNEL_RESERVE)?;
+        if pages == 0 || short || faults::strikes() {
             return None;
         }
         let range = GLOBAL.allocate_contiguous(pages)?;

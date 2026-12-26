@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::faults;
 use crate::mm::frame::{self, FrameSpan, SharedBytes};
 use crate::mm::paging::{
     Mapping, PageTable, PageTableArch, PageTableError, TableStorage, PAGE_SIZE,
@@ -71,6 +72,9 @@ impl UserStorage {
 
 impl TableStorage for UserStorage {
     fn alloc_table(&mut self) -> Option<usize> {
+        if faults::strikes() {
+            return None;
+        }
         let frame = frame::GLOBAL.allocate()?;
         let address = frame.leak();
         self.tables.push(address);

@@ -12,6 +12,8 @@ class-irq = { path = "../class/irq" }
 
 [features]
 test-support = []
+# Lets tests make allocations fail.
+faults = []
 
 # Workspace lints forbid unsafe; this crate is the single documented exception.
 [lints.rust]

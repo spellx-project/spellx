@@ -22,6 +22,7 @@ use core::ptr::{null_mut, NonNull};
 use core::alloc::GlobalAlloc;
 
 use crate::cpu::{self, MAX_CPUS};
+use crate::faults;
 #[cfg(target_os = "none")]
 use crate::mm::frame;
 use crate::mm::frame::{FrameAllocator, FRAME_SIZE, KERNEL_RESERVE};
@@ -189,8 +190,11 @@ impl<'a> Heap<'a> {
     }
 
     fn allocate_frames(&self, count: usize) -> Option<NonNull<u8>> {
-        if count >= LARGE && self.allocator.stats().free < count.checked_add(KERNEL_RESERVE)? {
-            return None;
+        if count >= LARGE {
+            let short = self.allocator.stats().free < count.checked_add(KERNEL_RESERVE)?;
+            if short || faults::strikes() {
+                return None;
+            }
         }
         let physical = self.allocator.allocate_contiguous(count)?.leak();
         // Physical address 0 without a direct map would be a null pointer.

@@ -8,6 +8,8 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::faults;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
     /// In bytes.
@@ -132,6 +134,9 @@ impl Charge {
     /// Takes more, or changes nothing and returns false.
     #[must_use]
     pub fn grow(&mut self, amount: usize) -> bool {
+        if self.resource == Resource::Memory && faults::strikes() {
+            return false;
+        }
         let Some(budget) = &self.budget else {
             return true;
         };

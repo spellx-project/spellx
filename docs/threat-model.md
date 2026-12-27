@@ -63,7 +63,7 @@ Know these gaps before you rely on it:
 - **Hidden channels:** programs can learn something about each other from the caches of the CPUs and of
   files, and from how long things take.
 - **Devices:** a driver with a mistake, or a hostile device, can write anywhere through DMA.
-- **Physical access:** a serial port shows the log, and after a crash a part of it stays in memory that the
+- **Physical access:** whoever reaches the serial port sees the log and can start programs, and after a crash a part of it stays in memory that the
   next system can read.
 - **Newer features of ARM CPUs:** pointer authentication, branch targets and memory tagging are not used.
 

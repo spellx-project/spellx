@@ -470,6 +470,16 @@ pub fn log_line(log_channel: u64, message: &[u8]) -> Result<usize, i64> {
     channel_write(log_channel, message, &[])
 }
 
+/// Sends all bytes to the terminal, which takes only a part of them at a time.
+pub fn terminal_write(terminal: u64, mut bytes: &[u8]) -> Result<(), i64> {
+    while !bytes.is_empty() {
+        let piece = &bytes[..bytes.len().min(abi::MAX_MESSAGE_BYTES)];
+        let sent = channel_write(terminal, piece, &[])?;
+        bytes = &bytes[sent.min(bytes.len())..];
+    }
+    Ok(())
+}
+
 /// The memory of a ring, which the kernel changes at any time.
 struct SharedMemory {
     address: usize,
@@ -539,6 +549,13 @@ impl Ring {
             return Err(abi::ERR_INVALID_ARGUMENT);
         }
         Ok(Self { handle, memory })
+    }
+
+    /// Gives the memory back. Operations that still wait end without a result, but one that
+    /// writes to a buffer of the program has to be finished before.
+    pub fn close(self) {
+        let _ = memory_unmap(self.memory.address as u64);
+        let _ = handle_close(self.handle);
     }
 
     /// The memory object of the ring.

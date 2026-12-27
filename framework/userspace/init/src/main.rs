@@ -1,42 +1,75 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! SpellX init: starts and supervises the console shell.
+//! SpellX init: starts the menu for the screen and the prompt for the serial port, and starts them
+//! again when they crash.
 
 #![no_std]
 #![no_main]
 
-use runtime::abi;
+use runtime::{abi, ipc, Ring};
 
 runtime::entry!(main);
 
-const MAX_SHELL_RESTARTS: u32 = 3;
+const MAX_RESTARTS: u32 = 3;
 
 fn fail(log: u64, message: &[u8]) -> ! {
     let _ = runtime::log_line(log, message);
     runtime::exit(1)
 }
 
-fn spawn_shell(
+/// What `init` has got from the kernel.
+struct Handles {
+    log: u64,
     initramfs: u64,
     display: u64,
     input: u64,
-    log: u64,
-    arg: u64,
-) -> Result<u64, i64> {
-    let image = runtime::initramfs_open(initramfs, b"shell")?;
-    let shell_display =
-        runtime::handle_duplicate(display, abi::RIGHT_READ | abi::RIGHT_WRITE | abi::RIGHT_TRANSFER)?;
-    let shell_input = runtime::handle_duplicate(input, abi::RIGHT_READ | abi::RIGHT_TRANSFER)?;
-    let shell_log = runtime::handle_duplicate(log, abi::RIGHT_WRITE | abi::RIGHT_TRANSFER)?;
-    match runtime::spawn(image, &[shell_log, shell_display, shell_input], arg) {
-        Ok(process) => Ok(process),
-        Err(error) => {
-            let _ = runtime::handle_close(shell_log);
-            let _ = runtime::handle_close(shell_display);
-            let _ = runtime::handle_close(shell_input);
-            Err(error)
+    disks: u64,
+    terminal: u64,
+}
+
+/// A program that runs as long as `init`.
+struct Service {
+    name: &'static [u8],
+    /// What it gets, with the rights for that.
+    handles: [(u64, u32); 4],
+    argument: u64,
+    process: Option<u64>,
+    restarts: u32,
+}
+
+impl Service {
+    fn start(&mut self, initramfs: u64) -> Result<u64, i64> {
+        let image = runtime::initramfs_open(initramfs, self.name)?;
+        let mut handles = [0; 4];
+        let mut count = 0;
+        for (handle, rights) in self.handles.iter().filter(|(_, rights)| *rights != 0) {
+            match runtime::handle_duplicate(*handle, *rights) {
+                Ok(duplicate) => handles[count] = duplicate,
+                Err(error) => {
+                    close_all(&handles[..count]);
+                    return Err(error);
+                }
+            }
+            count += 1;
         }
+        let process = runtime::spawn(image, &handles[..count], self.argument)
+            .inspect_err(|_| close_all(&handles[..count]))?;
+        // Only the first start is a test of what happens after a crash.
+        self.argument = 0;
+        self.process = Some(process);
+        Ok(process)
     }
+}
+
+fn close_all(handles: &[u64]) {
+    for handle in handles {
+        let _ = runtime::handle_close(*handle);
+    }
+}
+
+fn has_screen(display: u64) -> bool {
+    let mut display = ipc::display::DisplayClient::new(runtime::ChannelTransport::new(display));
+    display.get_mode().is_ok()
 }
 
 /// Starts `hello` and talks to it.
@@ -63,33 +96,98 @@ fn greet(log: u64, initramfs: u64) -> Result<(), i64> {
     if code == 0 { Ok(()) } else { Err(code) }
 }
 
-fn supervise(log: u64, initramfs: u64, display: u64, input: u64, test_crash: bool) -> ! {
-    let mut restarts = 0u32;
-    let mut first = true;
-    loop {
-        let shell_arg = if test_crash && first { 1 } else { 0 };
-        first = false;
-        let process = match spawn_shell(initramfs, display, input, log, shell_arg) {
-            Ok(process) => process,
-            Err(_) => fail(log, b"init: shell spawn failed\n"),
+fn supervise(handles: &Handles, test_crash: bool) -> ! {
+    const PASS_ON: u32 = abi::RIGHT_TRANSFER;
+    let log = handles.log;
+    let menu = Service {
+        name: b"shell",
+        handles: [
+            (log, abi::RIGHT_WRITE | PASS_ON),
+            (handles.display, abi::RIGHT_READ | abi::RIGHT_WRITE | PASS_ON),
+            (handles.input, abi::RIGHT_READ | PASS_ON),
+            (0, 0),
+        ],
+        argument: u64::from(test_crash),
+        process: None,
+        restarts: 0,
+    };
+    let prompt = Service {
+        name: b"prompt",
+        handles: [
+            (log, abi::RIGHT_WRITE | abi::RIGHT_DUPLICATE | PASS_ON),
+            (handles.terminal, abi::RIGHT_READ | abi::RIGHT_WRITE | PASS_ON),
+            (handles.initramfs, abi::RIGHT_READ | PASS_ON),
+            (handles.disks, abi::RIGHT_READ | abi::RIGHT_EXECUTE | PASS_ON),
+        ],
+        argument: 0,
+        process: None,
+        restarts: 0,
+    };
+    let mut services = [
+        has_screen(handles.display).then_some(menu),
+        runtime::handle_rights(handles.terminal).is_ok().then_some(prompt),
+    ];
+
+    let Ok(mut ring) = Ring::create(8) else {
+        fail(log, b"init: no ring\n");
+    };
+    let mut running = 0;
+    for (id, service) in services.iter_mut().enumerate() {
+        let Some(service) = service else {
+            continue;
         };
-        let code = runtime::process_wait(process);
-        let _ = runtime::handle_close(process);
-        match code {
-            Ok(0) => {
-                let _ = runtime::log_line(log, b"init: shell exited\n");
-                runtime::exit(0)
+        start(service, handles, &mut ring, id);
+        running += 1;
+    }
+    if running == 0 {
+        fail(log, b"init: neither a screen nor a serial port\n");
+    }
+    while running != 0 {
+        if ring.enter(1).is_err() {
+            fail(log, b"init: wait failed\n");
+        }
+        while let Some(end) = ring.pop_completion() {
+            let id = end.id as usize;
+            let Some(Some(service)) = services.get_mut(id) else {
+                continue;
+            };
+            if let Some(process) = service.process.take() {
+                let _ = runtime::handle_close(process);
             }
-            _ => {
-                let _ = runtime::log_line(log, b"init: shell crashed\n");
-                restarts = restarts.saturating_add(1);
-                if restarts > MAX_SHELL_RESTARTS {
-                    fail(log, b"init: restart limit\n");
-                }
-                let _ = runtime::log_line(log, b"init: shell restart\n");
+            if end.status == 0 && end.length == 0 {
+                say(log, service.name, b" exited\n");
+                running -= 1;
+                continue;
             }
+            say(log, service.name, b" crashed\n");
+            service.restarts += 1;
+            if service.restarts > MAX_RESTARTS {
+                fail(log, b"init: restart limit\n");
+            }
+            say(log, service.name, b" restart\n");
+            start(service, handles, &mut ring, id);
         }
     }
+    runtime::exit(0)
+}
+
+fn start(service: &mut Service, handles: &Handles, ring: &mut Ring, id: usize) {
+    let started = service.start(handles.initramfs);
+    if !started.is_ok_and(|process| ring.push_process_wait(id as u64, process)) {
+        say(handles.log, service.name, b" spawn failed\n");
+        runtime::exit(1);
+    }
+}
+
+/// Logs one line, `init: <name><what>`.
+fn say(log: u64, name: &[u8], what: &[u8]) {
+    let mut line = [0; 64];
+    let mut length = 0;
+    for part in [b"init: ", name, what] {
+        line[length..length + part.len()].copy_from_slice(part);
+        length += part.len();
+    }
+    let _ = runtime::log_line(log, &line[..length]);
 }
 
 fn legacy_handshake(log: u64, initramfs: u64) -> ! {
@@ -158,14 +256,18 @@ fn legacy_handshake(log: u64, initramfs: u64) -> ! {
 }
 
 fn main(arg: u64) -> ! {
-    let log = abi::initial_handle(0);
-    let initramfs = abi::initial_handle(1);
-    let display = abi::initial_handle(2);
-    let input = abi::initial_handle(3);
-    let _ = runtime::log_line(log, b"init: started\n");
+    let handles = Handles {
+        log: abi::initial_handle(0),
+        initramfs: abi::initial_handle(1),
+        display: abi::initial_handle(2),
+        input: abi::initial_handle(3),
+        disks: abi::initial_handle(4),
+        // Only with a serial port.
+        terminal: abi::initial_handle(5),
+    };
+    let _ = runtime::log_line(handles.log, b"init: started\n");
     match arg {
-        7 => legacy_handshake(log, initramfs),
-        1 => supervise(log, initramfs, display, input, true),
-        _ => supervise(log, initramfs, display, input, false),
+        7 => legacy_handshake(handles.log, handles.initramfs),
+        _ => supervise(&handles, arg == 1),
     }
 }

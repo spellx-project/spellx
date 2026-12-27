@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 
-# Screen, keys and console
+# Screen, keys and serial port
 
-The kernel can show text without a graphics driver, and it lends the screen and the keys to programs.
-The console shell is the program that uses them.
+The kernel can show text without a graphics driver, and it lends the screen, the keys and the serial port
+to programs. A menu uses the first two, and a prompt for commands the last one.
 
 ## The screen
 
@@ -36,7 +36,7 @@ Text also goes to the serial port, if the board has one.
 
 ## Services for programs
 
-The kernel is at the other end of three channels that `init` gets, see [Programs and
+The kernel is at the other end of four channels that `init` gets, see [Programs and
 handles](programs.md#the-first-program). Their messages are defined in `idl/`.
 
 **Display** (`idl/display.idl`). `get_mode` tells the size of the screen. A program draws into a memory
@@ -48,6 +48,47 @@ it ends, and all others are refused. There is no vertical sync, so a moving pict
 microseconds. When 8 events wait, it drops new ones and later says how many.
 
 **Log.** Programs write text to it, or events of `idl/shell.idl`, which the kernel turns into lines.
+
+**Terminal.** Plain bytes from and to the serial port, without any message format. `init` gets this channel
+only if the board has a serial port. A read returns what has arrived, and up to 2 KiB wait until somebody
+reads. A write returns how many bytes it has sent, which can be only the first ones, and
+`runtime::terminal_write` sends the rest. Echo, corrections and Ctrl-C are the work of the program. What goes
+through the terminal is not in the log, so passwords do not end up there (RFC 0017).
+
+## The prompt on the serial port
+
+A board without a screen can be used from another computer over its serial port, with 8 data bits, no
+parity, one stop bit and the speed that the bootloader has set. Try it in QEMU, where Ctrl-A X is the end:
+
+```sh
+scripts/run-qemu-terminal.sh aarch64
+```
+
+`init` starts `framework/userspace/prompt/` there. It knows these commands:
+
+| Command | Effect |
+|---|---|
+| `help` | lists the commands |
+| `echo <text>` | prints the text |
+| `uptime` | the time since the start of the machine |
+| `disks` | lists the partitions |
+| `use <partition>` | takes the files from this partition, by its number or name |
+| `ls [folder]`, `cat <file>` | lists a folder, prints a file |
+| `run <program>` | starts a program of the initramfs, or a file if there is a `/` in it |
+
+A program gets the log as its first handle and a channel as its second one. Each line that is typed goes into
+the channel, and what comes back appears on the terminal. Ctrl-D closes the channel and Ctrl-C ends the program:
+
+```text
+> run hello
+world
+hello, world
+```
+
+The prompt can read disks but not write to them. Log lines of the kernel and of programs appear between its own,
+because there is only one port. `log=error` on the command line of the kernel keeps most of them away.
+
+Anybody who can reach the serial port can use the board. There are no users and no passwords.
 
 ## The console shell
 

@@ -255,6 +255,7 @@ jobs:
       - run: SELFTEST_GIC=2 scripts/run-qemu-selftest.sh aarch64
       - run: scripts/run-qemu-selftest-wx.sh aarch64
       - run: scripts/run-qemu-console.sh aarch64
+      - run: scripts/run-qemu-terminal.sh aarch64 --test
       - run: scripts/run-qemu-a30s-topology.sh
 
   selftest-riscv64:
@@ -277,3 +278,4 @@ jobs:
       - run: SELFTEST_MEMORY=6G scripts/run-qemu-selftest.sh riscv64
       - run: scripts/run-qemu-selftest-wx.sh riscv64
       - run: scripts/run-qemu-console.sh riscv64
+      - run: scripts/run-qemu-terminal.sh riscv64 --test

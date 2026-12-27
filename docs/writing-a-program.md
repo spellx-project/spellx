@@ -88,15 +88,24 @@ Then it talks to the program and waits for its end:
 
 ## 3. Running it
 
-`init` does this only in the selftest. For your own program, call such a function in `main` of
-`init`, before `supervise`, and boot the kernel with its programs:
+The prompt on the serial port starts every program of the initramfs like this, with the log and a
+channel. Boot the kernel, and use `riscv64` for the other architecture:
 
 ```sh
-scripts/run-qemu-console.sh aarch64
+scripts/run-qemu-terminal.sh aarch64
 ```
 
-The script prints everything that comes out of the serial port, and that includes what programs
-write to the log. Use `riscv64` for the other architecture.
+Then type its name. What you type goes into the channel, and the answers appear below it. Ctrl-D closes
+the channel, and Ctrl-A X ends QEMU:
+
+```text
+> run hello
+hello: ready
+world
+hello, world
+```
+
+A program that needs other handles has to be started by `init`. Give it a `Service` in `supervise`.
 
 ## Going further
 

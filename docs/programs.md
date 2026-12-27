@@ -200,18 +200,19 @@ The kernel starts `/init` from the initramfs and gives it these handles:
 | Place | Object | Rights | Used for |
 |---|---|---|---|
 | 0 | log | WRITE, DUPLICATE, TRANSFER | text, or events of `idl/shell.idl` |
-| 1 | initramfs | READ | `initramfs_open` |
+| 1 | initramfs | READ, DUPLICATE, TRANSFER | `initramfs_open` |
 | 2 | display | READ, WRITE, DUPLICATE, TRANSFER | the messages of `idl/display.idl` |
 | 3 | keys | READ, DUPLICATE, TRANSFER | the messages of `idl/input.idl` |
 | 4 | all disks | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE | `partition_open` |
+| 5 | terminal, only with a serial port | READ, WRITE, DUPLICATE, TRANSFER | the bytes from and to the serial port |
 
-The log, the display and the keys are channels with the kernel at the other end. The log takes no
+The log, the display, the keys and the terminal are channels with the kernel at the other end. The log takes no
 handles. It holds up to 8 KiB that the kernel has not printed yet, and after that a write fails with
 `ERR_NO_SPACE`.
 
-`init` starts the console shell with its own handles for the log, the display and the keys, and starts
-it again after a crash, at most three times. [Screen, keys and console](console.md) describes these
-services.
+`init` starts a menu if there is a screen and a prompt for commands if there is a serial port. Each gets
+only the handles that it needs, and is started again after a crash, at most three times. [Screen, keys and
+serial port](console.md) describes these services.
 
 An initramfs is an uncompressed `cpio` archive in the `newc` format. The kernel reads it in place and
 refuses the whole archive if anything is wrong with it:

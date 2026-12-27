@@ -20,7 +20,7 @@
 
 - [System calls](system-calls.md): every call, right and error
 - [Rings](rings.md): every operation and the layout in memory
-- [Screen, keys and console](console.md)
+- [Screen, keys and serial port](console.md)
 - [Boot images](../tools/bootimg/README.md)
 - [Interface definitions](../idl/README.md)
 

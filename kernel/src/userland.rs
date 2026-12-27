@@ -2384,7 +2384,6 @@ fn tlb_answered(sequence: u64) -> bool {
         .all(|slot| slot.load(Ordering::Acquire) >= sequence)
 }
 
-/// Drops the references of unmapped memory that no CPU can reach any more.
 /// Gives up memory objects that a program could reach through mappings until now.
 fn release_after_shootdown(objects: Vec<ObjectKey>) {
     let sequence = shootdown_user_tlb();
@@ -2393,6 +2392,7 @@ fn release_after_shootdown(objects: Vec<ObjectKey>) {
     release_unmapped();
 }
 
+/// Drops the references of unmapped memory that no CPU can reach any more.
 fn release_unmapped() {
     let released: Vec<_> = {
         let mut pending = TLB_PENDING.lock();
@@ -3170,10 +3170,12 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
             va,
             len,
         };
+        // Before anybody can find the record: the end of a loan drops this use again.
+        memory_object.refs.fetch_add(1, Ordering::AcqRel);
         inner.mapped_memories.insert(position, record);
         va
     };
-    add_ref(memory);
+    drop(backing);
     loans::map(lent);
     if loans::is_over(lent) {
         // Whoever ended the loan may not have seen this mapping. It may also have taken it.

@@ -3,7 +3,7 @@
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::spin::SpinLock;
+use crate::spin::IrqSpinLock;
 
 use crate::fdt::{Fdt, Node};
 use crate::mmio::{MmioError, MmioRegion};
@@ -183,7 +183,8 @@ pub fn select_ramoops(
     board
 }
 
-static CACHED_RAMOOPS: SpinLock<Option<RamoopsRegion>> = SpinLock::new(None);
+/// The report about a CPU that is stuck comes from an interrupt.
+static CACHED_RAMOOPS: IrqSpinLock<Option<RamoopsRegion>> = IrqSpinLock::new(None);
 static CACHED_RAMOOPS_SET: AtomicBool = AtomicBool::new(false);
 
 pub fn install_current_ramoops(region: Option<RamoopsRegion>) {

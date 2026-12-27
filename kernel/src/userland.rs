@@ -811,8 +811,8 @@ fn pay(charge: &mut Charge, bytes: usize) -> bool {
 }
 
 fn memory_is_left() -> bool {
-    use framework::mm::frame::{GLOBAL, KERNEL_RESERVE};
-    GLOBAL.stats().free >= KERNEL_RESERVE / 2
+    use framework::mm::frame::{make_free, KERNEL_RESERVE};
+    make_free(KERNEL_RESERVE / 2)
 }
 
 fn charge_group(group: Option<&GroupObject>, resource: Resource, amount: usize) -> Option<Charge> {

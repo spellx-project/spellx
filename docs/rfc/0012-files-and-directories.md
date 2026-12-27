@@ -96,7 +96,8 @@ and for the part of a hash tree that the kernel keeps in memory.
 
 ## Drawbacks
 
-- Without a cache, reading the same file twice reads the disk twice.
+- Without a cache, reading the same file twice reads the disk twice. The kernel has one now, see
+  [Architecture](../ARCHITECTURE.md#storage).
 - The time that the kernel needs to decompress and check does not count for the group that caused it, and
   a program with many long operations makes others wait for theirs.
 - `FILE_LOAD` and `spawn` hold the program in memory twice for a moment.

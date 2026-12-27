@@ -18,7 +18,8 @@ use crate::{files, print_args, transfers, userland};
 
 #[cfg(feature = "selftest")]
 pub use selftest::{
-    hash_speed, root as selftest_root, run as selftest, run_files as selftest_files,
+    hash_speed, root as selftest_root, run as selftest, run_cache as selftest_cache,
+    run_files as selftest_files,
 };
 
 /// How long the boot waits for the partition tables. A disk that takes longer is
@@ -109,8 +110,10 @@ mod selftest {
     use block::BlockError;
     use framework::arch::timer_counter;
     use framework::cpu;
+    use framework::mm::{FrameSpan, FRAME_SIZE};
     use framework::task::{spawn, Priority};
     use framework::timer::{ticks_to_duration, Timer};
+    use storage::cache::{self, Cached};
     use storage::erofs::{Erofs, FsError, Kind};
     use storage::hash_tree::{Checked, Root};
     use storage::{Range, Source};
@@ -447,6 +450,54 @@ mod selftest {
                 ..checked().unwrap_or_default()
             },
         ]
+    }
+
+    #[derive(Default)]
+    pub struct CacheReport {
+        /// Megabytes in a second from the disk, and again from memory.
+        pub speeds: [u128; 2],
+        pub pages: usize,
+        /// Whether the memory went to somebody who needed all of it.
+        pub released: bool,
+        pub pass: bool,
+    }
+
+    /// Reads a large file twice, and then takes all memory away from the cache.
+    pub fn run_cache(initramfs: Option<&'static [u8]>) -> CacheReport {
+        let mut report = CacheReport::default();
+        let Some((range, expected)) = partition("selftest-files").zip(initramfs) else {
+            return report;
+        };
+        let work = async move {
+            let files = Erofs::open(Cached::new(range)).await?;
+            let mut same = true;
+            let mut speeds = [0; 2];
+            for speed in &mut speeds {
+                let start = timer_counter();
+                let archive = read_file(&files, b"initramfs.cpio", expected.len()).await?;
+                let time = duration(timer_counter().wrapping_sub(start)).as_micros();
+                *speed = archive.len() as u128 / time.max(1);
+                same &= archive == expected;
+            }
+            let pages = cache::pages();
+            // The last allocation fails and has asked for everything before.
+            let all: Vec<_> = core::iter::from_fn(|| FrameSpan::allocate(64)).collect();
+            let released = cache::pages() == 0;
+            drop(all);
+            // Without its memory, the cache reads from the disk again.
+            same &= read_file(&files, b"initramfs.cpio", expected.len()).await? == expected;
+            Ok::<_, FsError>((speeds, pages, released, same && cache::pages() > 0))
+        };
+        if let Some(Ok((speeds, pages, released, same))) = one(work) {
+            let empty = cache::pages() == 0;
+            report = CacheReport {
+                speeds,
+                pages,
+                released,
+                pass: same && released && empty && pages * FRAME_SIZE >= expected.len(),
+            };
+        }
+        report
     }
 
     /// How many megabytes a CPU can hash in a second.

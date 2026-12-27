@@ -19,6 +19,7 @@ use framework::user_abi::{
     ERR_NO_MEMORY, ERR_NO_SPACE, ERR_UNSUPPORTED, KIND_DIRECTORY, KIND_FILE, KIND_OTHER,
     KIND_SYMBOLIC_LINK, MAX_PATH,
 };
+use storage::cache::Cached;
 use storage::erofs::{Entry, Erofs, FsError, Kind, Node};
 use storage::hash_tree::{Checked, Root, TreeError, CACHE_SIZE};
 use storage::Range;
@@ -41,8 +42,8 @@ struct FileSystem {
 }
 
 enum Image {
-    Plain(Erofs),
-    Checked(Erofs<Checked>),
+    Plain(Erofs<Cached<Range>>),
+    Checked(Erofs<Cached<Checked>>),
 }
 
 /// A file or a directory. The file system stays open as long as one of these exists.
@@ -69,7 +70,7 @@ impl Opened {
     ) -> Result<Self, i64> {
         let (image, node) = match tree {
             None => {
-                let erofs = Erofs::open(range).await.map_err(error_code)?;
+                let erofs = Erofs::open(Cached::new(range)).await.map_err(error_code)?;
                 let root = erofs.root().await.map_err(error_code)?;
                 (Image::Plain(erofs), root)
             }
@@ -77,7 +78,9 @@ impl Opened {
                 let checked = Checked::open(range, position, root)
                     .await
                     .map_err(tree_error_code)?;
-                let erofs = Erofs::open(checked).await.map_err(error_code)?;
+                let erofs = Erofs::open(Cached::new(checked))
+                    .await
+                    .map_err(error_code)?;
                 let root = erofs.root().await.map_err(error_code)?;
                 (Image::Checked(erofs), root)
             }

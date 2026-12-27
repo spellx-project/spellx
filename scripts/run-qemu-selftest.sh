@@ -132,6 +132,7 @@ for expected in \
     "selftest: user selftests pass=true" \
     "selftest: boot initramfs pass=true" \
     "selftest: read-only memory tables=" \
+    "released=true pass=true" \
     "writable=0 pass=true" \
     "selftest: init loader missing=true malformed=true write_execute=true pass=true" \
     "selftest: display full_us=" \

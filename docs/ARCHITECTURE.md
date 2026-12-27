@@ -320,8 +320,18 @@ CPU do this work, because decompressing and hashing take long enough that they h
 programs. They read into memory of the kernel and copy from there, so that no program can change data
 that the kernel still works with.
 
-There is no cache for files yet, so every read of a file reads the disk. The kernel does not start from a
-disk yet. RFC 0006 has the plan.
+Between a file system and its partition lies a **cache**, in pieces of 64 KiB. It holds the image as it is
+on the disk, so directories too, and with a hash tree only what has passed the check. Compressed files take
+less room there, but are decompressed for every read. All file systems share it:
+
+- It never takes more than a quarter of the memory, and only while an eighth of it is free anyway.
+- An allocation for a program that would fail empties the cache first, as far as needed. So a program never
+  gets an error because of it.
+- Pieces that were needed only once go first. One large file does not push out what is needed all the time.
+- The pieces of a file system go when nobody has a file of it open any more. Until then, nobody should
+  change its partition, because changes are seen late or never.
+
+The kernel does not start from a disk yet. RFC 0006 has the plan.
 
 ## When something goes wrong
 

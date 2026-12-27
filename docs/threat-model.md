@@ -60,8 +60,8 @@ Know these gaps before you rely on it:
   no source of random numbers for programs.
 - **Speculation:** nothing defends against attacks like Spectre. The Cortex-A73 of the Galaxy A30s
   is one of the CPUs that they work on.
-- **Hidden channels:** programs that share a CPU can learn something about each other from its caches and
-  from how long things take.
+- **Hidden channels:** programs can learn something about each other from the caches of the CPUs and of
+  files, and from how long things take.
 - **Devices:** a driver with a mistake, or a hostile device, can write anywhere through DMA.
 - **Physical access:** a serial port shows the log, and after a crash a part of it stays in memory that the
   next system can read.

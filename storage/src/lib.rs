@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod cache;
 mod crc32;
 pub mod erofs;
 pub mod gpt;

@@ -1239,6 +1239,7 @@ fn kmain(context: framework::BootContext) -> ! {
             framework::timer::set_watch_hook(keep_calls);
             #[cfg(not(feature = "selftest"))]
             framework::timer::set_watch_hook(stuck::check_others);
+            framework::mm::frame::set_reclaim_hook(storage::cache::release);
             framework::smp::set_secondary_hook(userland::secondary_loop);
             userland::start_tasks();
             // The last moment for it: the next CPUs come with TLBs of their own.
@@ -1386,6 +1387,14 @@ fn kmain(context: framework::BootContext) -> ! {
                             disks::hash_speed(),
                             framework::sha256::in_hardware()
                         ));
+                        let cache =
+                            disks::selftest_cache(framework::boot::initramfs_bytes(&context));
+                        let [first, again] = cache.speeds;
+                        print_args(format_args!(
+                            "selftest: file cache first_mb_per_s={first} again_mb_per_s={again} pages={} released={} pass={}\n",
+                            cache.pages, cache.released, cache.pass
+                        ));
+                        passed &= cache.pass;
                         for report in disks::selftest_files(
                             framework::boot::initramfs_bytes(&context),
                             context.command_line,

@@ -257,7 +257,8 @@ impl PageTableArch for AArch64 {
                 (2, true) if uxn => Some(Mapping::ReadExecute),
                 (1, false) if uxn => Some(Mapping::UserReadWrite),
                 (3, false) if uxn => Some(Mapping::UserReadOnly),
-                (3, true) if !uxn => Some(Mapping::UserReadExecute),
+                // The kernel itself never executes it.
+                (3, false) if !uxn => Some(Mapping::UserReadExecute),
                 _ => None,
             },
             1 if sh == 0 && ap == 0 && !executable && uxn => Some(Mapping::Device),
@@ -895,6 +896,28 @@ mod tests {
     use super::*;
 
     const TABLE_BASE: usize = 0x1000_0000;
+
+    #[test]
+    fn every_mapping_can_be_read_back() {
+        fn check<A: PageTableArch>() {
+            for mapping in [
+                Mapping::ReadOnly,
+                Mapping::ReadWrite,
+                Mapping::ReadExecute,
+                Mapping::Device,
+                Mapping::Uncached,
+                Mapping::UserReadOnly,
+                Mapping::UserReadWrite,
+                Mapping::UserReadExecute,
+            ] {
+                let entry = A::leaf_descriptor(0x4_2000, mapping);
+                assert_eq!(A::decode_mapping(entry), Some(mapping));
+            }
+        }
+        check::<AArch64>();
+        check::<RiscV<true>>();
+    }
+
     const TABLE_ENTRIES: usize = 512;
 
     struct MemoryStorage {

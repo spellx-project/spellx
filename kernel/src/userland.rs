@@ -7360,6 +7360,12 @@ pub fn run_placement_scenario(child_image: &'static [u8]) -> PlacementReport {
     let Some(created) = get_process(process.slot) else {
         return report;
     };
+    // The end of the last program has woken all CPUs, and it takes them a moment to sleep again.
+    let small = |id: &&usize| cpu::capacity(**id).max(1) == min_capacity;
+    run_until(Duration::from_secs(5), || {
+        let mut free = online.iter().filter(small).filter(|id| is_idle(**id));
+        free.next().is_some()
+    });
     start_created_process(&created, None);
     report.placed_small = SMALL_PLACEMENT_COUNT.load(Ordering::Acquire) > small_before;
     let boot = cpu::current_id();

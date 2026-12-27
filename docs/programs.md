@@ -86,6 +86,10 @@ A channel has two ends, and what is written to one can be read from the other. A
 that nobody has read yet. When this queue is full, a write fails with `ERR_NO_SPACE` and the sender
 decides what to do.
 
+Whoever asks something and needs the answer before it can go on uses `channel_call`. It sends the message,
+sleeps until the next one comes, and lets the other program run at once on this CPU. A service answers with the same
+call and gets the next question from it. See [RFC 0024](rfc/0024-calls-through-a-channel.md).
+
 When the last handle for one end is closed, the other can still read what has arrived. After that,
 both reading and writing fail with `ERR_PEER_CLOSED`.
 

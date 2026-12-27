@@ -19,7 +19,7 @@ use framework::mm::paging::{Mapping, PageTableError, PAGE_SIZE};
 use framework::mm::{FrameSpan, SharedBytes};
 use framework::placement::Demand;
 use framework::reserve::Reserve;
-use framework::share::{self, Clock, RunQueue, Share};
+use framework::share::{self, Clock, Next, RunQueue, Share};
 use framework::slab::{Slab, SlabKey};
 use framework::spin::SpinLock;
 use framework::task::Priority;
@@ -164,6 +164,10 @@ mod policy {
         let turn = super::PLACE_CURSOR.fetch_add(1, Ordering::Relaxed);
         let chosen = placement::choose(&candidates(allowed), demand, turn);
         chosen.unwrap_or_else(cpu::boot)
+    }
+
+    pub fn is_enough(cpu: usize, demand: u32) -> bool {
+        placement::fits(demand, cpu::capacity(cpu))
     }
 
     /// Whether `current` is as good as it gets for a program that has it for itself.
@@ -622,6 +626,8 @@ enum PendingOp {
         len: usize,
         handles: usize,
         handle_capacity: usize,
+        /// The thread has sent a message with the same call.
+        sent: bool,
     },
     RingWait {
         ring: ObjectKey,
@@ -656,6 +662,11 @@ impl PendingOp {
             Self::RingWait { ring, .. } => Some(*ring),
             Self::Sleep { .. } | Self::Address { .. } | Self::Fault => None,
         }
+    }
+
+    /// The second result if it ends with an error.
+    fn after_error(&self) -> usize {
+        matches!(self, Self::ChannelRead { sent: true, .. }).into()
     }
 
     /// The deadline that ends it.
@@ -1126,6 +1137,12 @@ struct CpuScheduler {
     give_way: AtomicBool,
     /// Whether normal kernel tasks run before the next program.
     tasks_first: AtomicBool,
+    /// When the time slice ends, in ticks of the counter.
+    slice_end: AtomicU64,
+    /// The program that runs is about to sleep and wakes another one that it waits for.
+    hands_over: AtomicBool,
+    /// Who gets the rest of the time slice. It is in the queue like the others.
+    next: SpinLock<Option<SlabKey>>,
     /// The number of the program, or 0, for `activity`.
     program: AtomicU64,
     /// The system call that the program is in, or `NO_CALL`.
@@ -1145,6 +1162,9 @@ impl CpuScheduler {
             preempt: AtomicBool::new(false),
             give_way: AtomicBool::new(false),
             tasks_first: AtomicBool::new(false),
+            slice_end: AtomicU64::new(0),
+            hands_over: AtomicBool::new(false),
+            next: SpinLock::new(None),
             program: AtomicU64::new(0),
             call: AtomicU64::new(NO_CALL),
         }
@@ -1204,6 +1224,8 @@ static PREEMPTION_COUNT: AtomicU64 = AtomicU64::new(0);
 static OVERTAKE_COUNT: AtomicU64 = AtomicU64::new(0);
 static PROMOTION_COUNT: AtomicU64 = AtomicU64::new(0);
 static MIGRATION_COUNT: AtomicU64 = AtomicU64::new(0);
+/// How often a program has left the rest of its time slice to the one that it calls.
+static HANDOVER_COUNT: AtomicU64 = AtomicU64::new(0);
 static SMALL_PLACEMENT_COUNT: AtomicU64 = AtomicU64::new(0);
 static TICKLESS_IDLE_COUNT: AtomicU64 = AtomicU64::new(0);
 static CPUS: [CpuScheduler; MAX_CPUS] = [const { CpuScheduler::new() }; MAX_CPUS];
@@ -2501,7 +2523,7 @@ fn finish_channel_reads(process: &ProcessObject, channel: ObjectKey) {
         };
         let result = match outcome {
             ReadOutcome::Complete(result) => result,
-            ReadOutcome::Error(error) => SyscallReturn::error(error),
+            ReadOutcome::Error(error) => SyscallReturn::pair(error, operation.after_error() as u64),
             ReadOutcome::Blocked => {
                 let mut state = thread.state.lock();
                 // Another program can have ended this one in the meantime.
@@ -2589,8 +2611,11 @@ fn wake_waiters_of(event_object: &EventObject, event: ObjectKey) {
 
 /// Ends the wait of a blocked thread with this result and returns the CPU that it ran on.
 fn make_runnable(state: &mut ThreadStateData, result: usize) -> usize {
+    let failed = (result as isize) < 0;
+    let pending = state.pending.filter(|_| failed);
+    let extra = pending.map_or(0, |pending| pending.after_error());
     if let Some(frame) = state.saved_frame.as_mut() {
-        frame.set_result(result, 0);
+        frame.set_result(result, extra);
     }
     go_on(state)
 }
@@ -3079,6 +3104,16 @@ fn enqueue_woken(last: usize, thread: &ThreadObject) {
         let home = state.reservation.as_ref().map(|it| it.cpu);
         (home, state.needs(), state.cpus)
     };
+    if home.is_none() && (cpus.contains(cpu::current_id())) {
+        let here = cpu::current_id();
+        if (here == last || !stays_on_its_cpu() && left()) && takes_rest(here, thread, needs) {
+            if here != last {
+                MIGRATION_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+            enqueue_on_cpu(here, thread);
+            return;
+        }
+    }
     // Two programs that wake each other stay together, also on a CPU that is too good for them.
     let too_good = || current_thread(last).is_none() && !policy::is_best(last, needs, cpus);
     let cpu = if let Some(home) = home {
@@ -3100,6 +3135,30 @@ fn enqueue_woken(last: usize, thread: &ThreadObject) {
     }
     enqueue_on_cpu(cpu, thread);
     interrupt_less_urgent(cpu, thread);
+}
+
+/// Whether `woken` gets the rest of the time slice on this CPU, see RFC 0024. The program that runs
+/// here is about to sleep and has just woken it.
+fn takes_rest(here: usize, woken: &ThreadObject, needs: u32) -> bool {
+    let Some(scheduler) = cpu_scheduler(here) else {
+        return false;
+    };
+    // Only the first one that it wakes.
+    if !scheduler.hands_over.swap(false, Ordering::Relaxed) {
+        return false;
+    }
+    let Some(caller) = current_thread(here) else {
+        return false;
+    };
+    let caller = { caller.state.lock().clock };
+    let clock = { woken.state.lock().clock };
+    let fits = policy::is_enough(here, needs) && cpus::is_chosen(here);
+    if !fits || caller.reserve.is_some() || clock.priority < caller.priority {
+        return false;
+    }
+    HANDOVER_COUNT.fetch_add(1, Ordering::Relaxed);
+    *scheduler.next.lock() = Some(woken.key());
+    true
 }
 
 /// Lets the program that runs on `cpu` give way to `woken`, which waits there, if that one is
@@ -3426,6 +3485,7 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
                 Err(error) => SyscallReturn::error(error),
             })
         }
+        SYSCALL_CHANNEL_CALL => syscall_channel_call(cpu, &thread, frame, args),
         SYSCALL_ADDRESS_WAIT => addresses::syscall_wait(&thread, frame, args),
         SYSCALL_ADDRESS_WAKE => DispatchOutcome::Return(match addresses::wake(process, args) {
             Ok(count) => SyscallReturn::ok(count),
@@ -3504,30 +3564,70 @@ fn syscall_channel_write(
     _frame: &TrapFrame,
     args: [usize; 6],
 ) -> DispatchOutcome {
-    let data_len = args[2];
-    let handle_count = args[4];
-    if data_len > MAX_MESSAGE_BYTES || handle_count > MAX_MESSAGE_HANDLES {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_MESSAGE_TOO_LARGE));
+    let [channel, message @ .., _] = args;
+    DispatchOutcome::Return(match send(process, channel, message) {
+        Ok(length) => SyscallReturn::ok(length as i64),
+        Err(error) => SyscallReturn::error(error),
+    })
+}
+
+/// Sends the message that these arguments of `channel_write` describe.
+fn send(process: &ProcessObject, channel: usize, message: [usize; 4]) -> Result<usize, i64> {
+    let [data, length, handles, count] = message;
+    if length > MAX_MESSAGE_BYTES || count > MAX_MESSAGE_HANDLES {
+        return Err(ERR_MESSAGE_TOO_LARGE);
     }
-    let bytes = match copy_from_process(process, args[1], data_len) {
-        Ok(bytes) => bytes,
-        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
-    };
-    let handle_ids = if handle_count == 0 {
+    let bytes = copy_from_process(process, data, length)?;
+    let handle_ids = if count == 0 {
         Vec::new()
     } else {
-        let handle_bytes = match copy_from_process(process, args[3], handle_count.saturating_mul(8))
-        {
-            Ok(bytes) => bytes,
-            Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
-        };
-        match decode_handles(&handle_bytes) {
-            Some(ids) if ids.len() == handle_count => ids,
-            _ => return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
-        }
+        let bytes = copy_from_process(process, handles, count * 8)?;
+        decode_handles(&bytes).ok_or(ERR_INVALID_ARGUMENT)?
     };
-    match channel_write_internal(process, args[0] as u64, bytes, handle_ids) {
-        Ok(length) => DispatchOutcome::Return(SyscallReturn::ok(length as i64)),
+    channel_write_internal(process, channel as u64, bytes, handle_ids)
+}
+
+fn syscall_channel_call(
+    cpu: usize,
+    thread: &ThreadObject,
+    frame: &TrapFrame,
+    args: [usize; 6],
+) -> DispatchOutcome {
+    let process = &*thread.process;
+    let [handle, call, ..] = args;
+    let sent = || {
+        let call = copy_from_process(process, call, CHANNEL_CALL_SIZE)?;
+        let call = ChannelCall::from_bytes(&call).ok_or(ERR_BAD_POINTER)?;
+        let channel = lookup_handle(process, handle as u64, RIGHT_READ | RIGHT_WRITE)?;
+        if channel.object.kind != ObjectKind::Channel {
+            return Err(ERR_BAD_HANDLE);
+        }
+        let answer = [
+            call.answer_bytes as usize,
+            call.answer_length as usize,
+            call.answer_handles as usize,
+            call.answer_count as usize,
+        ];
+        let [data, length, handles, count] = answer;
+        // Once the message is sent, it is too late for these errors.
+        if !process_can_write(process, data, length.min(MAX_MESSAGE_BYTES))
+            || !process_can_write(process, handles, count.min(MAX_MESSAGE_HANDLES) * 8)
+        {
+            return Err(ERR_BAD_POINTER);
+        }
+        let message = [call.bytes, call.length, call.handles, call.count];
+        let scheduler = cpu_scheduler(cpu);
+        if let Some(scheduler) = scheduler.filter(|_| !channel_ready(channel.object)) {
+            scheduler.hands_over.store(true, Ordering::Relaxed);
+        }
+        let sent = send(process, handle, message.map(|value| value as usize));
+        if let Some(scheduler) = scheduler {
+            scheduler.hands_over.store(false, Ordering::Relaxed);
+        }
+        sent.map(|_| (channel, answer))
+    };
+    match sent() {
+        Ok((channel, answer)) => read_or_wait(thread, frame, &channel, answer, true),
         Err(error) => DispatchOutcome::Return(SyscallReturn::error(error)),
     }
 }
@@ -3537,25 +3637,40 @@ fn syscall_channel_read(
     frame: &TrapFrame,
     args: [usize; 6],
 ) -> DispatchOutcome {
-    let process = &*thread.process;
-    let channel_handle = args[0] as u64;
-    let (channel, lent) = match lookup_handle(process, channel_handle, RIGHT_READ) {
-        Ok(access) => (access.object, access.lent()),
+    let [handle, buffer @ .., _] = args;
+    let channel = match lookup_handle(&thread.process, handle as u64, RIGHT_READ) {
+        Ok(channel) if channel.object.kind == ObjectKind::Channel => channel,
+        Ok(_) => return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE)),
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
-    if channel.kind != ObjectKind::Channel {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
-    }
-    match channel_read_internal(process, channel, args[1], args[2], args[3], args[4]) {
+    read_or_wait(thread, frame, &channel, buffer, false)
+}
+
+/// `buffer` are the arguments of `channel_read` after the channel. After an error, the second
+/// result says whether the call has `sent` a message.
+fn read_or_wait(
+    thread: &ThreadObject,
+    frame: &TrapFrame,
+    channel: &Access,
+    buffer: [usize; 4],
+    sent: bool,
+) -> DispatchOutcome {
+    let process = &*thread.process;
+    let (channel, lent) = (channel.object, channel.lent());
+    let [data, len, handles, handle_capacity] = buffer;
+    match channel_read_internal(process, channel, data, len, handles, handle_capacity) {
         ReadOutcome::Complete(result) => DispatchOutcome::Return(result),
-        ReadOutcome::Error(error) => DispatchOutcome::Return(SyscallReturn::error(error)),
+        ReadOutcome::Error(error) => {
+            DispatchOutcome::Return(SyscallReturn::pair(error, sent.into()))
+        }
         ReadOutcome::Blocked => {
             let pending = PendingOp::ChannelRead {
                 channel,
-                data: args[1],
-                len: args[2],
-                handles: args[3],
-                handle_capacity: args[4],
+                data,
+                len,
+                handles,
+                handle_capacity,
+                sent,
             };
             thread.block(frame, pending, lent);
             wait_for_object(process, channel);
@@ -5285,19 +5400,34 @@ fn pop_runnable(cpu: usize) -> Option<Arc<ThreadObject>> {
     let scheduler = cpu_scheduler(cpu)?;
     loop {
         let next = { scheduler.queue.lock().pop(cpu, alarms::now_ns())? };
-        let Some(thread) = get_thread(next.key) else {
-            continue;
-        };
-        let mut state = thread.state.lock();
-        if state.state != ThreadState::Runnable || state.queued_on != Some(cpu) {
-            continue;
+        if let Some(thread) = claim(cpu, next) {
+            return Some(thread);
         }
-        state.queued_on = None;
-        state.last_cpu = cpu;
-        state.clock.reserve = next.reserve;
-        drop(state);
-        return Some(thread);
     }
+}
+
+/// The program that the last one has left the rest of its time slice to.
+fn pop_next(cpu: usize, scheduler: &CpuScheduler) -> Option<Arc<ThreadObject>> {
+    let key = scheduler.next.lock().take()?;
+    if framework::arch::timer_counter() >= scheduler.slice_end.load(Ordering::Relaxed) {
+        return None;
+    }
+    let next = { scheduler.queue.lock().take(cpu, key)? };
+    claim(cpu, next)
+}
+
+/// Takes over a thread that was in the queue of this CPU, if it still wants to run here.
+fn claim(cpu: usize, next: Next<SlabKey>) -> Option<Arc<ThreadObject>> {
+    let thread = get_thread(next.key)?;
+    let mut state = thread.state.lock();
+    if state.state != ThreadState::Runnable || state.queued_on != Some(cpu) {
+        return None;
+    }
+    state.queued_on = None;
+    state.last_cpu = cpu;
+    state.clock.reserve = next.reserve;
+    drop(state);
+    Some(thread)
 }
 
 /// Runs the most urgent work of this CPU for at most one time slice. Returns false
@@ -5313,12 +5443,16 @@ fn run_next(cpu: usize) -> bool {
         return true;
     }
     let reserved = { scheduler.queue.lock().has_reserved(alarms::now_ns()) };
+    if let Some(next) = pop_next(cpu, scheduler).filter(|_| !reserved) {
+        run_thread(cpu, &next, true);
+        return true;
+    }
     let tasks_first = !reserved && scheduler.tasks_first.fetch_xor(true, Ordering::Relaxed);
     if tasks_first && run_normal_tasks(cpu, scheduler) {
         return true;
     }
     if let Some(next) = pop_runnable(cpu) {
-        run_thread(cpu, &next);
+        run_thread(cpu, &next, false);
         return true;
     }
     run_normal_tasks(cpu, scheduler)
@@ -5328,7 +5462,7 @@ fn run_normal_tasks(cpu: usize, scheduler: &CpuScheduler) -> bool {
     if !tasks::runnable(cpu, Priority::Normal) {
         return false;
     }
-    start_slice(cpu, scheduler, None);
+    start_slice(cpu, scheduler, None, false);
     tasks::run(cpu, Priority::Normal);
     timer::set_tick_deadline(cpu, None);
     true
@@ -5354,8 +5488,9 @@ fn slice_expired(cpu: usize) -> bool {
     cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.preempt.load(Ordering::Acquire))
 }
 
-/// The time slice of a program with the reserve `own` ends when it has used that up.
-fn start_slice(cpu: usize, scheduler: &CpuScheduler, own: Option<Reserve>) {
+/// The time slice of a program with the reserve `own` ends when it has used that up. If it
+/// `continues` the one of another program, it ends when that would have ended.
+fn start_slice(cpu: usize, scheduler: &CpuScheduler, own: Option<Reserve>, continues: bool) {
     scheduler.idle.store(false, Ordering::Release);
     scheduler.preempt.store(false, Ordering::Release);
     let frequency = Timer::frequency_hz();
@@ -5367,7 +5502,11 @@ fn start_slice(cpu: usize, scheduler: &CpuScheduler, own: Option<Reserve>) {
         let slice = Duration::from_millis(policy::SLICE_MS)
             .min(Duration::from_nanos(until.max(policy::MIN_SLICE_NS)));
         let ticks = timer::duration_to_ticks(frequency, slice).max(1);
-        let deadline = framework::arch::timer_counter().saturating_add(ticks);
+        let mut deadline = framework::arch::timer_counter().saturating_add(ticks);
+        if continues {
+            deadline = deadline.min(scheduler.slice_end.load(Ordering::Relaxed));
+        }
+        scheduler.slice_end.store(deadline, Ordering::Relaxed);
         timer::set_tick_deadline(cpu, Some(deadline));
     }
     #[cfg(feature = "selftest")]
@@ -5381,7 +5520,7 @@ fn start_slice(cpu: usize, scheduler: &CpuScheduler, own: Option<Reserve>) {
 /// host that stops a virtual CPU at the wrong moment has the same effect.
 pub static LONG_START: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-fn run_thread(cpu: usize, thread: &Arc<ThreadObject>) {
+fn run_thread(cpu: usize, thread: &Arc<ThreadObject>, continues: bool) {
     let Some(scheduler) = cpu_scheduler(cpu) else {
         return;
     };
@@ -5391,7 +5530,7 @@ fn run_thread(cpu: usize, thread: &Arc<ThreadObject>) {
         state.clock.reserve
     };
     *scheduler.current.lock() = Some(Arc::clone(thread));
-    start_slice(cpu, scheduler, reserve);
+    start_slice(cpu, scheduler, reserve, continues);
     // An interrupt from here on is taken in the program, which then gives up the CPU. One
     // that came before would be noticed only at the next interrupt, and when it was the
     // end of the time slice, there would be none.
@@ -6307,6 +6446,11 @@ pub fn time_ping(child_image: &'static [u8], cpu_a: usize, cpu_b: usize) -> Opti
     time_pair(child_image, [(8, cpu_a), (9, cpu_b)])
 }
 
+/// The same with one call for a message and the answer to it.
+pub fn time_calls(child_image: &'static [u8], cpu_a: usize, cpu_b: usize) -> Option<u64> {
+    time_pair(child_image, [(119, cpu_a), (120, cpu_b)])
+}
+
 /// Runs a program that exits while another one on a second CPU keeps answering its ring
 /// reads with messages that carry handles. No handle may stay behind.
 /// An object that never changes must not collect the processes that have waited for it.
@@ -6712,6 +6856,15 @@ pub fn run_lending_scenario(child_image: &'static [u8]) -> (i64, bool) {
 #[cfg(feature = "selftest")]
 pub fn run_threads_scenario(child_image: &'static [u8]) -> (i64, bool) {
     run_with_image(child_image, 100)
+}
+
+/// Programs that call each other. Also returns how often one has left its time to the other.
+#[cfg(feature = "selftest")]
+pub fn run_calling_scenario(child_image: &'static [u8]) -> (i64, u64, bool) {
+    let before = HANDOVER_COUNT.load(Ordering::Relaxed);
+    let (code, pass) = run_with_image(child_image, 118);
+    let handovers = HANDOVER_COUNT.load(Ordering::Relaxed) - before;
+    (code, handovers, pass && handovers > 100)
 }
 
 /// A program that handles the faults of others.

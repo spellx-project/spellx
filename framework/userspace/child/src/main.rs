@@ -5,6 +5,7 @@
 #![no_std]
 #![no_main]
 
+mod calls;
 mod threads;
 mod watch;
 
@@ -58,6 +59,7 @@ fn main(arg: u64) -> ! {
         RANDOM_SENDER => run_random_sender(),
         threads::ALL..=threads::LAST => threads::run(arg),
         watch::ALL..=watch::LAST => watch::run(arg),
+        calls::ALL..=calls::LAST => calls::run(arg),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -1785,6 +1787,20 @@ fn call_at_random(
                 *slot = first as u64;
             }
         }
+        // The answer waits before the question is asked, so this returns too.
+        if random.below(4) == 0 && runtime::syscall_raw(2, b, address, 8, 0, 0, 0).0 >= 0 {
+            for index in 0..8 {
+                runtime::write_u64(address, index * 8, random_argument(random, handles, address));
+            }
+            let call = abi::SYSCALL_CHANNEL_CALL;
+            let (first, second) = runtime::syscall_raw(call, a, address, 0, 0, 0, 0);
+            if first < 0 {
+                let _ = runtime::syscall_raw(3, a, address, 256, 0, 0, 0);
+            }
+            if first >= 0 || second == 1 {
+                let _ = runtime::syscall_raw(3, b, address, 256, address, 4, 0);
+            }
+        }
         // Only a read that has a message waiting is certain to return.
         let length = random.below(257) as usize;
         if runtime::syscall_raw(2, a, address, length as u64, 0, 0, 0).0 >= 0 {
@@ -3033,6 +3049,14 @@ fn use_everything(failures: &mut i64) -> Result<bool, i64> {
     let mut handles = [0; abi::MAX_MESSAGE_HANDLES];
     let read = runtime::channel_read(second, &mut bytes, &mut handles)?;
     let mut ok = read == (7, 1);
+    twice(failures, || runtime::channel_write(second, b"answer", &[]))?;
+    let mut answer = [0; 16];
+    let call = || {
+        let result = runtime::channel_call(first, b"message", &[], &mut answer, &mut []);
+        result.map_err(|failed| failed.error)
+    };
+    ok &= twice(failures, call)? == (6, 0);
+    runtime::channel_read(second, &mut bytes, &mut [])?;
     // A second part of the table of handles.
     for _ in 0..70 {
         twice(failures, || runtime::handle_duplicate(handles[0], abi::RIGHT_WAIT))?;

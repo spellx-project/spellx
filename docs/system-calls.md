@@ -59,6 +59,7 @@ fails with `ERR_NO_SPACE`.
 | 1 | `channel_create` () | | the handles of both ends |
 | 2 | `channel_write` (`channel`, `bytes`, `length`, `handles`, `count`) | WRITE | the number of bytes |
 | 3 | `channel_read` (`channel`, `bytes`, `length`, `handles`, `count`) | READ | the number of bytes, the number of handles |
+| 43 | `channel_call` (`channel`, `call`) | READ, WRITE | like `channel_read` |
 
 `channel_write` sends one message and never waits. `handles` points to `count` handles of 64 bits
 each, which need TRANSFER and move into the message. If the call fails, the program still has them.
@@ -80,6 +81,14 @@ much room the program has. The received handles are new ones, and their numbers 
 | `ERR_MESSAGE_TOO_LARGE` | the message has more than `length` bytes. It stays in the queue |
 | `ERR_NO_SPACE` | the message has more handles than `count` or the table of handles has room for. It stays in the queue |
 | `ERR_PEER_CLOSED` | the queue is empty, and nobody can write any more |
+
+`channel_call` does what `channel_write` and `channel_read` do one after the other, and passes the CPU on in
+between. Use it for a question and its answer, and in a service for the answer and the next question. `call` points
+to eight numbers of 64 bits: `bytes`, `length`, `handles` and `count` of the message, and the same for what comes
+back. The errors are those of both. After an error, the second result is 1 if the message was sent, and 0 if
+not.
+
+The next message counts as the answer, so only one thread at a time should call through a channel.
 
 ## Events
 

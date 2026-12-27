@@ -47,6 +47,7 @@ pub const SYSCALL_FAULT_READ: u64 = 39;
 pub const SYSCALL_FAULT_ANSWER: u64 = 40;
 pub const SYSCALL_WATCH_READ: u64 = 41;
 pub const SYSCALL_WATCH_WRITE: u64 = 42;
+pub const SYSCALL_CHANNEL_CALL: u64 = 43;
 
 /// What `group_limit` and `group_usage` speak of: bytes of memory, programs that run, and the
 /// time that threads have reserved, in thousandths of a CPU. Only `group_usage` knows the time
@@ -323,6 +324,56 @@ impl PartitionInfo {
             id: bytes.get(32..48)?.try_into().ok()?,
             name_length: read_u32(bytes, 48)?,
             name: bytes.get(PARTITION_NAME_OFFSET..)?.try_into().ok()?,
+        })
+    }
+}
+
+pub const CHANNEL_CALL_SIZE: usize = 64;
+
+/// What `channel_call` sends and where it puts the answer, like the arguments of `channel_write`
+/// and `channel_read`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelCall {
+    pub bytes: u64,
+    pub length: u64,
+    pub handles: u64,
+    pub count: u64,
+    pub answer_bytes: u64,
+    pub answer_length: u64,
+    pub answer_handles: u64,
+    pub answer_count: u64,
+}
+
+impl ChannelCall {
+    pub fn to_bytes(&self) -> [u8; CHANNEL_CALL_SIZE] {
+        let mut bytes = [0u8; CHANNEL_CALL_SIZE];
+        let fields = [
+            self.bytes,
+            self.length,
+            self.handles,
+            self.count,
+            self.answer_bytes,
+            self.answer_length,
+            self.answer_handles,
+            self.answer_count,
+        ];
+        for (index, value) in fields.into_iter().enumerate() {
+            write_u64(&mut bytes, index * 8, value);
+        }
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let field = |index: usize| read_u64(bytes, index * 8);
+        Some(Self {
+            bytes: field(0)?,
+            length: field(1)?,
+            handles: field(2)?,
+            count: field(3)?,
+            answer_bytes: field(4)?,
+            answer_length: field(5)?,
+            answer_handles: field(6)?,
+            answer_count: field(7)?,
         })
     }
 }
@@ -729,6 +780,26 @@ mod tests {
         let mut memory = alloc::vec![0u8; ring_size(entries)];
         assert!(ring_init(&mut *memory, entries));
         memory
+    }
+
+    #[test]
+    fn a_call_keeps_the_order_of_its_arguments() {
+        let call = ChannelCall {
+            bytes: 1,
+            length: 2,
+            handles: 3,
+            count: 4,
+            answer_bytes: 5,
+            answer_length: 6,
+            answer_handles: 7,
+            answer_count: 8,
+        };
+        let bytes = call.to_bytes();
+        for index in 0..8 {
+            assert_eq!(read_u64(&bytes, index * 8), Some(index as u64 + 1));
+        }
+        assert_eq!(ChannelCall::from_bytes(&bytes), Some(call));
+        assert_eq!(ChannelCall::from_bytes(&bytes[..63]), None);
     }
 
     #[test]

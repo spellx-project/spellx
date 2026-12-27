@@ -183,6 +183,45 @@ pub fn handle_rights(handle: u64) -> Result<u32, i64> {
     result(first).map(|value| value as u32)
 }
 
+/// Why `channel_call` has failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallFailed {
+    pub error: i64,
+    /// The other end has got the message, or it will.
+    pub sent: bool,
+}
+
+/// Sends a message and waits for the next one. Whoever gets it runs at once, so this is faster
+/// than `channel_write` and `channel_read`, for a question as well as for the answer to one.
+pub fn channel_call(
+    channel: u64,
+    message: &[u8],
+    handles: &[u64],
+    answer: &mut [u8],
+    answer_handles: &mut [u64],
+) -> Result<(usize, usize), CallFailed> {
+    let call = abi::ChannelCall {
+        bytes: message.as_ptr() as u64,
+        length: message.len() as u64,
+        handles: handles.as_ptr() as u64,
+        count: handles.len() as u64,
+        answer_bytes: answer.as_mut_ptr() as u64,
+        answer_length: answer.len() as u64,
+        answer_handles: answer_handles.as_mut_ptr() as u64,
+        answer_count: answer_handles.len() as u64,
+    }
+    .to_bytes();
+    let number = abi::SYSCALL_CHANNEL_CALL;
+    let (first, second) = syscall_raw(number, channel, call.as_ptr() as u64, 0, 0, 0, 0);
+    match result(first) {
+        Ok(length) => Ok((length as usize, second as usize)),
+        Err(error) => Err(CallFailed {
+            error,
+            sent: second != 0,
+        }),
+    }
+}
+
 pub fn memory_create(size: usize) -> Result<u64, i64> {
     let (first, _) = syscall_raw(abi::SYSCALL_MEMORY_CREATE, size as u64, 0, 0, 0, 0, 0);
     result(first)
@@ -964,8 +1003,8 @@ impl ipc::Transport for ChannelTransport {
         response: &mut [u8],
         response_handles: &mut [u64],
     ) -> Result<(usize, usize), i64> {
-        channel_write(self.channel, request, handles)?;
-        channel_read(self.channel, response, response_handles)
+        channel_call(self.channel, request, handles, response, response_handles)
+            .map_err(|failed| failed.error)
     }
 
     fn send_event(&mut self, event: &[u8], handles: &[u64]) -> Result<usize, i64> {

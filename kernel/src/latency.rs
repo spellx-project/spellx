@@ -35,6 +35,8 @@ pub struct Report {
     pub syscall: Duration,
     pub message_same_cpu: Duration,
     pub message_other_cpu: Duration,
+    /// A message that is sent with `channel_call`.
+    pub call: Duration,
     pub wake_idle: Spread,
     pub wake_busy: Spread,
     pub timer: Spread,
@@ -236,6 +238,7 @@ pub fn run(child_image: &'static [u8]) -> Report {
     let calls = userland::time_program(child_image, 15, here);
     let same = userland::time_ping(child_image, here, here);
     let other = userland::time_ping(child_image, here, target);
+    let call = userland::time_calls(child_image, here, target);
     let idle = wake_latency(target, false);
     let busy = wake_latency(target, true);
     let timer = timer_latency(target);
@@ -246,6 +249,7 @@ pub fn run(child_image: &'static [u8]) -> Report {
         && calls.is_some()
         && same.is_some()
         && other.is_some()
+        && call.is_some()
         && idle.is_some()
         && busy.is_some()
         && timer.is_some()
@@ -260,6 +264,7 @@ pub fn run(child_image: &'static [u8]) -> Report {
         syscall: duration(calls.unwrap_or(0)).saturating_sub(process) / SYSCALLS,
         message_same_cpu: duration(same.unwrap_or(0)) / (2 * ROUND_TRIPS),
         message_other_cpu: duration(other.unwrap_or(0)) / (2 * ROUND_TRIPS),
+        call: duration(call.unwrap_or(0)) / (2 * ROUND_TRIPS),
         wake_idle: idle.unwrap_or_default(),
         wake_busy: busy.unwrap_or_default(),
         timer: timer.unwrap_or_default(),

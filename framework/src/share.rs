@@ -408,12 +408,7 @@ impl<K: Copy + PartialEq> RunQueue<K> {
     /// longest.
     pub fn pop(&mut self, cpu: usize, now: u64) -> Option<Next<K>> {
         if let Some(index) = self.first_deadline(now) {
-            // This is not its turn among the others, so their clocks do not follow.
-            let entry = self.entries.remove(index);
-            for clocks in chain(entry.share.as_ref()).filter_map(|share| share.clocks.get(cpu)) {
-                clocks.waiting.fetch_sub(1, Ordering::Relaxed);
-            }
-            return Some(entry.into());
+            return Some(self.remove(cpu, index).into());
         }
         let mut entries = self.entries.iter().enumerate();
         let mut best = entries.next()?;
@@ -434,6 +429,23 @@ impl<K: Copy + PartialEq> RunQueue<K> {
         }
         self.outside = self.outside.max(time);
         Some(entry.into())
+    }
+
+    /// Takes a program out although it may not be its turn. None if it is not here or if it has
+    /// reserved time.
+    pub fn take(&mut self, cpu: usize, key: K) -> Option<Next<K>> {
+        let wanted = |entry: &Entry<K>| entry.key == key && entry.reserve.is_none();
+        let index = self.entries.iter().position(wanted)?;
+        Some(self.remove(cpu, index).into())
+    }
+
+    /// The clocks do not follow, because this says nothing about whose turn it is.
+    fn remove(&mut self, cpu: usize, index: usize) -> Entry<K> {
+        let entry = self.entries.remove(index);
+        for clocks in chain(entry.share.as_ref()).filter_map(|share| share.clocks.get(cpu)) {
+            clocks.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        entry
     }
 }
 
@@ -541,6 +553,33 @@ mod tests {
         assert!((ran[0] + ran[1]).abs_diff(1000) <= 2, "{ran:?}");
         assert!(ran[2].abs_diff(1000) <= 2 && ran[3].abs_diff(1000) <= 2);
         assert_eq!(a.unwrap().used(), SLICE * (ran[0] + ran[1]) as u32);
+    }
+
+    #[test]
+    fn two_that_take_each_other_out_of_turn_get_no_more_than_others() {
+        let mut queue = RunQueue::new();
+        let mut all = programs(&[&None, &None, &None]);
+        let mut ran = [0u32; 3];
+        for key in [0, 2] {
+            queue.push(0, key, None, &mut all[key].clock);
+        }
+        for _ in 0..600 {
+            let mut key = queue.pop(0, 0).unwrap().key;
+            // The first two pass the slice on ten times before it ends.
+            for _ in 0..10 {
+                ran[key] += 1;
+                all[key].clock.advance(None, 0, SLICE / 10);
+                if key < 2 {
+                    let other = 1 - key;
+                    queue.push(0, other, None, &mut all[other].clock);
+                    key = queue.take(0, other).unwrap().key;
+                }
+            }
+            queue.push(0, key, None, &mut all[key].clock);
+        }
+        assert!(ran[0].abs_diff(ran[1]) <= 10, "{ran:?}");
+        assert!(ran[2] >= 1990, "{ran:?}");
+        assert!(queue.take(0, 7).is_none());
     }
 
     #[test]

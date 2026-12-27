@@ -251,6 +251,10 @@ and with low priority eight times faster, so everybody gets something. If a thre
 urgent than the running one and has not had more time, it takes the CPU at once. Other groups lose
 nothing, because the clock of the group does not know priorities. RFC 0018 has the reasons.
 
+A program that sends a message with `channel_call` sleeps until the answer comes. Whoever gets the message is next on
+this CPU, out of turn, but only until the time slice of the caller would have ended. The clocks count this time like any
+other, so two programs that call each other gain nothing against the rest (RFC 0024).
+
 A thread that waits for a lock names the owner, and the owner has its priority until the wait ends. The
 kernel works out the priorities of all threads in the program again when such a wait begins or ends
 (`kernel/src/userland/lending.rs`, RFC 0019).

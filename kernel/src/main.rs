@@ -889,6 +889,11 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: watching programs code={watching_code} pass={watching}\n"
     ));
+    let (calling_code, handovers, calling) =
+        userland::run_calling_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: calling programs code={calling_code} handovers={handovers} pass={calling}\n"
+    ));
     let (random_code, random) = userland::run_random_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: random numbers code={random_code} pass={random}\n"
@@ -930,11 +935,12 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     ));
     let latency = latency::run(user_images::CHILD_IMAGE);
     print_args(format_args!(
-        "latency: process_us={} syscall_ns={} message_ns={} message_other_cpu_ns={}\n",
+        "latency: process_us={} syscall_ns={} message_ns={} message_other_cpu_ns={} call_ns={}\n",
         latency.process.as_micros(),
         latency.syscall.as_nanos(),
         latency.message_same_cpu.as_nanos(),
-        latency.message_other_cpu.as_nanos()
+        latency.message_other_cpu.as_nanos(),
+        latency.call.as_nanos()
     ));
     print_args(format_args!(
         "latency: median/worst wake_ns={} wake_busy_ns={} timer_late_ns={}\n",
@@ -1084,6 +1090,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && bound
         && choice
         && watching
+        && calling
         && limited
         && tables
         && shared

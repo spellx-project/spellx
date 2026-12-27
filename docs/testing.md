@@ -142,6 +142,7 @@ phone.
 | `syscall_ns` | the shortest system call |
 | `message_ns` | sending a message to a program that waits for it on the same CPU |
 | `message_other_cpu_ns` | the same between two CPUs |
+| `call_ns` | a message sent with `channel_call`, by programs that start on two CPUs |
 | `wake_ns` | from waking an urgent task to its first instruction, on a CPU that sleeps |
 | `wake_busy_ns` | the same on a CPU that runs a normal task |
 | `timer_late_ns` | how late a sleep of one millisecond ends |

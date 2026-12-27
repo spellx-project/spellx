@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Divides the time of a CPU among groups of programs, see RFC 0010, and among the threads in
-//! a group, see RFC 0018.
+//! a group, see RFC 0018. Programs with reserved time go before all others, see RFC 0020.
 //!
 //! Each group and each program has a clock on every CPU. It runs while the CPU works for it,
 //! slower for a group with a larger share. The next in line is the one whose clock is behind the
@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use crate::cpu::MAX_CPUS;
+use crate::reserve::Reserve;
 use crate::user_abi::{
     DEFAULT_GROUP_SHARE, MAX_GROUP_SHARE, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL,
 };
@@ -165,6 +166,7 @@ pub struct Clock {
     pub priority: Priority,
     /// How far the clock has been turned back while another program lends its priority.
     lead: u64,
+    pub reserve: Option<Reserve>,
 }
 
 impl Clock {
@@ -174,6 +176,7 @@ impl Clock {
             time: 0,
             priority,
             lead: 0,
+            reserve: None,
         }
     }
 
@@ -192,6 +195,9 @@ impl Clock {
                 Priority::High => nanos / PRIORITY_STEP,
             });
         }
+        if let Some(reserve) = &mut self.reserve {
+            reserve.spend(nanos);
+        }
         for share in chain(share) {
             share.used.fetch_add(nanos, Ordering::Relaxed);
             let weight = u64::from(share.weight.load(Ordering::Relaxed));
@@ -207,6 +213,7 @@ struct Entry<K> {
     key: K,
     share: Option<Arc<Share>>,
     time: u64,
+    reserve: Option<Reserve>,
 }
 
 impl<K> Entry<K> {
@@ -243,16 +250,32 @@ fn goes_before(
 
 /// Whether a program that has just been put into the queue takes the CPU from the one that
 /// runs. It has to be more urgent, and the other one must not have had less time, so nobody gets
-/// more this way, only sooner.
+/// more this way, only sooner. Reserved time goes before everything else.
 pub fn takes_over(
     cpu: usize,
     (woken_share, woken): (Option<&Arc<Share>>, &Clock),
     (share, running): (Option<&Arc<Share>>, &Clock),
 ) -> bool {
+    let deadline = |clock: &Clock| clock.reserve.and_then(|reserve| reserve.deadline());
+    match (deadline(woken), deadline(running)) {
+        (Some(woken), Some(running)) => return woken < running,
+        (Some(_), None) => return true,
+        (None, Some(_)) => return false,
+        (None, None) => {}
+    }
     woken.priority > running.priority
         && woken.cpu == cpu
         && running.cpu == cpu
         && !goes_before(cpu, (share, running.time), (woken_share, woken.time))
+}
+
+/// The program whose turn it is.
+pub struct Next<K> {
+    pub key: K,
+    /// Has to be dropped without the lock of the queue, because a group can end with it.
+    pub share: Option<Arc<Share>>,
+    /// Belongs into the clock of the program, because a period can have begun.
+    pub reserve: Option<Reserve>,
 }
 
 /// The programs that wait for one CPU.
@@ -326,6 +349,7 @@ impl<K: Copy + PartialEq> RunQueue<K> {
             key,
             share: share.cloned(),
             time: clock.time,
+            reserve: clock.reserve,
         });
     }
 
@@ -352,10 +376,45 @@ impl<K: Copy + PartialEq> RunQueue<K> {
         }
     }
 
+    /// Whether a program waits that has some of its reserved time left.
+    pub fn has_reserved(&mut self, now: u64) -> bool {
+        self.first_deadline(now).is_some()
+    }
+
+    /// How long it takes until one of the programs gets reserved time again.
+    pub fn until_change(&self, now: u64) -> Option<u64> {
+        let waiting = self.entries.iter().filter_map(|entry| entry.reserve);
+        waiting.map(|reserve| reserve.until_change(now)).min()
+    }
+
+    /// The program with reserved time whose period ends first.
+    fn first_deadline(&mut self, now: u64) -> Option<usize> {
+        let mut first = None;
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            let deadline = entry.reserve.as_mut().and_then(|reserve| {
+                reserve.refresh(now);
+                reserve.deadline()
+            });
+            if let Some(deadline) = deadline {
+                if first.is_none_or(|(before, _)| deadline < before) {
+                    first = Some((deadline, index));
+                }
+            }
+        }
+        first.map(|(_, index)| index)
+    }
+
     /// Takes out the program whose turn it is. Among equals, that is the one that has waited
-    /// longest. The second value has to be dropped without the lock of the queue, because a
-    /// group can end with it.
-    pub fn pop(&mut self, cpu: usize) -> Option<(K, Option<Arc<Share>>)> {
+    /// longest.
+    pub fn pop(&mut self, cpu: usize, now: u64) -> Option<Next<K>> {
+        if let Some(index) = self.first_deadline(now) {
+            // This is not its turn among the others, so their clocks do not follow.
+            let entry = self.entries.remove(index);
+            for clocks in chain(entry.share.as_ref()).filter_map(|share| share.clocks.get(cpu)) {
+                clocks.waiting.fetch_sub(1, Ordering::Relaxed);
+            }
+            return Some(entry.into());
+        }
         let mut entries = self.entries.iter().enumerate();
         let mut best = entries.next()?;
         for next in entries {
@@ -374,7 +433,17 @@ impl<K: Copy + PartialEq> RunQueue<K> {
             time = share.clock(cpu);
         }
         self.outside = self.outside.max(time);
-        Some((entry.key, entry.share))
+        Some(entry.into())
+    }
+}
+
+impl<K> From<Entry<K>> for Next<K> {
+    fn from(entry: Entry<K>) -> Self {
+        Self {
+            key: entry.key,
+            share: entry.share,
+            reserve: entry.reserve,
+        }
     }
 }
 
@@ -426,7 +495,7 @@ mod tests {
             }
         }
         for _ in 0..slices {
-            let (key, _) = queue.pop(cpu).unwrap();
+            let key = queue.pop(cpu, 0).unwrap().key;
             let program = &mut programs[key];
             program.ran += 1;
             program.clock.advance(program.share.as_ref(), cpu, SLICE);
@@ -440,9 +509,9 @@ mod tests {
         let mut queue = RunQueue::new();
         let mut all = programs(&[&None, &None, &None]);
         assert_eq!(run(&mut queue, 0, &mut all, 300), vec![100, 100, 100]);
-        let order: Vec<usize> = (0..3).map(|_| queue.pop(0).unwrap().0).collect();
+        let order: Vec<usize> = (0..3).map(|_| queue.pop(0, 0).unwrap().key).collect();
         assert_eq!(order, vec![0, 1, 2]);
-        assert!(queue.pop(0).is_none());
+        assert!(queue.pop(0, 0).is_none());
     }
 
     #[test]
@@ -483,12 +552,12 @@ mod tests {
         let mut busy = all.split_off(1);
         queue.push(0, 7, b.as_ref(), &mut busy[0].clock);
         for _ in 0..1000 {
-            queue.pop(0);
+            queue.pop(0, 0);
             let program = &mut busy[0];
             program.clock.advance(program.share.as_ref(), 0, SLICE);
             queue.push(0, 7, program.share.as_ref(), &mut program.clock);
         }
-        queue.pop(0);
+        queue.pop(0, 0);
         all.append(&mut busy);
         let ran = run(&mut queue, 0, &mut all, 100);
         assert!((50..=52).contains(&ran[0]), "{ran:?}");
@@ -498,14 +567,14 @@ mod tests {
         queue.push(0, 0, None, &mut clocks[0]);
         queue.push(0, 1, None, &mut clocks[1]);
         for _ in 0..10 {
-            let (key, _) = queue.pop(0).unwrap();
+            let key = queue.pop(0, 0).unwrap().key;
             clocks[key].advance(None, 0, SLICE);
             if key == 0 {
                 queue.push(0, key, None, &mut clocks[key]);
             }
         }
         queue.push(0, 1, None, &mut clocks[1]);
-        assert_eq!(queue.pop(0).unwrap().0, 1);
+        assert_eq!(queue.pop(0, 0).unwrap().key, 1);
     }
 
     #[test]
@@ -516,8 +585,8 @@ mod tests {
         run(&mut first, 0, &mut busy, 1000);
         let mut other = programs(&[&None]);
         run(&mut second, 1, &mut other, 10);
-        first.pop(0);
-        second.pop(1);
+        first.pop(0, 0);
+        second.pop(1, 0);
         other.append(&mut busy);
         let ran = run(&mut second, 1, &mut other, 100);
         assert!(ran[0].abs_diff(ran[1]) <= 2, "{ran:?}");
@@ -561,12 +630,12 @@ mod tests {
         let mut running = Clock::new(Priority::Normal);
         for (key, share, clock) in [(0, &a, &mut woken), (1, &b, &mut running)] {
             queue.push(0, key, share.as_ref(), clock);
-            queue.pop(0);
+            queue.pop(0, 0);
         }
         let mut wakes = |woken: &mut Clock, running: &Clock| {
             queue.push(0, 0, a.as_ref(), woken);
             let first = takes_over(0, (a.as_ref(), woken), (b.as_ref(), running));
-            queue.pop(0);
+            queue.pop(0, 0);
             first
         };
         // Both groups have had the same.
@@ -628,25 +697,25 @@ mod tests {
         let mut busy = Clock::new(Priority::Normal);
         // Far from the beginning, so that a clock can go back.
         queue.push(0, 1, None, &mut busy);
-        queue.pop(0);
+        queue.pop(0, 0);
         busy.advance(None, 0, SLICE * 10);
         queue.push(0, 1, None, &mut busy);
-        queue.pop(0);
+        queue.pop(0, 0);
         queue.push(0, 0, None, &mut slow);
         queue.push(0, 1, None, &mut busy);
-        assert_eq!(queue.pop(0).unwrap().0, 0);
+        assert_eq!(queue.pop(0, 0).unwrap().key, 0);
         slow.advance(None, 0, SLICE);
         queue.push(0, 0, None, &mut slow);
         // It would have to wait for eight time slices now.
         let before = slow.time;
         queue.set_priority(0, None, &mut slow, (Priority::High, true));
-        assert_eq!(queue.pop(0).unwrap().0, 0);
+        assert_eq!(queue.pop(0, 0).unwrap().key, 0);
         slow.advance(None, 0, SLICE);
         queue.set_priority(0, None, &mut slow, (Priority::Low, false));
         assert_eq!(slow.time, before + 500_000);
         queue.push(0, 0, None, &mut slow);
         for _ in 0..8 {
-            assert_eq!(queue.pop(0).unwrap().0, 1);
+            assert_eq!(queue.pop(0, 0).unwrap().key, 1);
             busy.advance(None, 0, SLICE);
             queue.push(0, 1, None, &mut busy);
         }
@@ -659,5 +728,69 @@ mod tests {
         }
         assert_eq!(Priority::from_number(3), None);
         assert_eq!(Priority::from_number(u64::MAX), None);
+    }
+
+    #[test]
+    fn reserved_time_comes_before_everything_else() {
+        let group = group(None, 1);
+        let mut queue = RunQueue::new();
+        let mut clocks = [Clock::new(Priority::Normal); 4];
+        clocks[0].priority = Priority::High;
+        // A quarter, a tenth and an eighth of the CPU.
+        let reserved = [(1, 2, 8), (2, 1, 10), (3, 5, 40)];
+        const MS: u64 = 1_000_000;
+        for (key, budget, period) in reserved {
+            clocks[key].reserve = Reserve::new(budget * MS, period * MS, 0);
+        }
+        let share = |key: usize| group.as_ref().filter(|_| key != 0);
+        for (key, clock) in clocks.iter_mut().enumerate() {
+            queue.push(0, key, share(key), clock);
+        }
+        // They all want more than they get. What each has had is looked at after every period.
+        let mut ran = [0; 4];
+        let mut before = [0; 4];
+        let mut now = 0;
+        while now < 4000 * MS {
+            let next = queue.pop(0, now).unwrap();
+            let clock = &mut clocks[next.key];
+            clock.reserve = next.reserve;
+            let own = next.reserve.map_or(u64::MAX, |it| it.until_change(now));
+            let time = queue
+                .until_change(now)
+                .unwrap_or(4 * MS)
+                .min(own)
+                .min(4 * MS);
+            clock.advance(next.share.as_ref(), 0, Duration::from_nanos(time));
+            ran[next.key] += time;
+            now += time;
+            queue.push(0, next.key, share(next.key), clock);
+            for (key, budget, period) in reserved {
+                if now % (period * MS) == 0 {
+                    assert!(ran[key] - before[key] >= budget * MS, "{key} at {now}");
+                    before[key] = ran[key];
+                }
+            }
+        }
+        // The first one gets nearly all that is left.
+        assert!(ran[0] > 2000 * MS, "{ran:?}");
+        assert!(ran[1..].iter().sum::<u64>() < 2000 * MS, "{ran:?}");
+    }
+
+    #[test]
+    fn reserved_time_takes_over_by_its_deadline() {
+        let clock = |reserve| Clock {
+            reserve,
+            ..Clock::new(Priority::Normal)
+        };
+        let soon = clock(Reserve::new(1_000_000, 5_000_000, 0));
+        let later = clock(Reserve::new(1_000_000, 9_000_000, 0));
+        let mut used = soon;
+        used.advance(None, 0, SLICE);
+        let mut urgent = clock(None);
+        urgent.priority = Priority::High;
+        let wins = |woken: &Clock, running: &Clock| takes_over(0, (None, woken), (None, running));
+        assert!(wins(&soon, &later) && !wins(&later, &soon));
+        assert!(wins(&later, &urgent) && !wins(&urgent, &later));
+        assert!(wins(&later, &used) && !wins(&used, &later));
     }
 }

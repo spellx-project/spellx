@@ -17,6 +17,7 @@ use framework::handles::{HandleTable, TableError};
 use framework::initramfs;
 use framework::mm::paging::{Mapping, PageTableError, PAGE_SIZE};
 use framework::mm::{FrameSpan, SharedBytes};
+use framework::reserve::Reserve;
 use framework::share::{self, Clock, RunQueue, Share};
 use framework::slab::{Slab, SlabKey};
 use framework::spin::SpinLock;
@@ -37,6 +38,7 @@ use crate::{disks, stuck, tasks};
 mod addresses;
 mod lending;
 mod loans;
+mod reserving;
 pub use loans::Through;
 
 const PROCESS_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
@@ -73,6 +75,8 @@ mod policy {
     // Slice length, promotion threshold and migration tie-break weights are
     // kept together so capacity placement can be tuned in one place.
     pub const SLICE_MS: u64 = 4;
+    /// Less is not worth an interrupt.
+    pub const MIN_SLICE_NS: u64 = 20_000;
     pub const PROMOTE_AFTER_FULL_SLICES: u32 = 2;
     pub const MIGRATION_LOAD_PENALTY: usize = 1;
 
@@ -973,6 +977,7 @@ struct ThreadStateData {
     /// What it has chosen. That of the clock can be higher while somebody waits for it.
     priority: share::Priority,
     clock: Clock,
+    reservation: Option<reserving::Reservation>,
     full_slices: u32,
     promoted: bool,
 }
@@ -1039,6 +1044,7 @@ impl ThreadObject {
                 last_cpu: 0,
                 priority,
                 clock: Clock::new(priority),
+                reservation: None,
                 full_slices: 0,
                 promoted: false,
             }),
@@ -1079,6 +1085,8 @@ fn load_key(key: &AtomicU64) -> SlabKey {
 
 struct CpuScheduler {
     queue: SpinLock<RunQueue<SlabKey>>,
+    /// How much of its time is reserved, in thousandths.
+    reserved: AtomicUsize,
     /// When the program that runs got the CPU, or 0.
     since: AtomicU64,
     current: SpinLock<Option<Arc<ThreadObject>>>,
@@ -1100,6 +1108,7 @@ impl CpuScheduler {
     const fn new() -> Self {
         Self {
             queue: SpinLock::new(RunQueue::new()),
+            reserved: AtomicUsize::new(0),
             since: AtomicU64::new(0),
             current: SpinLock::new(None),
             idle: AtomicBool::new(true),
@@ -2799,6 +2808,8 @@ fn finish_thread(thread: &Arc<ThreadObject>) {
         threads.is_empty()
     };
     let ending = process.state.lock().ending;
+    let reservation = { thread.state.lock().reservation.take() };
+    drop(reservation);
     let end = {
         let mut state = thread.state.lock();
         // The end of the program is the end of its threads.
@@ -2991,7 +3002,23 @@ fn enqueue_woken(last: usize, thread: &ThreadObject) {
     // A CPU that has not left the thread yet still uses its page tables, and the thread could
     // end somewhere else in the meantime.
     let left = || current_thread(last).is_none_or(|current| !core::ptr::eq(&*current, thread));
-    let cpu = if others_wait && left() && !stays_on_its_cpu() {
+    let home = {
+        let mut state = thread.state.lock();
+        if let Some(reserve) = &mut state.clock.reserve {
+            reserve.wake(alarms::now_ns());
+        }
+        state
+            .reservation
+            .as_ref()
+            .map(|reservation| reservation.cpu)
+    };
+    let cpu = if let Some(home) = home {
+        if home == last || left() {
+            home
+        } else {
+            last
+        }
+    } else if others_wait && left() && !stays_on_its_cpu() {
         let promoted = thread.state.lock().promoted;
         policy::choose_idle(promoted).unwrap_or(last)
     } else {
@@ -3011,12 +3038,18 @@ fn interrupt_less_urgent(cpu: usize, woken: &ThreadObject) {
     if clock.priority == share::Priority::Low {
         return;
     }
-    let (Some(scheduler), Some(current)) = (cpu_scheduler(cpu), current_thread(cpu)) else {
+    let Some(scheduler) = cpu_scheduler(cpu) else {
         return;
     };
-    let running = { current.state.lock().clock };
-    let share = current.process.share();
-    if share::takes_over(cpu, (woken.process.share(), &clock), (share, &running)) {
+    let takes_over = if let Some(current) = current_thread(cpu) {
+        let running = { current.state.lock().clock };
+        let share = current.process.share();
+        share::takes_over(cpu, (woken.process.share(), &clock), (share, &running))
+    } else {
+        // The normal tasks of the kernel only wait for reserved time.
+        clock.reserve.is_some() && tasks::normal_runs(cpu)
+    };
+    if takes_over {
         OVERTAKE_COUNT.fetch_add(1, Ordering::Relaxed);
         scheduler.give_way.store(true, Ordering::Release);
         if cpu != cpu::current_id() {
@@ -3121,7 +3154,9 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         state.state = ThreadState::Runnable;
         state.last_cpu = cpu;
         state.queued_on = None;
-        if full_slice && !stays_on_its_cpu() {
+        if let Some(reservation) = &state.reservation {
+            reservation.cpu
+        } else if full_slice && !stays_on_its_cpu() {
             state.full_slices = state.full_slices.saturating_add(1);
             let promotion = (!state.promoted
                 && state.clock.priority != share::Priority::Low
@@ -3144,6 +3179,9 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         framework::user::switch_to_kernel_page_tables();
     }
     enqueue_on_cpu(target, &thread);
+    if target != cpu {
+        interrupt_less_urgent(target, &thread);
+    }
 }
 
 /// Whether programs keep their CPUs, and new threads that of the thread that starts them,
@@ -3231,6 +3269,9 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
             let mut state = thread.state.lock();
             state.saved_frame = Some(*frame);
             state.state = ThreadState::Runnable;
+            if let Some(reserve) = &mut state.clock.reserve {
+                reserve.give_up();
+            }
         }
         enqueue_on_cpu(cpu, &thread);
         return DispatchOutcome::Leave;
@@ -3270,6 +3311,12 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
             Ok(former) => SyscallReturn::ok(former),
             Err(error) => SyscallReturn::error(error),
         }),
+        SYSCALL_THREAD_RESERVE => {
+            DispatchOutcome::Return(match reserving::reserve(cpu, &thread, args) {
+                Ok(()) => SyscallReturn::ok(0),
+                Err(error) => SyscallReturn::error(error),
+            })
+        }
         SYSCALL_ADDRESS_WAIT => addresses::syscall_wait(&thread, frame, args),
         SYSCALL_ADDRESS_WAKE => DispatchOutcome::Return(match addresses::wake(process, args) {
             Ok(count) => SyscallReturn::ok(count),
@@ -4276,6 +4323,7 @@ fn find_resource(number: usize) -> Result<Resource, i64> {
     match number as u64 {
         RESOURCE_MEMORY => Ok(Resource::Memory),
         RESOURCE_PROGRAMS => Ok(Resource::Programs),
+        RESOURCE_RESERVED_TIME => Ok(Resource::ReservedTime),
         _ => Err(ERR_INVALID_ARGUMENT),
     }
 }
@@ -5076,8 +5124,8 @@ fn release_all(entries: &[HandleEntry]) {
 fn pop_runnable(cpu: usize) -> Option<Arc<ThreadObject>> {
     let scheduler = cpu_scheduler(cpu)?;
     loop {
-        let (key, _share) = { scheduler.queue.lock().pop(cpu)? };
-        let Some(thread) = get_thread(key) else {
+        let next = { scheduler.queue.lock().pop(cpu, alarms::now_ns())? };
+        let Some(thread) = get_thread(next.key) else {
             continue;
         };
         let mut state = thread.state.lock();
@@ -5086,6 +5134,7 @@ fn pop_runnable(cpu: usize) -> Option<Arc<ThreadObject>> {
         }
         state.queued_on = None;
         state.last_cpu = cpu;
+        state.clock.reserve = next.reserve;
         drop(state);
         return Some(thread);
     }
@@ -5103,7 +5152,8 @@ fn run_next(cpu: usize) -> bool {
         tasks::run(cpu, Priority::Urgent);
         return true;
     }
-    let tasks_first = scheduler.tasks_first.fetch_xor(true, Ordering::Relaxed);
+    let reserved = { scheduler.queue.lock().has_reserved(alarms::now_ns()) };
+    let tasks_first = !reserved && scheduler.tasks_first.fetch_xor(true, Ordering::Relaxed);
     if tasks_first && run_normal_tasks(cpu, scheduler) {
         return true;
     }
@@ -5118,7 +5168,7 @@ fn run_normal_tasks(cpu: usize, scheduler: &CpuScheduler) -> bool {
     if !tasks::runnable(cpu, Priority::Normal) {
         return false;
     }
-    start_slice(cpu, scheduler);
+    start_slice(cpu, scheduler, None);
     tasks::run(cpu, Priority::Normal);
     timer::set_tick_deadline(cpu, None);
     true
@@ -5139,13 +5189,19 @@ fn slice_expired(cpu: usize) -> bool {
     cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.preempt.load(Ordering::Acquire))
 }
 
-fn start_slice(cpu: usize, scheduler: &CpuScheduler) {
+/// The time slice of a program with the reserve `own` ends when it has used that up.
+fn start_slice(cpu: usize, scheduler: &CpuScheduler, own: Option<Reserve>) {
     scheduler.idle.store(false, Ordering::Release);
     scheduler.preempt.store(false, Ordering::Release);
     let frequency = Timer::frequency_hz();
     if frequency > 0 {
-        let ticks =
-            timer::duration_to_ticks(frequency, Duration::from_millis(policy::SLICE_MS)).max(1);
+        let now = alarms::now_ns();
+        let own = own.map(|reserve| reserve.until_change(now));
+        let change = { scheduler.queue.lock().until_change(now) };
+        let until = own.into_iter().chain(change).min().unwrap_or(u64::MAX);
+        let slice = Duration::from_millis(policy::SLICE_MS)
+            .min(Duration::from_nanos(until.max(policy::MIN_SLICE_NS)));
+        let ticks = timer::duration_to_ticks(frequency, slice).max(1);
         let deadline = framework::arch::timer_counter().saturating_add(ticks);
         timer::set_tick_deadline(cpu, Some(deadline));
     }
@@ -5165,8 +5221,12 @@ fn run_thread(cpu: usize, thread: &Arc<ThreadObject>) {
         return;
     };
     let process = &*thread.process;
+    let reserve = {
+        let state = thread.state.lock();
+        state.clock.reserve
+    };
     *scheduler.current.lock() = Some(Arc::clone(thread));
-    start_slice(cpu, scheduler);
+    start_slice(cpu, scheduler, reserve);
     // An interrupt from here on is taken in the program, which then gives up the CPU. One
     // that came before would be noticed only at the next interrupt, and when it was the
     // end of the time slice, there would be none.
@@ -6390,6 +6450,16 @@ pub fn run_priorities_scenario(child_image: &'static [u8]) -> (i64, u64, bool) {
     KEEP_CPUS.store(false, Ordering::Relaxed);
     let overtaken = OVERTAKE_COUNT.load(Ordering::Relaxed) - before;
     (code, overtaken, pass && overtaken != 0)
+}
+
+/// Threads that reserve time while others compute.
+#[cfg(feature = "selftest")]
+pub fn run_reserving_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    KEEP_CPUS.store(true, Ordering::Relaxed);
+    let (code, pass) = run_with_image(child_image, 108);
+    KEEP_CPUS.store(false, Ordering::Relaxed);
+    let reserved = |cpu: &CpuScheduler| cpu.reserved.load(Ordering::Relaxed);
+    (code, pass && CPUS.iter().all(|cpu| reserved(cpu) == 0))
 }
 
 /// A program that lends handles of every kind and takes them back.

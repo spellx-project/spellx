@@ -88,6 +88,11 @@ pub fn runnable(cpu: usize, priority: Priority) -> bool {
         || worker(cpu, priority).is_some_and(|worker| worker.interrupted.load(Ordering::Relaxed))
 }
 
+/// Whether the normal thread of a CPU runs right now.
+pub fn normal_runs(cpu: usize) -> bool {
+    worker(cpu, Priority::Normal).is_some_and(|worker| worker.running.load(Ordering::Relaxed))
+}
+
 /// Runs a thread of this CPU until it has nothing to do or has to stop.
 pub fn run(cpu: usize, priority: Priority) {
     let Some(worker) = worker(cpu, priority) else {
@@ -108,8 +113,7 @@ pub fn run(cpu: usize, priority: Priority) {
 /// Decides after an interrupt whether the running thread gives up the CPU.
 fn must_stop() -> bool {
     let cpu = cpu::current_id();
-    worker(cpu, Priority::Normal).is_some_and(|worker| worker.running.load(Ordering::Relaxed))
-        && crate::userland::must_reschedule(cpu)
+    normal_runs(cpu) && crate::userland::must_reschedule(cpu)
 }
 
 #[cfg(feature = "selftest")]

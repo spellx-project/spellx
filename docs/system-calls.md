@@ -124,6 +124,7 @@ much room the program has. The received handles are new ones, and their numbers 
 | 29 | `thread_create` (`entry`, `stack`, `argument`, `thread_pointer`) | | the handle of the thread |
 | 30 | `thread_exit` (`code`) | | never returns |
 | 33 | `thread_priority` (`priority`) | | what it was before |
+| 34 | `thread_reserve` (`budget`, `period`) | | 0 |
 
 - `spawn` starts the program in the memory object `image`. The listed handles need TRANSFER and move
   into the new program, in this order. The handle for the image is closed. If the call fails because
@@ -137,6 +138,10 @@ much room the program has. The received handles are new ones, and their numbers 
 - `thread_exit` ends only the thread that calls it. With the last one, the program ends too, with this code.
 - `thread_priority` says how urgent the calling thread is: 0 for low, 1 for normal, 2 for high. A program
   starts with normal, and a new thread with the priority of the one that starts it.
+- `thread_reserve` gives the calling thread `budget` nanoseconds of a CPU in every `period`, whatever others do.
+  Both 0 gives the time back. The call fails with `ERR_NO_SPACE` if no CPU has so much left or if the group of
+  the program must not reserve so much, see `group_limit`. A thread that has reserved time has high priority for
+  the rest, and `yield` ends its time in the current period.
 - `process_wait` sleeps until the process or the thread has ended. A process cannot wait for itself:
   `ERR_INVALID_ARGUMENT`.
 - `kill` ends a process, a loan, or every process in a group and in the groups inside it. It does not wait
@@ -172,6 +177,7 @@ much room the program has. The received handles are new ones, and their numbers 
 | 0 | `RESOURCE_MEMORY` | bytes |
 | 1 | `RESOURCE_PROGRAMS` | programs that run |
 | 2 | `RESOURCE_CPU_TIME` | nanoseconds that all CPUs have worked, only for `group_usage` |
+| 3 | `RESOURCE_RESERVED_TIME` | time that threads have reserved, in thousandths of a CPU. The limit of a new group is 0 |
 
 ## Time
 
@@ -309,6 +315,10 @@ A handle is `(generation << 32) | place`. The first handles of a program have th
 | `PRIORITY_LOW` | 0, a thread that can wait |
 | `PRIORITY_NORMAL` | 1, the priority of a new program |
 | `PRIORITY_HIGH` | 2, a thread that somebody waits for |
+| `MIN_RESERVED` | 50000 ns, the shortest time that a thread can reserve |
+| `MIN_PERIOD` | 500000 ns, the shortest period |
+| `MAX_PERIOD` | 1000000000 ns, the longest period |
+| `MAX_RESERVED` | 500 thousandths of each CPU for all threads together |
 | `PARTITION_INFO_SIZE` | 160 bytes for the description of a partition |
 | `MAX_PARTITION_NAME` | 108 bytes in the name of a partition |
 | `MAX_PATH` | 1024 bytes in the path of a file |

@@ -47,6 +47,7 @@ pub mod probe;
 pub mod psci;
 pub mod pstore;
 pub mod random;
+pub mod reserve;
 pub mod resources;
 pub mod sbi;
 pub mod sha256;

@@ -244,6 +244,16 @@ A thread that waits for a lock names the owner, and the owner has its priority u
 kernel works out the priorities of all threads in the program again when such a wait begins or ends
 (`kernel/src/userland/lending.rs`, RFC 0019).
 
+**Reserved time**
+
+A thread can reserve time, such as 1 ms in every 10 ms. As long as something is left in its period, it goes
+before all others and before the normal tasks of the kernel. Among several, the one whose period ends first
+is next. When its time is used up, it competes like everybody else until the next period.
+
+The kernel promises at most half of each CPU, so this always works out. A thread that has reserved time stays on the
+CPU that has promised it. The time slice of others ends early when a new period begins for a thread that waits.
+`framework/src/reserve.rs` has the arithmetic, and RFC 0020 the reasons.
+
 A share counts on each CPU by itself. A group that has a CPU for itself gets all of it, whatever its
 share is.
 

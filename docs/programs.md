@@ -145,6 +145,10 @@ divides what the group gets. A program that you do not trust belongs into a grou
 If an urgent thread waits for a `Mutex` that a slow one has, the slow one is as urgent until it opens the lock.
 See [RFC 0019](rfc/0019-lending-a-priority.md).
 
+Sound is broken if it comes too late, however urgent it was. For this, a thread reserves time with `thread_reserve`,
+such as 1 ms in every 10 ms. Then it gets this, whatever others do. A group may only reserve time after somebody
+with KILL has allowed it with `group_limit`. See [RFC 0020](rfc/0020-reserved-time.md).
+
 ### Partitions
 
 A handle for all disks opens single partitions with `partition_open`. A service that keeps files

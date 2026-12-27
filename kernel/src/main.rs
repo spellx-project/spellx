@@ -873,6 +873,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: priorities of threads code={priorities_code} overtaken={overtaken} pass={priorities}\n"
     ));
+    let (reserving_code, reserving) = userland::run_reserving_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: reserved time code={reserving_code} pass={reserving}\n"
+    ));
     let (random_code, random) = userland::run_random_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: random numbers code={random_code} pass={random}\n"
@@ -1063,6 +1067,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && random
         && threads
         && priorities
+        && reserving
         && limited
         && tables
         && shared

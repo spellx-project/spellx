@@ -16,9 +16,11 @@ pub enum Resource {
     Memory,
     /// Programs that have not ended.
     Programs,
+    /// Time that threads have reserved, in thousandths of a CPU.
+    ReservedTime,
 }
 
-const RESOURCES: usize = 2;
+const RESOURCES: usize = 3;
 
 struct Account {
     used: AtomicUsize,
@@ -31,9 +33,10 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// A budget without limits of its own.
+    /// A budget without limits of its own. Only reserved time has to be allowed first, because
+    /// everybody else does without it.
     pub fn new(parent: Option<Arc<Budget>>) -> Self {
-        Self {
+        let budget = Self {
             parent,
             accounts: [const {
                 Account {
@@ -41,14 +44,17 @@ impl Budget {
                     limit: AtomicUsize::new(usize::MAX),
                 }
             }; RESOURCES],
-        }
+        };
+        budget.set_limit(Resource::ReservedTime, 0);
+        budget
     }
 
     fn account(&self, resource: Resource) -> &Account {
-        let [memory, programs] = &self.accounts;
+        let [memory, programs, reserved_time] = &self.accounts;
         match resource {
             Resource::Memory => memory,
             Resource::Programs => programs,
+            Resource::ReservedTime => reserved_time,
         }
     }
 
@@ -238,5 +244,21 @@ mod tests {
             }
         });
         assert_eq!(outer.used(Resource::Memory), 0);
+    }
+
+    #[test]
+    fn reserved_time_has_to_be_allowed_by_everyone_around() {
+        let outer = Arc::new(Budget::new(None));
+        let inner = Arc::new(Budget::new(Some(outer.clone())));
+        let reserve = || Charge::new(Some(&inner), Resource::ReservedTime, 100);
+        assert!(reserve().is_none());
+        inner.set_limit(Resource::ReservedTime, 100);
+        assert!(reserve().is_none());
+        outer.set_limit(Resource::ReservedTime, 150);
+        let first = reserve().unwrap();
+        assert!(reserve().is_none());
+        assert_eq!(outer.used(Resource::ReservedTime), 100);
+        drop(first);
+        assert!(reserve().is_some());
     }
 }

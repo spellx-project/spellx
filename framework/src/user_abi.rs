@@ -38,12 +38,15 @@ pub const SYSCALL_THREAD_EXIT: u64 = 30;
 pub const SYSCALL_ADDRESS_WAIT: u64 = 31;
 pub const SYSCALL_ADDRESS_WAKE: u64 = 32;
 pub const SYSCALL_THREAD_PRIORITY: u64 = 33;
+pub const SYSCALL_THREAD_RESERVE: u64 = 34;
 
-/// What `group_limit` and `group_usage` speak of: bytes of memory, and programs that run.
-/// Only `group_usage` knows the time of the CPUs, in nanoseconds.
+/// What `group_limit` and `group_usage` speak of: bytes of memory, programs that run, and the
+/// time that threads have reserved, in thousandths of a CPU. Only `group_usage` knows the time
+/// of the CPUs, in nanoseconds.
 pub const RESOURCE_MEMORY: u64 = 0;
 pub const RESOURCE_PROGRAMS: u64 = 1;
 pub const RESOURCE_CPU_TIME: u64 = 2;
+pub const RESOURCE_RESERVED_TIME: u64 = 3;
 
 pub const RIGHT_READ: u32 = 1 << 0;
 pub const RIGHT_WRITE: u32 = 1 << 1;
@@ -97,6 +100,12 @@ pub const MAX_GROUP_SHARE: u32 = 10_000;
 pub const PRIORITY_LOW: u64 = 0;
 pub const PRIORITY_NORMAL: u64 = 1;
 pub const PRIORITY_HIGH: u64 = 2;
+/// What a thread can reserve: the shortest time and the shortest and longest period, in
+/// nanoseconds, and how much of each CPU all of them together, in thousandths.
+pub const MIN_RESERVED: u64 = 50_000;
+pub const MIN_PERIOD: u64 = 500_000;
+pub const MAX_PERIOD: u64 = 1_000_000_000;
+pub const MAX_RESERVED: usize = 500;
 /// Groups inside each other.
 pub const MAX_GROUP_DEPTH: usize = 8;
 

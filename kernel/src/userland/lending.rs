@@ -22,11 +22,16 @@ pub fn settle(process: &ProcessObject) {
                 Some(PendingOp::Address { owner, .. }) => owner,
                 _ => 0,
             };
+            // Whoever has reserved time is urgent when it is used up too.
+            let own = match state.clock.reserve {
+                Some(_) => Priority::High,
+                None => state.priority,
+            };
             Need {
                 thread: thread.number,
-                own: state.priority,
+                own,
                 waits_for,
-                priority: state.priority,
+                priority: own,
             }
         })
         .collect();

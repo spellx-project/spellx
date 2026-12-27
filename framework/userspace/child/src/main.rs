@@ -659,7 +659,7 @@ fn check_limits(group: u64, check: &mut impl FnMut(i64, bool)) -> Result<(), i64
     check(12, runtime::group_limit(weak, MEMORY, 0) == Err(abi::ERR_ACCESS_DENIED));
     check(13, used(weak, MEMORY) == Err(abi::ERR_ACCESS_DENIED));
     check(14, runtime::group_limit(group, 2, 0) == Err(abi::ERR_INVALID_ARGUMENT));
-    check(15, used(group, 3) == Err(abi::ERR_INVALID_ARGUMENT));
+    check(15, used(group, 4) == Err(abi::ERR_INVALID_ARGUMENT));
     check(16, used(image, MEMORY).is_err());
     runtime::handle_close(weak)?;
 
@@ -1754,6 +1754,7 @@ fn call_at_random(
             value if value <= abi::SYSCALL_RANDOM_FILL => value,
             29 => abi::SYSCALL_ADDRESS_WAKE,
             30 => abi::SYSCALL_THREAD_PRIORITY,
+            31 => abi::SYSCALL_THREAD_RESERVE,
             _ => random.next(),
         };
         let mut args = [0u64; 6];

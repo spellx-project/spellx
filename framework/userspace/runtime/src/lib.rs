@@ -332,6 +332,13 @@ pub fn thread_priority(priority: u64) -> Result<u64, i64> {
     result(syscall_raw(abi::SYSCALL_THREAD_PRIORITY, priority, 0, 0, 0, 0, 0).0)
 }
 
+/// Reserves `budget` nanoseconds in every `period` for this thread, whatever others do. Fails
+/// with `ERR_NO_SPACE` if its group must not have so much or if no CPU has so much left. Both 0
+/// gives the time back.
+pub fn thread_reserve(budget: u64, period: u64) -> Result<(), i64> {
+    result(syscall_raw(abi::SYSCALL_THREAD_RESERVE, budget, period, 0, 0, 0, 0).0).map(|_| ())
+}
+
 /// Waits until somebody calls `address_wake` for this number, unless it is not `expected` any
 /// more. Look at the number again afterwards, because the wait can also end without a reason.
 /// Fails with `ERR_TIMED_OUT` if the deadline comes first.

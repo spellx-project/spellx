@@ -82,7 +82,7 @@ A thread with low priority does not move to a faster CPU.
 - An urgent thread can wait for a lock that a thread with low priority holds, while others with normal
   priority get most of the time. It goes on in the end, but late. [RFC 0019](0019-lending-a-priority.md) solves
   this.
-- High is no promise. Sound needs the CPU by a certain time, and that takes a class with deadlines.
+- High is no promise. Sound needs the CPU by a certain time, see [RFC 0020](0020-reserved-time.md).
 - A program that wakes an urgent thread very often causes as many changes between threads.
 - Kernel tasks with normal priority still get their time slice before an urgent program.
 

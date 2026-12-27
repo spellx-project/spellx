@@ -25,7 +25,11 @@ const ENDLESS: u64 = 105;
 const TAKES_TURNS: u64 = 106;
 /// Its threads have different priorities.
 const PRIORITIES: u64 = 107;
-pub const LAST: u64 = PRIORITIES;
+/// Some of its threads reserve time.
+const RESERVES: u64 = 108;
+/// Tries to reserve a fifth of a CPU.
+const WANTS_RESERVE: u64 = 109;
+pub const LAST: u64 = WANTS_RESERVE;
 
 const STACK: usize = 16 * 1024;
 const THREADS: usize = 8;
@@ -57,6 +61,15 @@ pub fn run(which: u64) -> ! {
         ABUSE => abuse(),
         TAKES_TURNS => takes_turns(),
         PRIORITIES => priorities(),
+        RESERVES => reserves(),
+        WANTS_RESERVE => {
+            let got = runtime::thread_reserve(2 * MS, 10 * MS);
+            runtime::exit(match got {
+                Ok(()) => 0,
+                Err(abi::ERR_NO_SPACE) => 1,
+                Err(_) => 2,
+            })
+        }
         ENDLESS => {
             let _ = start_all(waits_somehow);
             waits_somehow(0)
@@ -476,6 +489,7 @@ fn ends_with_threads(code: i64) -> ! {
 /// Does a different thing in each thread, for as long as the program runs.
 extern "C" fn waits_somehow(number: u64) -> ! {
     let _ = runtime::thread_priority(number % 3);
+    let _ = runtime::thread_reserve((number + 1) * MS / 2, 10 * MS);
     match number % 5 {
         0 => loop {
             COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -712,5 +726,125 @@ extern "C" fn holds_lock(index: u64) -> ! {
         drop(LOCKS[0].lock());
     }
     drop(own);
+    runtime::thread_exit(0)
+}
+
+const MS: u64 = 1_000_000;
+/// What the threads have done that never sleep. The first one has reserved time.
+static LOADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const PERIODS: usize = 40;
+/// How long after the beginning of each period `plays_sound` was done.
+static DONE_AFTER: [AtomicU64; PERIODS] = [const { AtomicU64::new(0) }; PERIODS];
+
+fn reserves() -> ! {
+    let mut failed = 0;
+    let mut check = |number: i64, pass: bool| {
+        if !pass && failed == 0 {
+            failed = number;
+        }
+    };
+    if check_reserves(&mut check).is_err() {
+        check(100, false);
+    }
+    runtime::exit(failed)
+}
+
+/// The kernel keeps all threads on one CPU for this test.
+fn check_reserves(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    for (number, (budget, period)) in [
+        (0, 10 * MS),
+        (2 * MS, 0),
+        (11 * MS, 10 * MS),
+        (MS, 2 * abi::MAX_PERIOD),
+        (abi::MIN_RESERVED - 1, 10 * MS),
+        (u64::MAX, u64::MAX),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = runtime::thread_reserve(budget, period);
+        check(1 + number as i64, refused == Err(abi::ERR_INVALID_ARGUMENT));
+    }
+    // Not more than half of a CPU, and the old one counts until there is a new one.
+    check(10, runtime::thread_reserve(6 * MS, 10 * MS) == Err(abi::ERR_NO_SPACE));
+    check(11, runtime::thread_reserve(3 * MS, 10 * MS) == Ok(()));
+    check(12, runtime::thread_reserve(3 * MS, 10 * MS) == Err(abi::ERR_NO_SPACE));
+    check(13, runtime::thread_reserve(0, 0) == Ok(()));
+
+    // A group gets nothing before somebody allows it.
+    let group = runtime::group_create()?;
+    let try_in_group = || {
+        let image = runtime::handle_duplicate(abi::initial_handle(0), abi::RIGHT_EXECUTE)?;
+        let process = runtime::spawn_in(group, image, &[], WANTS_RESERVE)?;
+        let code = runtime::process_wait(process);
+        runtime::handle_close(process)?;
+        code
+    };
+    check(14, try_in_group() == Ok(1));
+    runtime::group_limit(group, abi::RESOURCE_RESERVED_TIME, 199)?;
+    check(15, try_in_group() == Ok(1));
+    runtime::group_limit(group, abi::RESOURCE_RESERVED_TIME, 200)?;
+    check(16, try_in_group() == Ok(0));
+    check(17, runtime::group_usage(group, abi::RESOURCE_RESERVED_TIME) == Ok(0));
+    runtime::handle_close(group)?;
+
+    // One thread wants the CPU all the time and gets two fifths of it, and three others that
+    // are as urgent share the rest.
+    runtime::thread_priority(abi::PRIORITY_HIGH)?;
+    let sound = Thread::start(plays_sound, 0, STACK)?;
+    for number in 0..LOADS.len() as u64 {
+        Thread::start(loads, number, STACK)?;
+    }
+    check(18, sound.wait() == Ok(0));
+    let done = || {
+        let mut done = [0; LOADS.len()];
+        for (slot, load) in done.iter_mut().zip(&LOADS) {
+            *slot = load.load(Ordering::Relaxed);
+        }
+        done
+    };
+    let before = done();
+    runtime::sleep_until(runtime::clock_read() + 300 * MS, 0)?;
+    let after = done();
+    let first = after[0] - before[0];
+    let all = after.iter().sum::<u64>() - before.iter().sum::<u64>();
+    let percent = first * 100 / all.max(1);
+    check(101 + percent as i64, (35..=50).contains(&percent));
+
+    // Before that, another one needed a tenth of the CPU in time.
+    let mut late = 0;
+    for after in &DONE_AFTER {
+        late += u32::from(after.load(Ordering::Relaxed) > 10 * MS);
+    }
+    // The computer that runs the test can stop too.
+    check(19, late <= PERIODS as u32 / 10);
+    Ok(())
+}
+
+extern "C" fn loads(number: u64) -> ! {
+    if number == 0 && runtime::thread_reserve(8 * MS, 20 * MS).is_err() {
+        runtime::exit(20);
+    }
+    loop {
+        LOADS[number as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Works for half a millisecond in each period of ten.
+extern "C" fn plays_sound(_: u64) -> ! {
+    let now = runtime::clock_read;
+    if runtime::thread_reserve(MS, 10 * MS).is_err() {
+        runtime::exit(21);
+    }
+    let mut begin = now() + 10 * MS;
+    for after in &DONE_AFTER {
+        let _ = runtime::sleep_until(begin, 0);
+        let started = now();
+        while now() < started + MS / 2 {
+            core::hint::spin_loop();
+        }
+        after.store(now() - begin, Ordering::Relaxed);
+        begin += 10 * MS;
+    }
     runtime::thread_exit(0)
 }

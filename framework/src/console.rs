@@ -6,7 +6,8 @@ use crate::cpu::MAX_CPUS;
 use crate::log::AppendLog;
 use crate::spin::SpinLock;
 
-const EARLY_CAPACITY: usize = 12288;
+/// All tests on the host share one log, and some of them write many warnings.
+const EARLY_CAPACITY: usize = if cfg!(test) { 1 << 20 } else { 12288 };
 
 /// Attempts to take the console lock for a report before going on without it.
 const REPORT_LOCK_ATTEMPTS: usize = 1_000_000;

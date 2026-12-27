@@ -17,7 +17,7 @@ use framework::handles::{HandleTable, TableError};
 use framework::initramfs;
 use framework::mm::paging::{Mapping, PageTableError, PAGE_SIZE};
 use framework::mm::{FrameSpan, SharedBytes};
-use framework::share::{Clock, RunQueue, Share};
+use framework::share::{self, Clock, RunQueue, Share};
 use framework::slab::{Slab, SlabKey};
 use framework::spin::SpinLock;
 use framework::task::Priority;
@@ -992,7 +992,12 @@ impl ThreadObject {
     /// What a thread takes in the kernel, with its places in lists.
     const COST: usize = object_cost::<Self>() + 64;
 
-    fn new(process: Arc<ProcessObject>, frame: TrapFrame, charge: Charge) -> Self {
+    fn new(
+        process: Arc<ProcessObject>,
+        frame: TrapFrame,
+        priority: share::Priority,
+        charge: Charge,
+    ) -> Self {
         Self {
             process,
             key: AtomicU64::new(0),
@@ -1007,7 +1012,7 @@ impl ThreadObject {
                 lent: None,
                 queued_on: None,
                 last_cpu: 0,
-                clock: Clock::new(),
+                clock: Clock::new(priority),
                 full_slices: 0,
                 promoted: false,
             }),
@@ -1053,6 +1058,8 @@ struct CpuScheduler {
     current: SpinLock<Option<Arc<ThreadObject>>>,
     idle: AtomicBool,
     preempt: AtomicBool,
+    /// A more urgent program has woken up, and it is its turn.
+    give_way: AtomicBool,
     /// Whether normal kernel tasks run before the next program.
     tasks_first: AtomicBool,
     /// The number of the program, or 0, for `activity`.
@@ -1071,6 +1078,7 @@ impl CpuScheduler {
             current: SpinLock::new(None),
             idle: AtomicBool::new(true),
             preempt: AtomicBool::new(false),
+            give_way: AtomicBool::new(false),
             tasks_first: AtomicBool::new(false),
             program: AtomicU64::new(0),
             call: AtomicU64::new(NO_CALL),
@@ -1126,6 +1134,8 @@ static BACKGROUND_BUSY_TARGET: [AtomicBool; MAX_CPUS] =
     [const { AtomicBool::new(false) }; MAX_CPUS];
 static BACKGROUND_BUSY_CPUS: AtomicUsize = AtomicUsize::new(0);
 static PREEMPTION_COUNT: AtomicU64 = AtomicU64::new(0);
+/// How often a program had to give way to a more urgent one.
+static OVERTAKE_COUNT: AtomicU64 = AtomicU64::new(0);
 static PROMOTION_COUNT: AtomicU64 = AtomicU64::new(0);
 static MIGRATION_COUNT: AtomicU64 = AtomicU64::new(0);
 static SMALL_PLACEMENT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -2953,7 +2963,7 @@ fn enqueue_woken(last: usize, thread: &ThreadObject) {
     // A CPU that has not left the thread yet still uses its page tables, and the thread could
     // end somewhere else in the meantime.
     let left = || current_thread(last).is_none_or(|current| !core::ptr::eq(&*current, thread));
-    let cpu = if others_wait && left() {
+    let cpu = if others_wait && left() && !stays_on_its_cpu() {
         let promoted = thread.state.lock().promoted;
         policy::choose_idle(promoted).unwrap_or(last)
     } else {
@@ -2963,6 +2973,28 @@ fn enqueue_woken(last: usize, thread: &ThreadObject) {
         MIGRATION_COUNT.fetch_add(1, Ordering::AcqRel);
     }
     enqueue_on_cpu(cpu, thread);
+    interrupt_less_urgent(cpu, thread);
+}
+
+/// Lets the program that runs on `cpu` give way to `woken`, which waits there, if that one is
+/// more urgent.
+fn interrupt_less_urgent(cpu: usize, woken: &ThreadObject) {
+    let clock = { woken.state.lock().clock };
+    if clock.priority == share::Priority::Low {
+        return;
+    }
+    let (Some(scheduler), Some(current)) = (cpu_scheduler(cpu), current_thread(cpu)) else {
+        return;
+    };
+    let running = { current.state.lock().clock };
+    let share = current.process.share();
+    if share::takes_over(cpu, (woken.process.share(), &clock), (share, &running)) {
+        OVERTAKE_COUNT.fetch_add(1, Ordering::Relaxed);
+        scheduler.give_way.store(true, Ordering::Release);
+        if cpu != cpu::current_id() {
+            let _ = framework::ipi::send(cpu);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3026,11 +3058,11 @@ fn user_trap_handler(frame: &mut TrapFrame, event: UserEvent) -> UserAction {
     }
 }
 
-/// Lets the program go on unless its time slice is over or an urgent task waits.
+/// Lets the program go on unless its time slice is over or something more urgent waits.
 fn continue_or_leave(cpu: usize, frame: &TrapFrame) -> UserAction {
     let slice_over =
         cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.preempt.swap(false, Ordering::AcqRel));
-    if slice_over || framework::task::ready(cpu, Priority::Urgent) {
+    if slice_over || gives_way(cpu) || framework::task::ready(cpu, Priority::Urgent) {
         reschedule_current(cpu, frame, slice_over);
         UserAction::Leave
     } else {
@@ -3064,6 +3096,7 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         if full_slice && !stays_on_its_cpu() {
             state.full_slices = state.full_slices.saturating_add(1);
             let promotion = (!state.promoted
+                && state.clock.priority != share::Priority::Low
                 && state.full_slices >= policy::PROMOTE_AFTER_FULL_SLICES)
                 .then(|| policy::choose_promotion(cpu))
                 .flatten();
@@ -3085,7 +3118,8 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
     enqueue_on_cpu(target, &thread);
 }
 
-/// Whether programs keep their CPUs because a test compares what they get on each.
+/// Whether programs keep their CPUs, and new threads that of the thread that starts them,
+/// because a test compares what they get.
 fn stays_on_its_cpu() -> bool {
     #[cfg(feature = "selftest")]
     return KEEP_CPUS.load(Ordering::Relaxed);
@@ -3200,8 +3234,12 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         }),
         SYSCALL_SLEEP_UNTIL => syscall_sleep_until(&thread, frame, args),
         SYSCALL_PARTITION_OPEN => syscall_partition_open(process, args),
-        SYSCALL_THREAD_CREATE => DispatchOutcome::Return(match create_thread(process, args) {
+        SYSCALL_THREAD_CREATE => DispatchOutcome::Return(match create_thread(&thread, args) {
             Ok(handle) => SyscallReturn::ok(handle as i64),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_THREAD_PRIORITY => DispatchOutcome::Return(match set_priority(&thread, args) {
+            Ok(former) => SyscallReturn::ok(former),
             Err(error) => SyscallReturn::error(error),
         }),
         SYSCALL_ADDRESS_WAIT => addresses::syscall_wait(&thread, frame, args),
@@ -4275,26 +4313,45 @@ fn syscall_process_wait(
 }
 
 /// Starts another thread in a program. It gets registers of its own and nothing else.
-fn create_thread(process: &ProcessObject, args: [usize; 6]) -> Result<u64, i64> {
+fn create_thread(creator: &ThreadObject, args: [usize; 6]) -> Result<u64, i64> {
     let [entry, stack, argument, thread_pointer, ..] = args;
-    let process = get_process(process.key()).ok_or(ERR_BAD_HANDLE)?;
+    let process = Arc::clone(&creator.process);
+    let priority = creator.state.lock().clock.priority;
     let mut frame = TrapFrame::user(entry, stack, argument, 0);
     frame.set_thread_pointer(thread_pointer);
-    let thread = add_thread(&process, frame)?;
+    let thread = add_thread(&process, frame, priority)?;
     let object = ObjectKey::new(ObjectKind::Thread, thread.key());
     let handle = insert_handle_for(&process, object, THREAD_ALLOWED_RIGHTS, true);
     if handle.is_err() {
         remove_thread(&thread);
     } else {
-        start_created_thread(&thread, None);
+        start_created_thread(&thread, stays_on_its_cpu().then(cpu::current_id));
     }
     handle
 }
 
+/// Sets how urgent the calling thread is and returns what it was before.
+fn set_priority(thread: &ThreadObject, args: [usize; 6]) -> Result<i64, i64> {
+    let priority = share::Priority::from_number(args[0] as u64).ok_or(ERR_INVALID_ARGUMENT)?;
+    let mut state = thread.state.lock();
+    let former = core::mem::replace(&mut state.clock.priority, priority);
+    if priority == share::Priority::Low {
+        // It does not need a fast CPU any more.
+        state.promoted = false;
+        state.full_slices = 0;
+    }
+    Ok(former.number().cast_signed())
+}
+
 /// Adds a thread that does not run yet.
-fn add_thread(process: &Arc<ProcessObject>, frame: TrapFrame) -> Result<Arc<ThreadObject>, i64> {
+fn add_thread(
+    process: &Arc<ProcessObject>,
+    frame: TrapFrame,
+    priority: share::Priority,
+) -> Result<Arc<ThreadObject>, i64> {
     let charge = process.charge(ThreadObject::COST)?;
-    let thread = Arc::new(ThreadObject::new(Arc::clone(process), frame, charge));
+    let thread = ThreadObject::new(Arc::clone(process), frame, priority, charge);
+    let thread = Arc::new(thread);
     let slot = THREADS.lock().insert(Arc::clone(&thread));
     let slot = slot.ok_or(ERR_NO_MEMORY)?;
     let key = encode_handle(slot.index, slot.generation);
@@ -4379,7 +4436,7 @@ fn create_process_suspended(
     let key = encode_handle(slot.index, slot.generation);
     process.key.store(key, Ordering::Relaxed);
     let frame = TrapFrame::user(entry, stack, arg as usize, 0);
-    if let Err(error) = add_thread(&process, frame) {
+    if let Err(error) = add_thread(&process, frame, share::Priority::Normal) {
         cleanup_process_resources(slot);
         let removed = PROCESSES.lock().remove(slot);
         drop(removed);
@@ -4999,6 +5056,8 @@ fn run_next(cpu: usize) -> bool {
     let Some(scheduler) = cpu_scheduler(cpu) else {
         return false;
     };
+    // Whoever is waiting takes part in the choice below.
+    scheduler.give_way.store(false, Ordering::Release);
     if tasks::runnable(cpu, Priority::Urgent) {
         tasks::run(cpu, Priority::Urgent);
         return true;
@@ -5026,7 +5085,12 @@ fn run_normal_tasks(cpu: usize, scheduler: &CpuScheduler) -> bool {
 
 /// Whether the work of this CPU should give way to an urgent task or to the next in line.
 pub fn must_reschedule(cpu: usize) -> bool {
-    framework::task::ready(cpu, Priority::Urgent) || slice_expired(cpu)
+    framework::task::ready(cpu, Priority::Urgent) || slice_expired(cpu) || gives_way(cpu)
+}
+
+/// Whether a more urgent program waits for this CPU.
+fn gives_way(cpu: usize) -> bool {
+    cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.give_way.load(Ordering::Acquire))
 }
 
 /// Whether the running work has used up its time slice.
@@ -5316,7 +5380,12 @@ pub fn warm_up() {
     let thread_keys = (0..THREADS_IN_USE)
         .filter_map(|_| {
             let frame = TrapFrame::user(0, 0, 0, 0);
-            let thread = ThreadObject::new(Arc::clone(&nobody), frame, Charge::none());
+            let thread = ThreadObject::new(
+                Arc::clone(&nobody),
+                frame,
+                share::Priority::Normal,
+                Charge::none(),
+            );
             THREADS.lock().insert(Arc::new(thread))
         })
         .collect::<Vec<_>>();
@@ -6269,6 +6338,18 @@ pub fn run_shares_scenario(child_image: &'static [u8]) -> (i64, bool) {
     let result = run_with_image(child_image, 52);
     KEEP_CPUS.store(false, Ordering::Relaxed);
     result
+}
+
+/// A program whose threads have different priorities. Returns too how often one had to give way
+/// to another.
+#[cfg(feature = "selftest")]
+pub fn run_priorities_scenario(child_image: &'static [u8]) -> (i64, u64, bool) {
+    let before = OVERTAKE_COUNT.load(Ordering::Relaxed);
+    KEEP_CPUS.store(true, Ordering::Relaxed);
+    let (code, pass) = run_with_image(child_image, 107);
+    KEEP_CPUS.store(false, Ordering::Relaxed);
+    let overtaken = OVERTAKE_COUNT.load(Ordering::Relaxed) - before;
+    (code, overtaken, pass && overtaken != 0)
 }
 
 /// A program that lends handles of every kind and takes them back.

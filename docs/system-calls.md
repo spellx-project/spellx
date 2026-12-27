@@ -123,6 +123,7 @@ much room the program has. The received handles are new ones, and their numbers 
 | 15 | `yield` () | | 0 |
 | 29 | `thread_create` (`entry`, `stack`, `argument`, `thread_pointer`) | | the handle of the thread |
 | 30 | `thread_exit` (`code`) | | never returns |
+| 33 | `thread_priority` (`priority`) | | what it was before |
 
 - `spawn` starts the program in the memory object `image`. The listed handles need TRANSFER and move
   into the new program, in this order. The handle for the image is closed. If the call fails because
@@ -134,6 +135,8 @@ much room the program has. The received handles are new ones, and their numbers 
   memory that the program has mapped for it, a multiple of 16. `thread_pointer` goes into `TPIDR_EL0` or
   `tp`. The call fails with `ERR_NO_SPACE` if the program has 256 threads.
 - `thread_exit` ends only the thread that calls it. With the last one, the program ends too, with this code.
+- `thread_priority` says how urgent the calling thread is: 0 for low, 1 for normal, 2 for high. A program
+  starts with normal, and a new thread with the priority of the one that starts it.
 - `process_wait` sleeps until the process or the thread has ended. A process cannot wait for itself:
   `ERR_INVALID_ARGUMENT`.
 - `kill` ends a process, a loan, or every process in a group and in the groups inside it. It does not wait
@@ -300,6 +303,9 @@ A handle is `(generation << 32) | place`. The first handles of a program have th
 | `MAX_GROUP_DEPTH` | 8 groups inside each other |
 | `DEFAULT_GROUP_SHARE` | 100, the share of a new group |
 | `MAX_GROUP_SHARE` | 10000, the largest share |
+| `PRIORITY_LOW` | 0, a thread that can wait |
+| `PRIORITY_NORMAL` | 1, the priority of a new program |
+| `PRIORITY_HIGH` | 2, a thread that somebody waits for |
 | `PARTITION_INFO_SIZE` | 160 bytes for the description of a partition |
 | `MAX_PARTITION_NAME` | 108 bytes in the name of a partition |
 | `MAX_PATH` | 1024 bytes in the path of a file |

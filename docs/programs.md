@@ -136,6 +136,12 @@ Threads share data with atomic numbers and locks. `sync::Mutex` in the runtime c
 has to wait: `address_wait` sleeps until a number in memory changes, and `address_wake` ends that. This works
 between programs too, if they share the memory. See [RFC 0016](rfc/0016-waiting-for-a-value.md).
 
+A thread can say how urgent it is with `thread_priority`. One that draws the screen or answers the user takes
+high: it gets the CPU as soon as it wakes up. One that compresses files in the background takes low: it
+gets little while others compute, but never nothing. This needs no right, because a priority only
+divides what the group gets. A program that you do not trust belongs into a group of its own. See
+[RFC 0018](rfc/0018-priorities-of-threads.md).
+
 ### Partitions
 
 A handle for all disks opens single partitions with `partition_open`. A service that keeps files

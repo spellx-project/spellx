@@ -325,6 +325,12 @@ pub fn thread_exit(code: i64) -> ! {
     }
 }
 
+/// Sets how urgent this thread is, with `PRIORITY_LOW`, `PRIORITY_NORMAL` or `PRIORITY_HIGH`,
+/// and returns what it was before. Threads that it starts later begin with the same.
+pub fn thread_priority(priority: u64) -> Result<u64, i64> {
+    result(syscall_raw(abi::SYSCALL_THREAD_PRIORITY, priority, 0, 0, 0, 0, 0).0)
+}
+
 /// Waits until somebody calls `address_wake` for this number, unless it is not `expected` any
 /// more. Look at the number again afterwards, because the wait can also end without a reason.
 /// Fails with `ERR_TIMED_OUT` if the deadline comes first.

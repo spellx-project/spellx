@@ -37,6 +37,7 @@ pub const SYSCALL_THREAD_CREATE: u64 = 29;
 pub const SYSCALL_THREAD_EXIT: u64 = 30;
 pub const SYSCALL_ADDRESS_WAIT: u64 = 31;
 pub const SYSCALL_ADDRESS_WAKE: u64 = 32;
+pub const SYSCALL_THREAD_PRIORITY: u64 = 33;
 
 /// What `group_limit` and `group_usage` speak of: bytes of memory, and programs that run.
 /// Only `group_usage` knows the time of the CPUs, in nanoseconds.
@@ -92,6 +93,10 @@ pub const MAX_INITIAL_HANDLES: usize = 8;
 /// The share of a new group, and the largest one.
 pub const DEFAULT_GROUP_SHARE: u32 = 100;
 pub const MAX_GROUP_SHARE: u32 = 10_000;
+/// How urgent the work of a thread is compared with others in its group.
+pub const PRIORITY_LOW: u64 = 0;
+pub const PRIORITY_NORMAL: u64 = 1;
+pub const PRIORITY_HIGH: u64 = 2;
 /// Groups inside each other.
 pub const MAX_GROUP_DEPTH: usize = 8;
 

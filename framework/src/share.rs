@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Divides the time of a CPU among groups of programs, see RFC 0010.
+//! Divides the time of a CPU among groups of programs, see RFC 0010, and among the threads in
+//! a group, see RFC 0018.
 //!
 //! Each group and each program has a clock on every CPU. It runs while the CPU works for it,
 //! slower for a group with a larger share. The next in line is the one whose clock is behind the
@@ -13,11 +14,16 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use crate::cpu::MAX_CPUS;
-use crate::user_abi::{DEFAULT_GROUP_SHARE, MAX_GROUP_SHARE};
+use crate::user_abi::{
+    DEFAULT_GROUP_SHARE, MAX_GROUP_SHARE, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL,
+};
 
 /// How far a clock can be behind after a wait. It lets a program that has just woken up go
 /// first, and nobody can save up time by sleeping.
 const HEAD_START: u64 = 4_000_000;
+
+/// How much slower the clock of a program runs with the next higher priority.
+const PRIORITY_STEP: u64 = 8;
 
 /// The clocks of a group on one CPU, in nanoseconds of a group with the default weight.
 struct Clocks {
@@ -87,18 +93,47 @@ fn chain(share: Option<&Arc<Share>>) -> impl Iterator<Item = &Arc<Share>> {
     core::iter::successors(share, |share| share.parent.as_ref())
 }
 
+/// How urgent a program is compared with others in its group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    Low,
+    Normal,
+    High,
+}
+
+impl Priority {
+    pub fn from_number(number: u64) -> Option<Self> {
+        match number {
+            PRIORITY_LOW => Some(Self::Low),
+            PRIORITY_NORMAL => Some(Self::Normal),
+            PRIORITY_HIGH => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub const fn number(self) -> u64 {
+        match self {
+            Self::Low => PRIORITY_LOW,
+            Self::Normal => PRIORITY_NORMAL,
+            Self::High => PRIORITY_HIGH,
+        }
+    }
+}
+
 /// The clock of a program. It only means something on the CPU where it ran last.
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     cpu: usize,
     time: u64,
+    pub priority: Priority,
 }
 
 impl Clock {
-    pub const fn new() -> Self {
+    pub const fn new(priority: Priority) -> Self {
         Self {
             cpu: usize::MAX,
             time: 0,
+            priority,
         }
     }
 
@@ -106,7 +141,11 @@ impl Clock {
     pub fn advance(&mut self, share: Option<&Arc<Share>>, cpu: usize, time: Duration) {
         let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
         if self.cpu == cpu {
-            self.time = self.time.saturating_add(nanos);
+            self.time = self.time.saturating_add(match self.priority {
+                Priority::Low => nanos.saturating_mul(PRIORITY_STEP),
+                Priority::Normal => nanos,
+                Priority::High => nanos / PRIORITY_STEP,
+            });
         }
         for share in chain(share) {
             share.used.fetch_add(nanos, Ordering::Relaxed);
@@ -119,12 +158,6 @@ impl Clock {
     }
 }
 
-impl Default for Clock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 struct Entry<K> {
     key: K,
     share: Option<Arc<Share>>,
@@ -132,29 +165,49 @@ struct Entry<K> {
 }
 
 impl<K> Entry<K> {
-    /// Whether this one is next rather than `other`. The two are compared where their groups
-    /// part: as programs of the same group, or as groups next to each other.
-    fn goes_before(&self, other: &Self, cpu: usize) -> bool {
-        let (mut mine, mut theirs) = (self.share.as_ref(), other.share.as_ref());
-        let (mut my_time, mut their_time) = (self.time, other.time);
-        let same = |a: Option<&Arc<Share>>, b: Option<&Arc<Share>>| match (a, b) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        while !same(mine, theirs) {
-            let (my_depth, their_depth) = (depth(mine), depth(theirs));
-            if my_depth >= their_depth {
-                my_time = mine.map_or(0, |share| share.clock(cpu));
-                mine = mine.and_then(|share| share.parent.as_ref());
-            }
-            if their_depth >= my_depth {
-                their_time = theirs.map_or(0, |share| share.clock(cpu));
-                theirs = theirs.and_then(|share| share.parent.as_ref());
-            }
-        }
-        my_time < their_time
+    fn turn(&self) -> (Option<&Arc<Share>>, u64) {
+        (self.share.as_ref(), self.time)
     }
+}
+
+/// Whether the first program is next rather than the second. The two are compared where their
+/// groups part: as programs of the same group, or as groups next to each other.
+fn goes_before(
+    cpu: usize,
+    (mut mine, mut my_time): (Option<&Arc<Share>>, u64),
+    (mut theirs, mut their_time): (Option<&Arc<Share>>, u64),
+) -> bool {
+    let same = |a: Option<&Arc<Share>>, b: Option<&Arc<Share>>| match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    while !same(mine, theirs) {
+        let (my_depth, their_depth) = (depth(mine), depth(theirs));
+        if my_depth >= their_depth {
+            my_time = mine.map_or(0, |share| share.clock(cpu));
+            mine = mine.and_then(|share| share.parent.as_ref());
+        }
+        if their_depth >= my_depth {
+            their_time = theirs.map_or(0, |share| share.clock(cpu));
+            theirs = theirs.and_then(|share| share.parent.as_ref());
+        }
+    }
+    my_time < their_time
+}
+
+/// Whether a program that has just been put into the queue takes the CPU from the one that
+/// runs. It has to be more urgent, and the other one must not have had less time, so nobody gets
+/// more this way, only sooner.
+pub fn takes_over(
+    cpu: usize,
+    (woken_share, woken): (Option<&Arc<Share>>, &Clock),
+    (share, running): (Option<&Arc<Share>>, &Clock),
+) -> bool {
+    woken.priority > running.priority
+        && woken.cpu == cpu
+        && running.cpu == cpu
+        && !goes_before(cpu, (share, running.time), (woken_share, woken.time))
 }
 
 /// The programs that wait for one CPU.
@@ -235,7 +288,7 @@ impl<K: Copy + PartialEq> RunQueue<K> {
         let mut entries = self.entries.iter().enumerate();
         let mut best = entries.next()?;
         for next in entries {
-            if next.1.goes_before(best.1, cpu) {
+            if goes_before(cpu, next.1.turn(), best.1.turn()) {
                 best = next;
             }
         }
@@ -282,7 +335,7 @@ mod tests {
     fn programs(shares: &[&Option<Arc<Share>>]) -> Vec<Program> {
         let program = |share: &&Option<Arc<Share>>| Program {
             share: (*share).clone(),
-            clock: Clock::new(),
+            clock: Clock::new(Priority::Normal),
             ran: 0,
         };
         shares.iter().map(program).collect()
@@ -370,7 +423,7 @@ mod tests {
         assert!((50..=52).contains(&ran[0]), "{ran:?}");
         // It goes first when it wakes up, though.
         let mut queue = RunQueue::new();
-        let mut clocks = [Clock::new(), Clock::new()];
+        let mut clocks = [Clock::new(Priority::Normal), Clock::new(Priority::Normal)];
         queue.push(0, 0, None, &mut clocks[0]);
         queue.push(0, 1, None, &mut clocks[1]);
         for _ in 0..10 {
@@ -405,5 +458,70 @@ mod tests {
         assert!(share.set_weight(1) && share.set_weight(MAX_GROUP_SHARE as usize));
         assert!(!share.set_weight(0) && !share.set_weight(MAX_GROUP_SHARE as usize + 1));
         assert!(!share.set_weight(usize::MAX));
+    }
+
+    #[test]
+    fn a_higher_priority_gets_more_and_nobody_gets_nothing() {
+        let group = group(None, 100);
+        let mut all = programs(&[&group, &group, &group]);
+        all[0].clock.priority = Priority::High;
+        all[2].clock.priority = Priority::Low;
+        let ran = run(&mut RunQueue::new(), 0, &mut all, 7300);
+        assert!(ran[0].abs_diff(6400) <= 16, "{ran:?}");
+        assert!(ran[1].abs_diff(800) <= 2, "{ran:?}");
+        assert!(ran[2].abs_diff(100) <= 1, "{ran:?}");
+    }
+
+    #[test]
+    fn a_priority_takes_nothing_from_other_groups() {
+        let (a, b) = (group(None, 100), group(None, 100));
+        let mut all = programs(&[&a, &a, &b]);
+        all[0].clock.priority = Priority::High;
+        all[1].clock.priority = Priority::High;
+        let ran = run(&mut RunQueue::new(), 0, &mut all, 1000);
+        assert!(ran[2].abs_diff(500) <= 2, "{ran:?}");
+    }
+
+    #[test]
+    fn an_urgent_program_takes_over_only_when_it_is_its_turn() {
+        let (a, b) = (group(None, 100), group(None, 100));
+        let mut queue = RunQueue::new();
+        let mut woken = Clock::new(Priority::High);
+        let mut running = Clock::new(Priority::Normal);
+        for (key, share, clock) in [(0, &a, &mut woken), (1, &b, &mut running)] {
+            queue.push(0, key, share.as_ref(), clock);
+            queue.pop(0);
+        }
+        let mut wakes = |woken: &mut Clock, running: &Clock| {
+            queue.push(0, 0, a.as_ref(), woken);
+            let first = takes_over(0, (a.as_ref(), woken), (b.as_ref(), running));
+            queue.pop(0);
+            first
+        };
+        // Both groups have had the same.
+        assert!(wakes(&mut woken, &running));
+        running.advance(b.as_ref(), 0, SLICE);
+        assert!(wakes(&mut woken, &running));
+        woken.priority = Priority::Normal;
+        assert!(!wakes(&mut woken, &running));
+        running.priority = Priority::Low;
+        assert!(wakes(&mut woken, &running));
+        // It has used more than the other group, however urgent it is.
+        woken.priority = Priority::High;
+        woken.advance(a.as_ref(), 0, SLICE * 2);
+        assert!(!wakes(&mut woken, &running));
+        // A clock of another CPU says nothing.
+        running.cpu = 1;
+        woken.time = 0;
+        assert!(!takes_over(0, (None, &woken), (None, &running)));
+    }
+
+    #[test]
+    fn priorities_have_numbers() {
+        for priority in [Priority::Low, Priority::Normal, Priority::High] {
+            assert_eq!(Priority::from_number(priority.number()), Some(priority));
+        }
+        assert_eq!(Priority::from_number(3), None);
+        assert_eq!(Priority::from_number(u64::MAX), None);
     }
 }

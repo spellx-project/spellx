@@ -1753,6 +1753,7 @@ fn call_at_random(
             0 | 3 | 11 | 14 => 1,
             value if value <= abi::SYSCALL_RANDOM_FILL => value,
             29 => abi::SYSCALL_ADDRESS_WAKE,
+            30 => abi::SYSCALL_THREAD_PRIORITY,
             _ => random.next(),
         };
         let mut args = [0u64; 6];
@@ -1996,7 +1997,10 @@ fn run_crowd_member(seed: u64) -> ! {
                 for (slot, handle) in near.iter_mut().zip(handles) {
                     *slot = handle;
                 }
-                let number = 1 + random.below(27);
+                let number = match random.below(28) {
+                    0 => abi::SYSCALL_THREAD_PRIORITY,
+                    value => value,
+                };
                 let mut args = [0; 6];
                 for slot in &mut args {
                     *slot = random_argument(&mut random, &near, area);

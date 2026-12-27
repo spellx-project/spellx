@@ -235,6 +235,11 @@ furthest behind. A program that has slept is put one time slice behind the other
 CPU, but nobody can save up time by sleeping. RFC 0010 has the rules, and `framework/src/share.rs` the
 code.
 
+Threads in a group can differ in priority. The clock of one with high priority runs eight times slower,
+and with low priority eight times faster, so everybody gets something. If a thread wakes up that is more
+urgent than the running one and has not had more time, it takes the CPU at once. Other groups lose
+nothing, because the clock of the group does not know priorities. RFC 0018 has the reasons.
+
 A share counts on each CPU by itself. A group that has a CPU for itself gets all of it, whatever its
 share is.
 

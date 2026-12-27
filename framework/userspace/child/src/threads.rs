@@ -23,7 +23,9 @@ const ABUSE: u64 = 104;
 const ENDLESS: u64 = 105;
 /// Shares a number with its parent.
 const TAKES_TURNS: u64 = 106;
-pub const LAST: u64 = TAKES_TURNS;
+/// Its threads have different priorities.
+const PRIORITIES: u64 = 107;
+pub const LAST: u64 = PRIORITIES;
 
 const STACK: usize = 16 * 1024;
 const THREADS: usize = 8;
@@ -54,6 +56,7 @@ pub fn run(which: u64) -> ! {
         THREAD_FAULTS => thread_faults(),
         ABUSE => abuse(),
         TAKES_TURNS => takes_turns(),
+        PRIORITIES => priorities(),
         ENDLESS => {
             let _ = start_all(waits_somehow);
             waits_somehow(0)
@@ -533,5 +536,100 @@ extern "C" fn calls_at_random(number: u64) -> ! {
         call_at_random(&mut random, channels, &mut handles, address, 500);
     }
     COUNTER.fetch_add(1, Ordering::Relaxed);
+    runtime::thread_exit(0)
+}
+
+/// What a thread with normal and one with low priority have done.
+static DONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// When the number that `is_urgent` waits for has changed last.
+static CHANGED: AtomicU64 = AtomicU64::new(0);
+const WAKEUPS: usize = 51;
+/// How long it took until `is_urgent` saw each change.
+static DELAYS: [AtomicU64; WAKEUPS] = [const { AtomicU64::new(0) }; WAKEUPS];
+
+fn priorities() -> ! {
+    let mut failed = 0;
+    let mut check = |number: i64, pass: bool| {
+        if !pass && failed == 0 {
+            failed = number;
+        }
+    };
+    if check_priorities(&mut check).is_err() {
+        check(100, false);
+    }
+    runtime::exit(failed)
+}
+
+/// The kernel keeps all threads on one CPU for this test.
+fn check_priorities(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    let now = runtime::clock_read;
+    check(
+        1,
+        runtime::thread_priority(3) == Err(abi::ERR_INVALID_ARGUMENT),
+    );
+    let former = runtime::thread_priority(abi::PRIORITY_HIGH);
+    check(2, former == Ok(abi::PRIORITY_NORMAL));
+    // A new thread begins with the priority of the one that starts it.
+    let urgent = Thread::start(is_urgent, 0, STACK)?;
+    for (number, priority) in [abi::PRIORITY_NORMAL, abi::PRIORITY_LOW]
+        .into_iter()
+        .enumerate()
+    {
+        runtime::thread_priority(priority)?;
+        Thread::start(competes, number as u64, STACK)?;
+    }
+    check(
+        3,
+        runtime::thread_priority(abi::PRIORITY_HIGH) == Ok(abi::PRIORITY_LOW),
+    );
+    runtime::sleep_until(now() + 100_000_000, 0)?;
+    let done = || {
+        let [normal, low] = &DONE;
+        [normal.load(Ordering::Relaxed), low.load(Ordering::Relaxed)]
+    };
+    let before = done();
+    runtime::sleep_until(now() + 400_000_000, 0)?;
+    let after = done();
+    let [normal, low] = [after[0] - before[0], after[1] - before[1]];
+    // The one with low priority is not left out, and the other gets eight times as much.
+    check(4, low > 0);
+    let times = (normal / low.max(1)).min(100);
+    check(101 + times as i64, (5..=12).contains(&times));
+
+    // The urgent thread does not wait until the time slice of this one is over.
+    runtime::thread_priority(abi::PRIORITY_NORMAL)?;
+    for (round, delay) in DELAYS.iter().enumerate() {
+        runtime::sleep_until(now() + 1_000_000, 0)?;
+        CHANGED.store(now(), Ordering::Relaxed);
+        NUMBER.store(round as u32 + 1, Ordering::Release);
+        runtime::address_wake(&NUMBER, 1)?;
+        while delay.load(Ordering::Relaxed) == 0 {
+            core::hint::spin_loop();
+        }
+    }
+    check(5, urgent.wait() == Ok(0));
+    let mut delays = [0; WAKEUPS];
+    for (delay, slot) in delays.iter_mut().zip(&DELAYS) {
+        *delay = slot.load(Ordering::Relaxed);
+    }
+    delays.sort_unstable();
+    check(6, delays[WAKEUPS / 2] < 2_000_000);
+    Ok(())
+}
+
+extern "C" fn competes(number: u64) -> ! {
+    loop {
+        DONE[number as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+extern "C" fn is_urgent(_: u64) -> ! {
+    for (round, delay) in DELAYS.iter().enumerate() {
+        while NUMBER.load(Ordering::Acquire) == round as u32 {
+            let _ = runtime::address_wait(&NUMBER, round as u32, abi::NO_DEADLINE, 0);
+        }
+        let time = runtime::clock_read() - CHANGED.load(Ordering::Relaxed);
+        delay.store(time.max(1), Ordering::Relaxed);
+    }
     runtime::thread_exit(0)
 }

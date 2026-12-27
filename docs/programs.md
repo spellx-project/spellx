@@ -36,6 +36,7 @@ reaches a new object by accident.
   or fewer. Nothing can add a right.
 - **Passing on.** A handle that is sent in a message or given to a new program moves: the sender does
   not have it any more. Whoever wants to keep an object duplicates the handle first.
+- **Lending.** `handle_lend` makes a handle that can be [taken back](#lending).
 - **Closing.** `handle_close` gives the place back. An object goes away with its last use.
 
 A program finds its first handles in the places 0, 1, 2 and so on, in the order in which its parent
@@ -53,7 +54,7 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 | WAIT | wait for an event or for the end of a process |
 | SIGNAL | signal an event |
 | EXECUTE | start a program from this memory, this file or something in this directory or partition |
-| KILL | end a process or a group, and limit a group |
+| KILL | end a process, a group or a loan, and limit a group |
 
 ## Objects
 
@@ -67,6 +68,7 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 | Initramfs | the files that the bootloader has loaded | the kernel, for `init` | READ, DUPLICATE, TRANSFER |
 | Disks | all partitions | the kernel, for `init` | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE |
 | Block | one partition | `partition_open` | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE |
+| Loan | the way to take back a lent handle | `handle_lend` | DUPLICATE, TRANSFER, KILL |
 | Node | a file or a directory | a [ring](rings.md#files-and-directories) | READ, DUPLICATE, TRANSFER, EXECUTE |
 
 A new object comes with all rights that are possible for it, with these exceptions: memory from
@@ -135,6 +137,21 @@ To start a program from a file, let the kernel load the file into a memory objec
 `spawn`. This takes EXECUTE at every step, from the partition to the file, so a program can be allowed to
 read files and still not to start any of them. [Rings](rings.md#files-and-directories) describes the
 operations.
+
+### Lending
+
+A handle that was passed on is gone for good, and the other program can pass it on again. To keep control
+of it, lend it: `handle_lend` returns a handle for the other program and a loan to keep. The loan is over
+when somebody ends it with `kill`, or when nobody has a handle for it any more, so also when the lender
+ends.
+
+Then the lent handle fails with `ERR_REVOKED`, wherever it is by now, and so do all copies of it. Files and
+partitions that were opened with it are closed off too, programs that wait with it wake up with this
+error, and memory that was mapped with it disappears, so touching it is a fault. What the other program has
+read it still knows, and programs that it has started run on.
+
+An operation of a disk or a file that has already begun can still write into lent memory. Take new memory
+instead of using the old for something else. RFC [0013](rfc/0013-lending-handles.md) gives the reasons.
 
 ## Waiting
 

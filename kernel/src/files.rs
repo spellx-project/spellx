@@ -24,7 +24,7 @@ use storage::hash_tree::{Checked, Root, TreeError, CACHE_SIZE};
 use storage::Range;
 
 use crate::transfers;
-use crate::userland::{self, MAX_MEMORY_BYTES};
+use crate::userland::{self, Through, MAX_MEMORY_BYTES};
 use crate::workers::Workers;
 
 /// Operations of one CPU that go on at the same time.
@@ -203,6 +203,8 @@ pub struct Work {
     /// The process and the number of its ring operation that waits for the result.
     pub process: SlabKey,
     pub operation: u64,
+    /// For what gets opened.
+    pub through: Option<Through>,
 }
 
 impl Work {
@@ -345,7 +347,7 @@ static WORKERS: Workers<Work> = Workers::new(TASKS_PER_CPU);
 pub fn start() -> Result<(), SpawnError> {
     WORKERS.start(Priority::Normal, |work: Work| async move {
         let result = work.run().await;
-        userland::finish_file_operation(work.process, work.operation, result);
+        userland::finish_file_operation(work.process, work.operation, result, work.through);
     })
 }
 

@@ -31,6 +31,7 @@ pub const SYSCALL_GROUP_CREATE: u64 = 23;
 pub const SYSCALL_GROUP_LIMIT: u64 = 24;
 pub const SYSCALL_GROUP_USAGE: u64 = 25;
 pub const SYSCALL_GROUP_SHARE: u64 = 26;
+pub const SYSCALL_HANDLE_LEND: u64 = 27;
 
 /// What `group_limit` and `group_usage` speak of: bytes of memory, and programs that run.
 /// Only `group_usage` knows the time of the CPUs, in nanoseconds.
@@ -62,6 +63,8 @@ pub const ERR_NOT_FOUND: i64 = -10;
 pub const ERR_CANCELED: i64 = -11;
 pub const ERR_DEVICE: i64 = -12;
 pub const ERR_NOT_DIRECTORY: i64 = -13;
+/// The loan is over through which the program had a handle.
+pub const ERR_REVOKED: i64 = -14;
 
 pub const MAX_MESSAGE_BYTES: usize = 256;
 pub const MAX_MESSAGE_HANDLES: usize = 4;

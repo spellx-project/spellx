@@ -49,6 +49,8 @@ fn main(arg: u64) -> ! {
         56..=63 => run_file_user(arg - 56),
         64 => run_exiting_file_reader(),
         65 => run_with_failures(),
+        66 => run_lender(),
+        BORROW_CHANNEL..=BORROW_AND_LEND => run_borrower(arg),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -1756,9 +1758,9 @@ fn run_abuse() -> ! {
     let mut round = 0u32;
     while round < 6_000 {
         // Exit is left out, and so are the calls that wait: read and the two waits.
-        let number = match random.below(31) {
+        let number = match random.below(32) {
             0 | 3 | 11 | 14 => 1,
-            value if value < 27 => value,
+            value if value < 28 => value,
             _ => random.next(),
         };
         let mut args = [0u64; 6];
@@ -1778,10 +1780,10 @@ fn run_abuse() -> ! {
         }
         let (first, second) =
             runtime::syscall_raw(number, args[0], args[1], args[2], args[3], args[4], args[5]);
-        if number == 1 && first > 0 {
+        if matches!(number, 1 | 27) && first > 0 {
             let _ = runtime::handle_close(second);
         }
-        if first > 0 && matches!(number, 1 | 4 | 7 | 10 | 20 | 23) {
+        if first > 0 && matches!(number, 1 | 4 | 7 | 10 | 20 | 23 | 27) {
             if let Some(slot) = handles.get_mut(random.below(8) as usize) {
                 let _ = runtime::handle_close(*slot);
                 *slot = first as u64;
@@ -1890,7 +1892,7 @@ fn run_crowd_member(seed: u64) -> ! {
         let (first, second, third) = (pick(), pick(), pick());
         let place = area + random.below(8192 - 256);
         let mut found = [0; 2];
-        match random.below(40) {
+        match random.below(41) {
             0..=3 => {
                 if let Ok((one, two)) = runtime::channel_create() {
                     found = [one, two];
@@ -1954,6 +1956,11 @@ fn run_crowd_member(seed: u64) -> ! {
                 }
             }
             33 => found[0] = runtime::group_create().unwrap_or(0),
+            39 => {
+                let rights = runtime::handle_rights(first).unwrap_or(0);
+                let (lent, loan) = runtime::handle_lend(first, rights).unwrap_or((0, 0));
+                found = [lent, loan];
+            }
             34 if random.below(4) == 0 => {
                 let _ = runtime::kill(first);
             }
@@ -1972,7 +1979,7 @@ fn run_crowd_member(seed: u64) -> ! {
                 for (slot, handle) in near.iter_mut().zip(handles) {
                     *slot = handle;
                 }
-                let number = 1 + random.below(26);
+                let number = 1 + random.below(27);
                 let mut args = [0; 6];
                 for slot in &mut args {
                     *slot = random_argument(&mut random, &near, area);
@@ -2946,11 +2953,12 @@ fn run_file_user(number: u64) -> ! {
         Ok(root) => root,
         Err(error) => runtime::exit(20 + error.abs()),
     };
-    let checks: [fn(&mut runtime::Ring, u64) -> Result<bool, i64>; 5] = [
+    let checks: [fn(&mut runtime::Ring, u64) -> Result<bool, i64>; 6] = [
         file_has_the_same_contents,
         directory_is_complete,
         program_starts_from_file,
         files_refuse_what_they_should,
+        loans_reach_open_files,
         random_file_operations,
     ];
     for (index, check) in checks.iter().enumerate() {
@@ -3005,6 +3013,8 @@ fn use_everything(failures: &mut i64) -> Result<bool, i64> {
     for _ in 0..70 {
         twice(failures, || runtime::handle_duplicate(handles[0], abi::RIGHT_WAIT))?;
     }
+    let (lent, _loan) = twice(failures, || runtime::handle_lend(second, CHANNEL_RIGHTS))?;
+    twice(failures, || runtime::channel_write(lent, b"message", &[]))?;
     let memory = twice(failures, || runtime::memory_create(3 * 4096))?;
     let address = twice(failures, || runtime::memory_map(memory))?;
     runtime::write_u64(address, 8192, 5);
@@ -3045,6 +3055,234 @@ fn use_everything(failures: &mut i64) -> Result<bool, i64> {
     })?;
     let program = twice(failures, || runtime::spawn(image, &[], LARGE_EXIT_CODE))?;
     ok &= runtime::process_wait(program)? == 5;
+    Ok(ok)
+}
+
+/// Programs that get a lent handle and use it until it is taken back.
+const BORROW_CHANNEL: u64 = 67;
+const BORROW_EVENT: u64 = 68;
+const BORROW_PROCESS: u64 = 69;
+const BORROW_MEMORY: u64 = 70;
+/// Lends one itself, and ends when it gets a message.
+const BORROW_AND_LEND: u64 = 71;
+
+fn run_borrower(kind: u64) -> ! {
+    let lent = abi::initial_handle(0);
+    let result = match kind {
+        BORROW_CHANNEL => runtime::channel_read(lent, &mut [0; 8], &mut []).map(|_| 0),
+        BORROW_EVENT => runtime::event_wait(lent).map(|()| 0),
+        BORROW_PROCESS => runtime::process_wait(lent),
+        BORROW_MEMORY => runtime::memory_map(lent).map(|address| {
+            runtime::write_u64(address, 0, 1);
+            loop {
+                core::hint::black_box(runtime::read_u64(address, 0));
+            }
+        }),
+        _ => (|| {
+            let event = runtime::event_create()?;
+            let (lent_on, _loan) = runtime::handle_lend(event, EVENT_RIGHTS)?;
+            runtime::channel_write(lent, b"x", &[lent_on])?;
+            runtime::channel_read(lent, &mut [0; 8], &mut []).map(|_| 0)
+        })(),
+    };
+    runtime::exit(match result {
+        Err(abi::ERR_REVOKED) => 7,
+        Ok(_) => 0,
+        Err(_) => 1,
+    })
+}
+
+const EVENT_RIGHTS: u32 =
+    abi::RIGHT_WAIT | abi::RIGHT_SIGNAL | abi::RIGHT_DUPLICATE | abi::RIGHT_TRANSFER;
+
+fn run_lender() -> ! {
+    let mut failed = 0;
+    let mut check = |number, pass: bool| {
+        if !pass && failed == 0 {
+            failed = number;
+        }
+    };
+    if lend_everything(&mut check).is_err() {
+        check(100, false);
+    }
+    runtime::exit(failed)
+}
+
+fn lend_everything(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    const REVOKED: i64 = abi::ERR_REVOKED;
+    let image = abi::initial_handle(0);
+    let start = |handle, argument| {
+        let image = runtime::handle_duplicate(image, abi::RIGHT_EXECUTE)?;
+        runtime::spawn(image, &[handle], argument)
+    };
+    let pause = || runtime::sleep_until(runtime::clock_read() + 3_000_000, 0);
+
+    let event = runtime::event_create()?;
+    let (lent, loan) = runtime::handle_lend(event, EVENT_RIGHTS)?;
+    check(1, runtime::handle_rights(lent) == Ok(EVENT_RIGHTS));
+    runtime::event_signal(lent)?;
+    runtime::event_wait(event)?;
+    check(2, runtime::kill(lent) == Err(abi::ERR_ACCESS_DENIED));
+    let copy = runtime::handle_duplicate(lent, abi::RIGHT_SIGNAL)?;
+    check(3, runtime::handle_lend(copy, abi::RIGHT_SIGNAL) == Err(abi::ERR_ACCESS_DENIED));
+    let too_much = runtime::handle_lend(event, EVENT_RIGHTS | abi::RIGHT_KILL);
+    check(4, too_much == Err(abi::ERR_ACCESS_DENIED));
+    check(5, runtime::handle_lend(event, 0) == Err(abi::ERR_ACCESS_DENIED));
+    runtime::handle_close(loan)?;
+    check(6, runtime::event_signal(copy) == Err(REVOKED));
+    check(7, runtime::event_signal(lent) == Err(REVOKED));
+    check(8, runtime::handle_rights(lent) == Err(REVOKED));
+    check(9, runtime::handle_duplicate(lent, abi::RIGHT_SIGNAL) == Err(REVOKED));
+    check(10, runtime::event_signal(event).is_ok() && runtime::event_wait(event).is_ok());
+    runtime::handle_close(lent)?;
+    runtime::handle_close(copy)?;
+
+    // Several handles for the loan: closing one of them changes nothing, `kill` ends it.
+    let (lent, loan) = runtime::handle_lend(event, EVENT_RIGHTS)?;
+    let second = runtime::handle_duplicate(loan, abi::RIGHT_KILL)?;
+    let weak = runtime::handle_duplicate(loan, abi::RIGHT_TRANSFER)?;
+    runtime::handle_close(loan)?;
+    check(11, runtime::event_signal(lent).is_ok() && runtime::event_wait(lent).is_ok());
+    check(12, runtime::kill(weak) == Err(abi::ERR_ACCESS_DENIED));
+    runtime::kill(second)?;
+    check(13, runtime::event_signal(lent) == Err(REVOKED));
+    check(14, runtime::kill(second).is_ok());
+
+    // A chain ends from the place where it is cut.
+    let mut chain = [(event, 0); 9];
+    for index in 1..chain.len() {
+        chain[index] = runtime::handle_lend(chain[index - 1].0, EVENT_RIGHTS)?;
+    }
+    check(15, runtime::handle_lend(chain[8].0, EVENT_RIGHTS) == Err(abi::ERR_NO_SPACE));
+    check(16, runtime::event_signal(chain[8].0).is_ok() && runtime::event_wait(event).is_ok());
+    runtime::kill(chain[4].1)?;
+    check(17, runtime::event_signal(chain[3].0).is_ok() && runtime::event_wait(event).is_ok());
+    check(18, runtime::event_signal(chain[4].0) == Err(REVOKED));
+    check(19, runtime::event_signal(chain[8].0) == Err(REVOKED));
+
+    // Waits in a ring, one of them through two loans.
+    let (reader, writer) = runtime::channel_create()?;
+    let (lent_reader, reader_loan) = runtime::handle_lend(reader, CHANNEL_RIGHTS)?;
+    let (outer, outer_loan) = runtime::handle_lend(event, EVENT_RIGHTS)?;
+    let (inner, _inner_loan) = runtime::handle_lend(outer, abi::RIGHT_WAIT)?;
+    let mut ring = runtime::Ring::create(8)?;
+    let mut buffer = [0u8; 8];
+    let _ = ring.push_read(1, lent_reader, buffer.as_mut_ptr() as u64, 8);
+    let _ = ring.push_event_wait(2, inner);
+    let _ = ring.push_event_wait(3, event);
+    check(20, ring.enter(0) == Ok(0));
+    runtime::kill(reader_loan)?;
+    let mut next = || {
+        ring.enter(1).ok()?;
+        ring.pop_completion().map(|done| (done.id, done.status))
+    };
+    check(21, next() == Some((1, REVOKED)));
+    runtime::kill(outer_loan)?;
+    check(22, next() == Some((2, REVOKED)));
+    runtime::event_signal(event)?;
+    check(23, next() == Some((3, 0)));
+
+    // A program that is blocked in a call.
+    let waiting = start(runtime::handle_duplicate(reader, CHANNEL_RIGHTS)?, BORROW_CHANNEL)?;
+    let originals = [(reader, BORROW_CHANNEL), (event, BORROW_EVENT), (waiting, BORROW_PROCESS)];
+    for (original, kind) in originals {
+        let rights = runtime::handle_rights(original)?;
+        let (lent, loan) = runtime::handle_lend(original, rights)?;
+        let borrower = start(lent, kind)?;
+        pause()?;
+        runtime::kill(loan)?;
+        check(24, runtime::process_wait(borrower) == Ok(7));
+    }
+    // The one that has a handle of its own still waits.
+    runtime::channel_write(writer, b"x", &[])?;
+    check(25, runtime::process_wait(waiting) == Ok(0));
+
+    // Mapped memory goes away in the middle of its use.
+    let memory = runtime::memory_create(8192)?;
+    let own = runtime::memory_map(memory)?;
+    let rights = runtime::handle_rights(memory)?;
+    let (lent, loan) = runtime::handle_lend(memory, rights)?;
+    let through = runtime::memory_map(runtime::handle_duplicate(lent, rights)?)?;
+    let borrower = start(lent, BORROW_MEMORY)?;
+    while runtime::read_u64(own, 0) == 0 {
+        runtime::yield_now()?;
+    }
+    runtime::kill(loan)?;
+    check(26, runtime::process_wait(borrower) == Ok(abi::EXIT_FAULT));
+    check(27, runtime::memory_unmap(through) == Err(abi::ERR_INVALID_ARGUMENT));
+    runtime::write_u64(own, 0, 5);
+    check(28, runtime::read_u64(own, 0) == 5);
+
+    // Neither what was lent nor the loan can go into the queue of its own channel.
+    let (lent, loan) = runtime::handle_lend(reader, CHANNEL_RIGHTS)?;
+    for handle in [lent, loan] {
+        let written = runtime::channel_write(writer, b"x", &[handle]);
+        check(29, written == Err(abi::ERR_INVALID_ARGUMENT));
+    }
+    // It can go into others, and nobody can send it when the loan is over.
+    let (other, other_end) = runtime::channel_create()?;
+    runtime::channel_write(other, b"x", &[lent])?;
+    runtime::kill(loan)?;
+    let mut handles = [0; abi::MAX_MESSAGE_HANDLES];
+    runtime::channel_read(other_end, &mut buffer, &mut handles)?;
+    check(30, runtime::channel_write(handles[0], b"x", &[]) == Err(REVOKED));
+    check(31, runtime::channel_write(other, b"x", &[handles[0]]) == Err(REVOKED));
+
+    // The lender ends.
+    let lender = start(runtime::handle_duplicate(other, CHANNEL_RIGHTS)?, BORROW_AND_LEND)?;
+    runtime::channel_read(other_end, &mut buffer, &mut handles)?;
+    check(32, runtime::event_signal(handles[0]).is_ok());
+    runtime::channel_write(other_end, b"x", &[])?;
+    check(33, runtime::process_wait(lender) == Ok(0));
+    check(34, runtime::event_signal(handles[0]) == Err(REVOKED));
+    Ok(())
+}
+
+/// What was opened through a loan ends with it.
+fn loans_reach_open_files(ring: &mut runtime::Ring, root: u64) -> Result<bool, i64> {
+    const REVOKED: Option<i64> = Some(abi::ERR_REVOKED);
+    let disks = abi::initial_handle(0);
+    let rights = runtime::handle_rights(disks)?;
+    let (lent_disks, disks_loan) = runtime::handle_lend(disks, rights)?;
+    let mut ok = true;
+    let mut index = 0;
+    let block = loop {
+        let (block, info) = runtime::partition_open(lent_disks, index)?;
+        if info.name() == b"selftest-files" {
+            break block;
+        }
+        runtime::handle_close(block)?;
+        index += 1;
+    };
+    let _ = ring.push_file_system_open(0, block, FILE_RIGHTS | abi::RIGHT_DUPLICATE);
+    let lent_root = only_result(ring)?.handles[0];
+    let (deeper, _loan) = runtime::handle_lend(lent_root, FILE_RIGHTS)?;
+    let mut nodes = [lent_root, deeper, 0, 0];
+    nodes[2] = open(ring, lent_root, b"numbers", abi::RIGHT_READ)?.handles[0];
+    nodes[3] = open(ring, deeper, b"programs", FILE_RIGHTS)?.handles[0];
+    let file = open(ring, nodes[3], b"child", FILE_RIGHTS)?.handles[0];
+    let _ = ring.push_file_load(0, file);
+    let image = only_result(ring)?.handles[0];
+    let (memory, _) = create_mapped(4096).ok_or(6)?;
+    let _ = ring.push_file_read(0, file, 0, memory, 0, 4096);
+    ok &= only_result(ring)?.length == 4096;
+
+    runtime::handle_close(disks_loan)?;
+    ok &= runtime::partition_open(lent_disks, 0).err() == REVOKED;
+    ok &= runtime::block_size(block).err() == REVOKED;
+    let _ = ring.push_block_read(0, block, 0, memory, 0, 512);
+    ok &= only_result(ring).err() == REVOKED;
+    for node in nodes {
+        ok &= open(ring, node, b"child", abi::RIGHT_READ).err() == REVOKED;
+        let _ = ring.push_directory_read(0, node, 0, memory, 0, 512);
+        ok &= only_result(ring).err() == REVOKED;
+    }
+    let _ = ring.push_file_read(0, file, 0, memory, 0, 512);
+    ok &= only_result(ring).err() == REVOKED;
+    // The copy is ours, and so is what was opened without a loan.
+    let program = runtime::spawn(image, &[], LARGE_EXIT_CODE)?;
+    ok &= runtime::process_wait(program)? == 5;
+    ok &= open(ring, root, b"numbers", abi::RIGHT_READ).is_ok();
     Ok(ok)
 }
 

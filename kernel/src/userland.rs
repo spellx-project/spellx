@@ -34,6 +34,9 @@ use crate::files::{self, Opened, Outcome, Work};
 use crate::transfers::{self, Action, Place, Transfer};
 use crate::{disks, stuck, tasks};
 
+mod loans;
+pub use loans::Through;
+
 const PROCESS_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const GROUP_ALLOWED_RIGHTS: u32 =
     RIGHT_READ | RIGHT_WRITE | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
@@ -195,6 +198,8 @@ fn allowed_rights(kind: ObjectKind) -> u32 {
         ObjectKind::Initramfs => INITRAMFS_ALLOWED_RIGHTS,
         ObjectKind::Disks | ObjectKind::Block => BLOCK_ALLOWED_RIGHTS,
         ObjectKind::Node => NODE_ALLOWED_RIGHTS,
+        // The handle itself has at most the rights of the original.
+        ObjectKind::Lent | ObjectKind::Loan => RIGHTS_MASK,
     }
 }
 
@@ -213,6 +218,10 @@ enum ObjectKind {
     Block,
     /// A file or a directory.
     Node,
+    /// What was lent.
+    Lent,
+    /// The right to take it back.
+    Loan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,12 +483,14 @@ struct InitramfsObject {
 
 struct BlockObject {
     range: Range,
+    through: Option<Through>,
     refs: AtomicU32,
     _charge: Charge,
 }
 
 struct NodeObject {
     opened: Opened,
+    through: Option<Through>,
     refs: AtomicU32,
     _charge: Charge,
 }
@@ -496,6 +507,8 @@ const DISKS: ObjectKey = ObjectKey {
 #[derive(Clone, Copy)]
 struct MappedMemory {
     object: ObjectKey,
+    /// The lent handle that it was mapped with.
+    lent: Option<ObjectKey>,
     va: usize,
     len: usize,
 }
@@ -545,6 +558,22 @@ impl AddressSpaceInner {
             self.charge.shrink(record);
         }
         result
+    }
+
+    /// Returns the object that was mapped at `va`. It has to stay until all CPUs have
+    /// forgotten the mapping.
+    fn unmap(&mut self, va: usize) -> Result<ObjectKey, i64> {
+        let position = self
+            .mapped_memories
+            .iter()
+            .position(|mapping| mapping.va == va)
+            .ok_or(ERR_INVALID_ARGUMENT)?;
+        let mapping = self.mapped_memories.remove(position);
+        self.charge.shrink(size_of::<MappedMemory>());
+        self.space
+            .unmap_range(mapping.va, mapping.len)
+            .map_err(|_| ERR_INVALID_ARGUMENT)?;
+        Ok(mapping.object)
     }
 }
 
@@ -610,6 +639,8 @@ struct RingPending {
     ring: ObjectKey,
     id: u64,
     operation: RingOperation,
+    /// The lent handle that it waits with.
+    lent: Option<ObjectKey>,
     /// A CPU is trying to complete it.
     busy: bool,
     /// The program has cancelled it in the meantime.
@@ -634,6 +665,14 @@ enum RingOperation {
 }
 
 impl RingPending {
+    /// Whether the loan is over that it needs to go on.
+    fn waits_in_vain(&self) -> bool {
+        !matches!(
+            self.operation,
+            RingOperation::Transfer | RingOperation::Finished(_)
+        ) && loans::is_over(self.lent)
+    }
+
     /// The object with the list that this process is in.
     fn object(&self) -> Option<ObjectKey> {
         match self.operation {
@@ -654,6 +693,8 @@ struct ProcessStateData {
     killed: bool,
     saved_frame: Option<TrapFrame>,
     pending: Option<PendingOp>,
+    /// The lent handle that `pending` waits with.
+    lent: Option<ObjectKey>,
     /// The operations by their sequence number.
     ring_pending: BTreeMap<u64, RingPending>,
     ring_sequence: u64,
@@ -827,6 +868,7 @@ impl ProcessObject {
                 killed: false,
                 saved_frame: None,
                 pending: None,
+                lent: None,
                 ring_pending: BTreeMap::new(),
                 ring_sequence: 0,
                 ring_room: 0,
@@ -1039,6 +1081,7 @@ fn object_exists(key: ObjectKey) -> bool {
         ObjectKind::Disks => true,
         ObjectKind::Block => BLOCKS.lock().contains(key.slot),
         ObjectKind::Node => NODES.lock().contains(key.slot),
+        ObjectKind::Lent | ObjectKind::Loan => loans::exists(key.slot),
     }
 }
 
@@ -1084,6 +1127,7 @@ fn add_ref(key: ObjectKey) {
                 object.refs.fetch_add(1, Ordering::AcqRel);
             }
         }
+        ObjectKind::Lent | ObjectKind::Loan => loans::add_ref(key),
         ObjectKind::Thread | ObjectKind::AddressSpace | ObjectKind::Disks => {}
     }
 }
@@ -1189,6 +1233,7 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                 }
             }
         }
+        ObjectKind::Lent | ObjectKind::Loan => loans::release(key, orphaned),
         ObjectKind::Thread | ObjectKind::AddressSpace | ObjectKind::Disks => {}
     }
 }
@@ -1237,7 +1282,23 @@ fn release_channel_ref(slot: SlabKey, orphaned: &mut Vec<ObjectKey>) {
     }
 }
 
-fn lookup_handle(process: &ProcessObject, handle: u64, right: u32) -> Result<HandleEntry, i64> {
+/// What a handle allows at this moment.
+#[derive(Clone, Copy)]
+struct Access {
+    /// The object to work with.
+    object: ObjectKey,
+    rights: u32,
+    /// What the handle itself names. This is a loan if it was lent.
+    named: ObjectKey,
+}
+
+impl Access {
+    fn lent(&self) -> Option<ObjectKey> {
+        (self.named.kind == ObjectKind::Lent).then_some(self.named)
+    }
+}
+
+fn lookup_handle(process: &ProcessObject, handle: u64, right: u32) -> Result<Access, i64> {
     let entry = {
         let handles = process.handles.lock();
         handles.table.get(handle).ok_or(ERR_BAD_HANDLE)?
@@ -1245,10 +1306,11 @@ fn lookup_handle(process: &ProcessObject, handle: u64, right: u32) -> Result<Han
     if entry.rights & right != right {
         return Err(ERR_ACCESS_DENIED);
     }
-    if !object_exists(entry.object) {
-        return Err(ERR_BAD_HANDLE);
-    }
-    Ok(entry)
+    Ok(Access {
+        object: loans::resolve(entry.object)?,
+        rights: entry.rights,
+        named: entry.object,
+    })
 }
 
 fn insert_handle_for(
@@ -1449,9 +1511,7 @@ fn move_out_handles(process: &ProcessObject, handle_ids: &[u64]) -> Result<Vec<H
         if entry.rights & RIGHT_TRANSFER != RIGHT_TRANSFER {
             return Err(ERR_ACCESS_DENIED);
         }
-        if !object_exists(entry.object) {
-            return Err(ERR_BAD_HANDLE);
-        }
+        loans::resolve(entry.object)?;
     }
     for id in handle_ids {
         let entry = handles.table.remove(*id).ok_or(ERR_BAD_HANDLE)?;
@@ -1481,11 +1541,7 @@ fn check_nesting(target: ObjectKey, channels: Vec<ObjectKey>) -> Result<(), i64>
         };
         let queue = channel.queue.lock();
         let inside = queue.iter().flat_map(|message| &message.handles);
-        left.extend(
-            inside
-                .map(|entry| entry.object)
-                .filter(|object| object.kind == ObjectKind::Channel),
-        );
+        left.extend(inside.filter_map(|entry| loans::channel_behind(entry.object)));
     }
     Ok(())
 }
@@ -1550,9 +1606,8 @@ fn channel_write_internal(
     }
     let channels = handle_ids
         .iter()
-        .filter_map(|id| lookup_handle(process, *id, 0).ok())
-        .filter(|entry| entry.object.kind == ObjectKind::Channel)
-        .map(|entry| entry.object)
+        .filter_map(|id| process.handles.lock().table.get(*id))
+        .filter_map(|entry| loans::channel_behind(entry.object))
         .collect::<Vec<_>>();
     // Two writers could otherwise close a loop together that neither of them sees.
     let _nesting = (!channels.is_empty()).then(|| CHANNEL_NESTING.lock());
@@ -1719,6 +1774,9 @@ fn try_ring_operation(process: &ProcessObject, pending: &RingPending) -> Option<
         length: result.unwrap_or(0),
         ..Completion::EMPTY
     };
+    if pending.waits_in_vain() {
+        return Some(done(Err(ERR_REVOKED)));
+    }
     match pending.operation {
         RingOperation::Read {
             channel,
@@ -1746,6 +1804,9 @@ fn try_ring_operation(process: &ProcessObject, pending: &RingPending) -> Option<
 /// happened since the last one.
 fn ring_operation_ready(pending: &RingPending) -> bool {
     sleep_wake_fence();
+    if pending.waits_in_vain() {
+        return true;
+    }
     match pending.operation {
         RingOperation::Read { channel, .. } => channel_ready(channel),
         RingOperation::Timer(alarm) => alarm.reached(),
@@ -1763,6 +1824,7 @@ fn ring_operation_ready(pending: &RingPending) -> bool {
 /// Puts the process into the list of the object that the operation waits for.
 fn wait_in_ring(process: &ProcessObject, pending: &RingPending) {
     let key = process.key();
+    loans::wait(process, pending.lent);
     let Some(object) = pending.object() else {
         return;
     };
@@ -1865,6 +1927,7 @@ fn add_ring_operation(
     ring: ObjectKey,
     id: u64,
     operation: RingOperation,
+    lent: Option<ObjectKey>,
 ) -> RingPending {
     let mut state = process.state.lock();
     state.ring_sequence += 1;
@@ -1873,6 +1936,7 @@ fn add_ring_operation(
         ring,
         id,
         operation,
+        lent,
         busy: false,
         canceled: false,
     };
@@ -1886,7 +1950,7 @@ fn add_ring_operation(
 fn post_completion(process: &ProcessObject, ring: ObjectKey, completion: Completion) {
     if !ring_push(ring, completion) {
         let finished = RingOperation::Finished(completion);
-        let added = add_ring_operation(process, ring, completion.id, finished);
+        let added = add_ring_operation(process, ring, completion.id, finished, None);
         if ring_operation_ready(&added) {
             complete_ring_operations(process, |own| own.sequence == added.sequence);
         }
@@ -1905,12 +1969,23 @@ pub fn finish_transfer(key: SlabKey, sequence: u64, result: Result<u64, i64>) {
 }
 
 /// Called when an operation on a file or a directory has ended, like `finish_transfer`.
-pub fn finish_file_operation(key: SlabKey, sequence: u64, result: Result<Outcome, i64>) {
-    finish_operation(key, sequence, |process| file_completion(process, result?));
+pub fn finish_file_operation(
+    key: SlabKey,
+    sequence: u64,
+    result: Result<Outcome, i64>,
+    through: Option<Through>,
+) {
+    finish_operation(key, sequence, |process| {
+        file_completion(process, result?, through)
+    });
 }
 
 /// Makes a handle for what was opened.
-fn file_completion(process: &ProcessObject, outcome: Outcome) -> Result<Completion, i64> {
+fn file_completion(
+    process: &ProcessObject,
+    outcome: Outcome,
+    through: Option<Through>,
+) -> Result<Completion, i64> {
     let (handle, length, kind) = match outcome {
         Outcome::Bytes(count) => {
             return Ok(Completion {
@@ -1922,6 +1997,7 @@ fn file_completion(process: &ProcessObject, outcome: Outcome) -> Result<Completi
             let (size, kind) = (opened.size(), opened.kind());
             let object = NodeObject {
                 opened,
+                through,
                 refs: AtomicU32::new(1),
                 _charge: process.charge(object_cost::<NodeObject>())?,
             };
@@ -2094,26 +2170,31 @@ fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey
         else {
             return;
         };
-        let result =
-            match channel_read_internal(process, channel, data, len, handles, handle_capacity) {
-                ReadOutcome::Complete(result) => result,
-                ReadOutcome::Error(error) => SyscallReturn::error(error),
-                ReadOutcome::Blocked => {
-                    let mut state = process.state.lock();
-                    // Another program can have ended this one in the meantime.
-                    if state.state != ProcessState::Blocked {
-                        return;
-                    }
-                    state.pending = Some(operation);
-                    drop(state);
-                    // A message that arrived while the read was claimed found
-                    // no waiter, so look again before leaving it asleep.
-                    if channel_ready(channel) {
-                        continue;
-                    }
+        let lent = process.state.lock().lent;
+        let outcome = if loans::is_over(lent) {
+            ReadOutcome::Error(ERR_REVOKED)
+        } else {
+            channel_read_internal(process, channel, data, len, handles, handle_capacity)
+        };
+        let result = match outcome {
+            ReadOutcome::Complete(result) => result,
+            ReadOutcome::Error(error) => SyscallReturn::error(error),
+            ReadOutcome::Blocked => {
+                let mut state = process.state.lock();
+                // Another program can have ended this one in the meantime.
+                if state.state != ProcessState::Blocked {
                     return;
                 }
-            };
+                state.pending = Some(operation);
+                drop(state);
+                // A message that arrived while the read was claimed found
+                // no waiter, so look again before leaving it asleep.
+                if channel_ready(channel) || loans::is_over(lent) {
+                    continue;
+                }
+                return;
+            }
+        };
         let cpu = {
             let mut state = process.state.lock();
             if state.state != ProcessState::Blocked {
@@ -2122,6 +2203,7 @@ fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey
             if let Some(frame) = state.saved_frame.as_mut() {
                 frame.set_result(result.value as usize, result.extra as usize);
             }
+            state.lent = None;
             state.state = ProcessState::Runnable;
             state.last_cpu
         };
@@ -2191,6 +2273,7 @@ fn make_runnable(state: &mut ProcessStateData, result: usize) -> usize {
         frame.set_result(result, 0);
     }
     state.pending = None;
+    state.lent = None;
     state.state = ProcessState::Runnable;
     state.last_cpu
 }
@@ -2302,6 +2385,14 @@ fn tlb_answered(sequence: u64) -> bool {
 }
 
 /// Drops the references of unmapped memory that no CPU can reach any more.
+/// Gives up memory objects that a program could reach through mappings until now.
+fn release_after_shootdown(objects: Vec<ObjectKey>) {
+    let sequence = shootdown_user_tlb();
+    let objects = objects.into_iter().map(|object| (sequence, object));
+    TLB_PENDING.lock().extend(objects);
+    release_unmapped();
+}
+
 fn release_unmapped() {
     let released: Vec<_> = {
         let mut pending = TLB_PENDING.lock();
@@ -2788,6 +2879,7 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         SYSCALL_CHANNEL_READ => syscall_channel_read(&process, frame, args),
         SYSCALL_HANDLE_DUPLICATE => syscall_handle_duplicate(&process, args),
         SYSCALL_HANDLE_CLOSE => syscall_handle_close(&process, args),
+        SYSCALL_HANDLE_LEND => loans::syscall_lend(&process, args),
         SYSCALL_HANDLE_RIGHTS => syscall_handle_rights(&process, args),
         SYSCALL_MEMORY_CREATE => syscall_memory_create(&process, args),
         SYSCALL_MEMORY_MAP => syscall_memory_map(&process, args),
@@ -2911,8 +3003,8 @@ fn syscall_channel_read(
     args: [usize; 6],
 ) -> DispatchOutcome {
     let channel_handle = args[0] as u64;
-    let channel = match lookup_handle(process, channel_handle, RIGHT_READ) {
-        Ok(entry) => entry.object,
+    let (channel, lent) = match lookup_handle(process, channel_handle, RIGHT_READ) {
+        Ok(access) => (access.object, access.lent()),
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
     if channel.kind != ObjectKind::Channel {
@@ -2930,6 +3022,7 @@ fn syscall_channel_read(
                 handles: args[3],
                 handle_capacity: args[4],
             });
+            state.lent = lent;
             state.saved_frame = Some(*frame);
             state.state = ProcessState::Blocked;
             drop(state);
@@ -2941,8 +3034,18 @@ fn syscall_channel_read(
             if channel_ready(channel) {
                 wake_channel_readers(channel);
             }
+            wait_with(process, lent);
             DispatchOutcome::Block
         }
+    }
+}
+
+/// Called by a process that has just begun to wait, for the case that it does so with a lent
+/// handle.
+fn wait_with(process: &ProcessObject, lent: Option<ObjectKey>) {
+    loans::wait(process, lent);
+    if loans::is_over(lent) {
+        loans::end_waits(process.key(), process);
     }
 }
 
@@ -2957,7 +3060,7 @@ fn syscall_handle_duplicate(process: &ProcessObject, args: [usize; 6]) -> Dispat
     if requested == 0 || requested & !allowed != 0 || requested & !entry.rights != 0 {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_ACCESS_DENIED));
     }
-    match insert_handle_for(process, entry.object, requested, true) {
+    match insert_handle_for(process, entry.named, requested, true) {
         Ok(handle) => DispatchOutcome::Return(SyscallReturn::ok(handle as i64)),
         Err(error) => DispatchOutcome::Return(SyscallReturn::error(error)),
     }
@@ -3021,6 +3124,7 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
     if entry.object.kind != ObjectKind::Memory {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
     }
+    let lent = entry.lent();
     let mapping = if entry.rights & RIGHT_READ != 0 {
         if entry.rights & RIGHT_WRITE != 0 {
             Mapping::UserReadWrite
@@ -3062,6 +3166,7 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
         }
         let record = MappedMemory {
             object: memory,
+            lent,
             va,
             len,
         };
@@ -3069,6 +3174,15 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
         va
     };
     add_ref(memory);
+    loans::map(lent);
+    if loans::is_over(lent) {
+        // Whoever ended the loan may not have seen this mapping. It may also have taken it.
+        let unmapped = space.inner.lock().unmap(va);
+        if let Ok(object) = unmapped {
+            release_after_shootdown(vec![object]);
+        }
+        return DispatchOutcome::Return(SyscallReturn::error(ERR_REVOKED));
+    }
     DispatchOutcome::Return(SyscallReturn::ok(va as i64))
 }
 
@@ -3083,39 +3197,12 @@ fn syscall_memory_unmap(process: &ProcessObject, args: [usize; 6]) -> DispatchOu
     let Some(space) = get_space(space_key.slot) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
     };
-    let record = {
-        let inner = space.inner.lock();
-        match inner
-            .mapped_memories
-            .iter()
-            .find(|mapping| mapping.va == address)
-            .copied()
-        {
-            Some(record) => record,
-            None => return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
-        }
+    let unmapped = space.inner.lock().unmap(address);
+    let object = match unmapped {
+        Ok(object) => object,
+        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
-    {
-        let mut inner = space.inner.lock();
-        if let Err(error) = inner.space.unmap_range(record.va, record.len) {
-            let code = match error {
-                framework::user::UserError::PageTable(_) => ERR_INVALID_ARGUMENT,
-                _ => ERR_INVALID_ARGUMENT,
-            };
-            return DispatchOutcome::Return(SyscallReturn::error(code));
-        }
-        if let Some(position) = inner
-            .mapped_memories
-            .iter()
-            .position(|mapping| mapping.va == record.va)
-        {
-            inner.mapped_memories.remove(position);
-            inner.charge.shrink(size_of::<MappedMemory>());
-        }
-    }
-    let sequence = shootdown_user_tlb();
-    TLB_PENDING.lock().push((sequence, record.object));
-    release_unmapped();
+    release_after_shootdown(vec![object]);
     DispatchOutcome::Return(SyscallReturn::ok(0))
 }
 
@@ -3213,6 +3300,7 @@ fn open_partition(
     }
     let object = BlockObject {
         range: partition.range,
+        through: Through::new(entry.named),
         refs: AtomicU32::new(1),
         _charge: process.charge(object_cost::<BlockObject>())?,
     };
@@ -3260,17 +3348,17 @@ fn syscall_event_create(process: &ProcessObject) -> DispatchOutcome {
 
 /// A handle for a process can carry WAIT too, and its slot can be that of an event of somebody
 /// else.
-fn lookup_event(process: &ProcessObject, handle: u64, right: u32) -> Result<ObjectKey, i64> {
-    let object = lookup_handle(process, handle, right)?.object;
-    (object.kind == ObjectKind::Event)
-        .then_some(object)
+fn lookup_event(process: &ProcessObject, handle: u64, right: u32) -> Result<Access, i64> {
+    let access = lookup_handle(process, handle, right)?;
+    (access.object.kind == ObjectKind::Event)
+        .then_some(access)
         .ok_or(ERR_BAD_HANDLE)
 }
 
 fn syscall_event_signal(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
     let handle = args[0] as u64;
     let event = match lookup_event(process, handle, RIGHT_SIGNAL) {
-        Ok(event) => event,
+        Ok(access) => access.object,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
     let Some(event_object) = get_event(event.slot) else {
@@ -3287,8 +3375,8 @@ fn syscall_event_wait(
     args: [usize; 6],
 ) -> DispatchOutcome {
     let handle = args[0] as u64;
-    let event = match lookup_event(process, handle, RIGHT_WAIT) {
-        Ok(event) => event,
+    let (event, lent) = match lookup_event(process, handle, RIGHT_WAIT) {
+        Ok(access) => (access.object, access.lent()),
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
     let Some(event_object) = get_event(event.slot) else {
@@ -3299,6 +3387,7 @@ fn syscall_event_wait(
     }
     let mut state = process.state.lock();
     state.pending = Some(PendingOp::EventWait { event });
+    state.lent = lent;
     state.saved_frame = Some(*frame);
     state.state = ProcessState::Blocked;
     drop(state);
@@ -3306,6 +3395,7 @@ fn syscall_event_wait(
     if event_object.signaled.load(Ordering::Acquire) > 0 {
         wake_event_waiters(event);
     }
+    wait_with(process, lent);
     DispatchOutcome::Block
 }
 
@@ -3409,6 +3499,7 @@ fn submit_ring_operation(
     submission: &Submission,
 ) {
     let mut transfer = None;
+    let mut lent = None;
     let mut file_action = None;
     let operation = match submission.opcode {
         RING_OP_CHANNEL_WRITE => {
@@ -3440,12 +3531,15 @@ fn submit_ring_operation(
             }
         }
         RING_OP_FILE_SYSTEM_OPEN..=RING_OP_DIRECTORY_READ => {
-            prepare_file_action(process, submission).map(|action| {
-                file_action = Some(action);
+            prepare_file_action(process, submission).map(|(action, through)| {
+                file_action = Some((action, through));
                 RingOperation::Transfer
             })
         }
-        _ => ring_operation(process, submission),
+        _ => ring_operation(process, submission).map(|(operation, through)| {
+            lent = through;
+            operation
+        }),
     };
     let operation = operation.and_then(|operation| {
         process.state.lock().reserve_ring_operation()?;
@@ -3462,7 +3556,7 @@ fn submit_ring_operation(
             return post_completion(process, ring, completion);
         }
     };
-    let pending = add_ring_operation(process, ring, submission.id, operation);
+    let pending = add_ring_operation(process, ring, submission.id, operation, lent);
     if let RingOperation::Timer(alarm) = operation {
         alarms::set(alarm, key);
     }
@@ -3475,11 +3569,12 @@ fn submit_ring_operation(
         });
         return;
     }
-    if let Some(action) = file_action {
+    if let Some((action, through)) = file_action {
         files::add(Work {
             action,
             process: key,
             operation: pending.sequence,
+            through,
         });
         return;
     }
@@ -3555,11 +3650,17 @@ fn find_node(process: &ProcessObject, handle: u64, right: u32) -> Result<(Opened
     Ok((node.opened.clone(), entry.rights))
 }
 
-/// Checks everything that can be known before the disk is read.
+/// Checks everything that can be known before the disk is read. What gets opened depends on
+/// the same loan as the handle that was used for it.
 fn prepare_file_action(
     process: &ProcessObject,
     submission: &Submission,
-) -> Result<files::Action, i64> {
+) -> Result<(files::Action, Option<Through>), i64> {
+    let named = lookup_handle(process, submission.channel, 0)?.named;
+    Ok((file_action(process, submission)?, Through::new(named)))
+}
+
+fn file_action(process: &ProcessObject, submission: &Submission) -> Result<files::Action, i64> {
     let handle = submission.channel;
     // A new handle can do at most what the one can that it comes from.
     let new_rights = |own: u32| {
@@ -3655,14 +3756,20 @@ fn prepare_file_action(
 }
 
 /// Checks the arguments of an operation that may have to wait.
-fn ring_operation(process: &ProcessObject, submission: &Submission) -> Result<RingOperation, i64> {
-    let object = |right, kind| {
-        let entry = lookup_handle(process, submission.channel, right)?;
-        (entry.object.kind == kind)
-            .then_some(entry.object)
+/// Returns the lent handle that it waits with too.
+fn ring_operation(
+    process: &ProcessObject,
+    submission: &Submission,
+) -> Result<(RingOperation, Option<ObjectKey>), i64> {
+    let mut lent = None;
+    let mut object = |right, kind| {
+        let access = lookup_handle(process, submission.channel, right)?;
+        lent = access.lent();
+        (access.object.kind == kind)
+            .then_some(access.object)
             .ok_or(ERR_BAD_HANDLE)
     };
-    Ok(match submission.opcode {
+    let operation = match submission.opcode {
         RING_OP_CHANNEL_READ => RingOperation::Read {
             channel: object(RIGHT_READ, ObjectKind::Channel)?,
             pointer: usize::try_from(submission.buffer).unwrap_or(usize::MAX),
@@ -3680,7 +3787,8 @@ fn ring_operation(process: &ProcessObject, submission: &Submission) -> Result<Ri
             RingOperation::Exit(target)
         }
         _ => return Err(ERR_UNSUPPORTED),
-    })
+    };
+    Ok((operation, lent))
 }
 
 fn ring_write(process: &ProcessObject, submission: &Submission) -> Result<usize, i64> {
@@ -3742,6 +3850,7 @@ fn syscall_kill(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
                 kill_group(group);
             }
         }
+        ObjectKind::Loan => loans::kill(target.slot),
         _ => return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE)),
     }
     DispatchOutcome::Return(SyscallReturn::ok(0))
@@ -3812,8 +3921,8 @@ fn syscall_process_wait(
     args: [usize; 6],
 ) -> DispatchOutcome {
     let handle = args[0] as u64;
-    let target = match lookup_handle(process, handle, RIGHT_WAIT) {
-        Ok(entry) => entry.object,
+    let (target, lent) = match lookup_handle(process, handle, RIGHT_WAIT) {
+        Ok(access) => (access.object, access.lent()),
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
     if target.kind != ObjectKind::Process {
@@ -3833,6 +3942,7 @@ fn syscall_process_wait(
     }
     let mut state = process.state.lock();
     state.pending = Some(PendingOp::ProcessWait { target });
+    state.lent = lent;
     state.saved_frame = Some(*frame);
     state.state = ProcessState::Blocked;
     drop(state);
@@ -3844,6 +3954,7 @@ fn syscall_process_wait(
     if let Some(exit_code) = exit_code {
         wake_process_waiters(target.slot, exit_code);
     }
+    wait_with(process, lent);
     DispatchOutcome::Block
 }
 
@@ -4294,10 +4405,13 @@ impl crate::ipc::display::DisplayServer for KernelDisplayServer<'_> {
         let Some(entry) = self.handles.get(buffer.index as usize) else {
             return Err(crate::ipc::display::Error::BadHandle);
         };
-        if entry.object.kind != ObjectKind::Memory || entry.rights & RIGHT_READ == 0 {
+        let Ok(memory) = loans::resolve(entry.object) else {
+            return Err(crate::ipc::display::Error::BadHandle);
+        };
+        if memory.kind != ObjectKind::Memory || entry.rights & RIGHT_READ == 0 {
             return Err(crate::ipc::display::Error::AccessDenied);
         }
-        let Some(memory) = get_memory(entry.object.slot) else {
+        let Some(memory) = get_memory(memory.slot) else {
             return Err(crate::ipc::display::Error::BadHandle);
         };
         let backing = memory.backing.lock();
@@ -4407,7 +4521,10 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
             return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
         }
         match lookup_handle(process, *id, RIGHT_TRANSFER) {
-            Ok(entry) => initial_entries.push(entry),
+            Ok(access) => initial_entries.push(HandleEntry {
+                object: access.named,
+                rights: access.rights,
+            }),
             Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
         }
     }
@@ -4423,7 +4540,7 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
         }
         let _ = handles.table.remove(image_handle);
     }
-    release_ref(image_entry.object);
+    release_ref(image_entry.named);
     let joined = group.map_or(Ok(()), |group| group.add(child.slot));
     let process_handle = match joined
         .and_then(|()| insert_handle_for(process, child, PROCESS_DEFAULT_RIGHTS, true))
@@ -4833,6 +4950,7 @@ pub fn warm_up() {
                 .insert(Arc::new(EventObject::new(Charge::none())))
         })
         .collect::<Vec<_>>();
+    loans::warm_up(OTHER_OBJECTS);
     let initramfs_keys = (0..4)
         .filter_map(|_| {
             INITRAMFS.lock().insert(Arc::new(InitramfsObject {
@@ -4848,6 +4966,7 @@ pub fn warm_up() {
         .filter_map(|_| {
             let (_, partition) = disks::partition(0)?;
             BLOCKS.lock().insert(Arc::new(BlockObject {
+                through: None,
                 range: partition.range,
                 refs: AtomicU32::new(1),
                 _charge: Charge::none(),
@@ -5762,6 +5881,12 @@ pub fn run_shares_scenario(child_image: &'static [u8]) -> (i64, bool) {
     result
 }
 
+/// A program that lends handles of every kind and takes them back.
+#[cfg(feature = "selftest")]
+pub fn run_lending_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 66)
+}
+
 /// A program that has as many handles and waiting operations as it can.
 #[cfg(feature = "selftest")]
 pub fn run_collector_scenario(child_image: &'static [u8]) -> (i64, bool) {
@@ -5790,6 +5915,7 @@ fn run_with_image(child_image: &'static [u8], argument: u64) -> (i64, bool) {
             GROUPS.lock().len(),
             CHANNELS.lock().len(),
             EVENTS.lock().len(),
+            loans::count(),
         )
     };
     let before = count();

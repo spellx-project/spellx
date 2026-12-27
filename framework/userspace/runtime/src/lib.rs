@@ -154,6 +154,21 @@ pub fn handle_duplicate(handle: u64, rights: u32) -> Result<u64, i64> {
     result(first)
 }
 
+/// Makes a handle that can be taken back. Returns it and the loan. [`kill`] ends the loan, and so
+/// does closing the last handle for it.
+pub fn handle_lend(handle: u64, rights: u32) -> Result<(u64, u64), i64> {
+    let (first, second) = syscall_raw(
+        abi::SYSCALL_HANDLE_LEND,
+        handle,
+        u64::from(rights),
+        0,
+        0,
+        0,
+        0,
+    );
+    Ok((result(first)?, second))
+}
+
 pub fn handle_close(handle: u64) -> Result<(), i64> {
     let (first, _) = syscall_raw(abi::SYSCALL_HANDLE_CLOSE, handle, 0, 0, 0, 0, 0);
     result(first).map(|_| ())

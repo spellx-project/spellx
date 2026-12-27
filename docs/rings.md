@@ -144,6 +144,11 @@ With an `ImageRoot`, the kernel checks everything that it reads against a hash t
 dm-verity. A single changed bit then ends with `ERR_DEVICE`. The root has to come from somewhere that
 is trusted, not from the same disk.
 
+### Lent handles
+
+An operation that waits with a handle that was [lent](programs.md#lending) ends with `ERR_REVOKED` when the
+loan is over. One that a disk already works on ends as usual.
+
 ## When the ring is full
 
 A ring for 8 operations holds 8 that the kernel has not taken yet, and 8 results that the program has

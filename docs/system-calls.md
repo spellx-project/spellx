@@ -42,9 +42,15 @@ For handles of the wrong type, `memory_map`, `ring_enter`, `process_wait`, `init
 | 4 | `handle_duplicate` (`handle`, `rights`) | DUPLICATE | the new handle |
 | 5 | `handle_close` (`handle`) | | 0 |
 | 6 | `handle_rights` (`handle`) | | the rights as a number |
+| 27 | `handle_lend` (`handle`, `rights`) | DUPLICATE | the lent handle and the loan |
 
 `handle_duplicate` fails with `ERR_ACCESS_DENIED` if `rights` is 0 or contains one that the original
-does not have.
+does not have. So does `handle_lend`.
+
+`handle_lend` makes a second handle that can be [taken back](programs.md#lending). Ending the loan with
+`kill`, or closing the last handle for it, makes the lent one fail with `ERR_REVOKED`. This is the case for
+every call that uses it, except `handle_close`. A loan can be lent on, eight deep, and after that the call
+fails with `ERR_NO_SPACE`.
 
 ## Channels
 
@@ -123,7 +129,7 @@ much room the program has. The received handles are new ones, and their numbers 
 - `exit` keeps only the low 8 bits of `code`.
 - `process_wait` sleeps until the process has ended. A process cannot wait for itself:
   `ERR_INVALID_ARGUMENT`.
-- `kill` ends a process, or every process in a group and in the groups inside it. It does not wait
+- `kill` ends a process, a loan, or every process in a group and in the groups inside it. It does not wait
   for the end, but none of them runs its own code again. Ending something that has already ended
   succeeds.
 - `yield` lets another program run first.
@@ -223,6 +229,7 @@ fails with `ERR_INVALID_ARGUMENT` if the memory object is too small or does not 
 | -11 | `ERR_CANCELED` | the operation or the group has been ended |
 | -12 | `ERR_DEVICE` | the disk has failed, or something on it is damaged |
 | -13 | `ERR_NOT_DIRECTORY` | a name in the middle of a path is no directory |
+| -14 | `ERR_REVOKED` | the handle was lent, and the loan is over |
 | 0 | `EXIT_NORMAL` | the program ended by itself |
 | 253 | `EXIT_KILLED` | another program ended it |
 | 254 | `EXIT_FAULT` | it did something that the CPU refused |

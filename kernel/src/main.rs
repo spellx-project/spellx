@@ -841,6 +841,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: lent handles code={lending_code} pass={lending}\n"
     ));
+    let (threads_code, threads) = userland::run_threads_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: threads code={threads_code} pass={threads}\n"
+    ));
     let (random_code, random) = userland::run_random_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: random numbers code={random_code} pass={random}\n"
@@ -1029,6 +1033,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && nested
         && lending
         && random
+        && threads
         && limited
         && tables
         && shared

@@ -5,6 +5,8 @@
 #![no_std]
 #![no_main]
 
+mod threads;
+
 use runtime::abi;
 
 runtime::entry!(main);
@@ -53,6 +55,7 @@ fn main(arg: u64) -> ! {
         BORROW_CHANNEL..=BORROW_AND_LEND => run_borrower(arg),
         72 => run_random_user(),
         RANDOM_SENDER => run_random_sender(),
+        threads::ALL..=threads::LAST => threads::run(arg),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -1734,40 +1737,26 @@ fn random_argument(random: &mut Random, handles: &[u64; 8], address: u64) -> u64
     }
 }
 
-fn run_abuse() -> ! {
-    let mut random = Random(0x5350_454c_4c58);
-    let (a, b) = match runtime::channel_create() {
-        Ok(pair) => pair,
-        Err(_) => runtime::exit(1),
-    };
-    // The rings leave reads behind that wait for a message, so they get a channel of
-    // their own.
-    let Ok((ring_a, ring_b)) = runtime::channel_create() else {
-        runtime::exit(1);
-    };
-    if !abuse_rings(&mut random, ring_b) {
-        runtime::exit(2);
-    }
-    let _ = runtime::handle_close(ring_a);
-    let _ = runtime::handle_close(ring_b);
-    let Ok(memory) = runtime::memory_create(4096) else {
-        runtime::exit(3);
-    };
-    let Ok(address) = runtime::memory_map(memory) else {
-        runtime::exit(4);
-    };
-    let mut handles = [memory; 8];
-    let mut round = 0u32;
-    while round < 6_000 {
-        // Exit is left out, and so are the calls that wait: read and the two waits.
-        let number = match random.below(32) {
+/// Calls the kernel `rounds` times with random numbers and arguments. The two channels belong
+/// together, and the page at `address` is there for everything that the kernel writes.
+fn call_at_random(
+    random: &mut Random,
+    [a, b]: [u64; 2],
+    handles: &mut [u64; 8],
+    address: u64,
+    rounds: u32,
+) {
+    for _ in 0..rounds {
+        // The calls that end or start something are left out, and so are those that wait: read
+        // and the two waits.
+        let number = match random.below(33) {
             0 | 3 | 11 | 14 => 1,
-            value if value < 28 => value,
+            value if value <= abi::SYSCALL_RANDOM_FILL => value,
             _ => random.next(),
         };
         let mut args = [0u64; 6];
         for slot in &mut args {
-            *slot = random_argument(&mut random, &handles, address);
+            *slot = random_argument(random, handles, address);
         }
         if number == 9 {
             args[1] = 0;
@@ -1799,8 +1788,33 @@ fn run_abuse() -> ! {
                 let _ = runtime::syscall_raw(3, b, address, 256, 0, 0, 0);
             }
         }
-        round += 1;
     }
+}
+
+fn run_abuse() -> ! {
+    let mut random = Random(0x5350_454c_4c58);
+    let (a, b) = match runtime::channel_create() {
+        Ok(pair) => pair,
+        Err(_) => runtime::exit(1),
+    };
+    // The rings leave reads behind that wait for a message, so they get a channel of
+    // their own.
+    let Ok((ring_a, ring_b)) = runtime::channel_create() else {
+        runtime::exit(1);
+    };
+    if !abuse_rings(&mut random, ring_b) {
+        runtime::exit(2);
+    }
+    let _ = runtime::handle_close(ring_a);
+    let _ = runtime::handle_close(ring_b);
+    let Ok(memory) = runtime::memory_create(4096) else {
+        runtime::exit(3);
+    };
+    let Ok(address) = runtime::memory_map(memory) else {
+        runtime::exit(4);
+    };
+    let mut handles = [memory; 8];
+    call_at_random(&mut random, [a, b], &mut handles, address, 6_000);
     runtime::exit(0)
 }
 
@@ -3055,6 +3069,8 @@ fn use_everything(failures: &mut i64) -> Result<bool, i64> {
         let _ = ring.push_file_read(0, file, 0, target, 0, 128 * 1024);
         only_result(&mut ring)
     })?;
+    let thread = twice(failures, threads::start_one)?;
+    thread.wait()?;
     let program = twice(failures, || runtime::spawn(image, &[], LARGE_EXIT_CODE))?;
     ok &= runtime::process_wait(program)? == 5;
     Ok(ok)

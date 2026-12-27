@@ -6198,6 +6198,12 @@ pub fn run_lending_scenario(child_image: &'static [u8]) -> (i64, bool) {
     run_with_image(child_image, 66)
 }
 
+/// Programs with several threads.
+#[cfg(feature = "selftest")]
+pub fn run_threads_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 100)
+}
+
 /// Programs that ask for random numbers at the same time.
 #[cfg(feature = "selftest")]
 pub fn run_random_scenario(child_image: &'static [u8]) -> (i64, bool) {

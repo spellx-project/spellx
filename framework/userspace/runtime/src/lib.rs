@@ -288,6 +288,96 @@ pub fn clock_read() -> u64 {
     syscall_raw(abi::SYSCALL_CLOCK_READ, 0, 0, 0, 0, 0, 0).0 as u64
 }
 
+/// Starts another thread in this program and returns a handle for it. It begins at `entry` with
+/// `argument`, and `stack_top` is the end of memory that nothing else uses. See `thread_pointer`
+/// for the last one.
+///
+/// # Safety
+///
+/// The stack is large enough and stays mapped until the thread has ended.
+pub unsafe fn thread_create(
+    entry: extern "C" fn(u64) -> !,
+    stack_top: u64,
+    argument: u64,
+    thread_pointer: u64,
+) -> Result<u64, i64> {
+    let (first, _) = syscall_raw(
+        abi::SYSCALL_THREAD_CREATE,
+        entry as usize as u64,
+        stack_top,
+        argument,
+        thread_pointer,
+        0,
+        0,
+    );
+    result(first)
+}
+
+/// Ends this thread. With the last one, the program ends too.
+pub fn thread_exit(code: i64) -> ! {
+    let _ = syscall_raw(abi::SYSCALL_THREAD_EXIT, code as u64, 0, 0, 0, 0, 0);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// What the thread was started with, for data of its own. It is 0 in the first one.
+pub fn thread_pointer() -> u64 {
+    let value: u64;
+    // SAFETY: reads a register that belongs to the program.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) value, options(nomem, nostack));
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!("mv {}, tp", out(reg) value, options(nomem, nostack));
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+        {
+            value = 0;
+        }
+    }
+    value
+}
+
+/// A thread with a stack that belongs to it.
+pub struct Thread {
+    handle: u64,
+    stack: u64,
+}
+
+impl Thread {
+    /// Starts a thread with a stack of this size. Its thread pointer is `argument` too.
+    pub fn start(
+        entry: extern "C" fn(u64) -> !,
+        argument: u64,
+        stack_size: usize,
+    ) -> Result<Self, i64> {
+        let memory = memory_create(stack_size)?;
+        let mapped = memory_map(memory);
+        // The mapping keeps the memory.
+        handle_close(memory)?;
+        let stack = mapped?;
+        let top = stack + stack_size.next_multiple_of(4096) as u64;
+        // SAFETY: only `wait` unmaps the stack, after the end of the thread.
+        let handle = unsafe { thread_create(entry, top, argument, argument) }
+            .inspect_err(|_| {
+                let _ = memory_unmap(stack);
+            })?;
+        Ok(Self { handle, stack })
+    }
+
+    pub fn handle(&self) -> u64 {
+        self.handle
+    }
+
+    /// Waits until the thread has ended and returns its exit code.
+    pub fn wait(self) -> Result<i64, i64> {
+        let code = process_wait(self.handle)?;
+        handle_close(self.handle)?;
+        memory_unmap(self.stack)?;
+        Ok(code)
+    }
+}
+
 /// Fills the buffer with random bytes that nobody can predict.
 pub fn random_fill(buffer: &mut [u8]) -> Result<(), i64> {
     for chunk in buffer.chunks_mut(abi::MAX_RANDOM_BYTES) {

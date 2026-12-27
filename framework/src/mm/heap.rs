@@ -23,7 +23,6 @@ use core::alloc::GlobalAlloc;
 
 use crate::cpu::{self, MAX_CPUS};
 use crate::faults;
-#[cfg(target_os = "none")]
 use crate::mm::frame;
 use crate::mm::frame::{FrameAllocator, FRAME_SIZE, KERNEL_RESERVE};
 use crate::spin::SpinLock;
@@ -191,8 +190,13 @@ impl<'a> Heap<'a> {
 
     fn allocate_frames(&self, count: usize) -> Option<NonNull<u8>> {
         if count >= LARGE {
-            let short = self.allocator.stats().free < count.checked_add(KERNEL_RESERVE)?;
-            if short || faults::strikes() {
+            let wanted = count.checked_add(KERNEL_RESERVE)?;
+            let enough = if core::ptr::eq(self.allocator, &frame::GLOBAL) {
+                frame::make_free(wanted)
+            } else {
+                self.allocator.stats().free >= wanted
+            };
+            if !enough || faults::strikes() {
                 return None;
             }
         }

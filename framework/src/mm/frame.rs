@@ -6,6 +6,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::boot::MemoryRegion;
+use crate::boot_value::BootValue;
 use crate::faults;
 use crate::spin::SpinLock;
 
@@ -589,6 +590,36 @@ impl<'a> SharedBytes<'a> {
 /// dry, so a program that asks for everything must be refused before that.
 pub const KERNEL_RESERVE: usize = 1024;
 
+/// Gives back at least so many frames if it can, and returns how many it were.
+type ReclaimHook = fn(usize) -> usize;
+
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
+static RECLAIM_HOOK: BootValue<ReclaimHook> = BootValue::new();
+
+/// Sets the function that gives back memory which only makes things faster. It is called
+/// wherever somebody allocates memory for a program, so it may only take locks that nobody
+/// holds while doing that.
+pub fn set_reclaim_hook(hook: ReclaimHook) {
+    RECLAIM_HOOK.set(hook);
+}
+
+fn reclaim(frames: usize) -> usize {
+    RECLAIM_HOOK.get().map_or(0, |hook| hook(frames))
+}
+
+/// Whether so many frames are free, if need be after others have given some back.
+pub fn make_free(frames: usize) -> bool {
+    loop {
+        let free = GLOBAL.stats().free;
+        if free >= frames {
+            return true;
+        }
+        if reclaim(frames - free) == 0 {
+            return false;
+        }
+    }
+}
+
 /// A contiguous run of frames for the memory of programs, owned by a safe
 /// wrapper. The frames are returned to the global allocator on drop. Allocation
 /// fails while it would leave less than `KERNEL_RESERVE` for the kernel.
@@ -599,15 +630,22 @@ pub struct FrameSpan {
 
 impl FrameSpan {
     pub fn allocate(pages: usize) -> Option<Self> {
-        let short = GLOBAL.stats().free < pages.checked_add(KERNEL_RESERVE)?;
-        if pages == 0 || short || faults::strikes() {
+        let enough = make_free(pages.checked_add(KERNEL_RESERVE)?);
+        if pages == 0 || !enough || faults::strikes() {
             return None;
         }
-        let range = GLOBAL.allocate_contiguous(pages)?;
-        Some(Self {
-            base: range.leak(),
-            pages,
-        })
+        loop {
+            if let Some(range) = GLOBAL.allocate_contiguous(pages) {
+                return Some(Self {
+                    base: range.leak(),
+                    pages,
+                });
+            }
+            // There are enough frames, but not in a row.
+            if reclaim(pages) == 0 {
+                return None;
+            }
+        }
     }
 
     pub fn base(&self) -> usize {

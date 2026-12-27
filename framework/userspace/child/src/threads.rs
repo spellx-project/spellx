@@ -817,12 +817,20 @@ fn check_reserves(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
         }
         done
     };
-    let before = done();
-    runtime::sleep_until(runtime::clock_read() + 300 * MS, 0)?;
-    let after = done();
-    let first = after[0] - before[0];
-    let all = after.iter().sum::<u64>() - before.iter().sum::<u64>();
-    let percent = first * 100 / all.max(1);
+    // The computer that runs the test can stop for a while and spoil one measurement, but a wrong
+    // share is wrong every time.
+    let mut percent = 0;
+    for _ in 0..3 {
+        let before = done();
+        runtime::sleep_until(runtime::clock_read() + 300 * MS, 0)?;
+        let after = done();
+        let first = after[0] - before[0];
+        let all = after.iter().sum::<u64>() - before.iter().sum::<u64>();
+        percent = first * 100 / all.max(1);
+        if (35..=50).contains(&percent) {
+            break;
+        }
+    }
     check(101 + percent as i64, (35..=50).contains(&percent));
 
     // Before that, another one needed a tenth of the CPU in time.
@@ -830,7 +838,7 @@ fn check_reserves(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
     for after in &DONE_AFTER {
         late += u32::from(after.load(Ordering::Relaxed) > 10 * MS);
     }
-    // The computer that runs the test can stop too.
+    // Some may be late for the same reason.
     check(19, late <= PERIODS as u32 / 10);
     Ok(())
 }

@@ -37,6 +37,7 @@ use crate::transfers::{self, Action, Place, Transfer};
 use crate::{disks, stuck, tasks};
 
 mod addresses;
+mod cpus;
 mod lending;
 mod loans;
 mod reserving;
@@ -58,6 +59,7 @@ const INITRAMFS_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_DUPLICATE | RIGHT_TRANS
 /// With EXECUTE, programs may be started from the file system on a partition.
 const BLOCK_ALLOWED_RIGHTS: u32 =
     RIGHT_READ | RIGHT_WRITE | RIGHT_EXECUTE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+const CPUS_ALLOWED_RIGHTS: u32 = RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const NODE_ALLOWED_RIGHTS: u32 = RIGHT_READ | RIGHT_EXECUTE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 pub const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INITRAMFS_PATH: usize = 64;
@@ -81,9 +83,16 @@ impl CpuSet {
         self.0.checked_shr(id as u32).unwrap_or(0) & 1 != 0
     }
 
+    /// Those that programs may use and that are on right now.
+    #[cfg(feature = "selftest")]
     fn online() -> Self {
         let online = policy::online_cpus();
         Self(online.into_iter().fold(0, |set, id| set | 1 << id))
+    }
+
+    /// Also those that are off.
+    fn existing() -> Self {
+        Self((0..cpu::count().min(MAX_CPUS)).fold(0, |set, id| set | 1 << id))
     }
 }
 
@@ -100,10 +109,14 @@ mod policy {
     pub const PROMOTE_AFTER_FULL_SLICES: u32 = 2;
     pub const MIGRATION_LOAD_PENALTY: usize = 1;
 
+    fn is_usable(id: usize) -> bool {
+        id < cpu::count() && cpu::is_online(id) && cpus::is_chosen(id)
+    }
+
     pub fn online_cpus() -> Vec<usize> {
         let mut online = Vec::new();
         for id in 0..cpu::count().min(MAX_CPUS) {
-            if cpu::is_online(id) {
+            if is_usable(id) {
                 online.push(id);
             }
         }
@@ -137,12 +150,13 @@ mod policy {
 
     fn candidates(allowed: CpuSet) -> Candidates {
         core::array::from_fn(|id| {
-            let usable = id < cpu::count() && cpu::is_online(id) && allowed.contains(id);
+            let usable = is_usable(id) && allowed.contains(id);
             usable.then(|| candidate(id))
         })
     }
 
-    /// A place for a program that is new or has to leave its CPU.
+    /// A place for a program that is new or has to leave its CPU. If all that it allows are off,
+    /// it is the first one, which never is.
     pub fn choose(demand: u32, allowed: CpuSet) -> usize {
         let turn = super::PLACE_CURSOR.fetch_add(1, Ordering::Relaxed);
         let chosen = placement::choose(&candidates(allowed), demand, turn);
@@ -152,7 +166,8 @@ mod policy {
     /// Whether `current` is as good as it gets for a program that has it for itself.
     pub fn is_best(current: usize, demand: u32, allowed: CpuSet) -> bool {
         let fits = |id| placement::fits(demand, cpu::capacity(id));
-        let mut others = (0..cpu::count().min(MAX_CPUS)).filter(|id| allowed.contains(*id));
+        let mut others =
+            (0..cpu::count().min(MAX_CPUS)).filter(|id| allowed.contains(*id) && is_usable(*id));
         fits(current) && others.all(|id| !fits(id) || cpu::cost(id) >= cpu::cost(current))
     }
 
@@ -181,6 +196,7 @@ fn allowed_rights(kind: ObjectKind) -> u32 {
         ObjectKind::Initramfs => INITRAMFS_ALLOWED_RIGHTS,
         ObjectKind::Disks | ObjectKind::Block => BLOCK_ALLOWED_RIGHTS,
         ObjectKind::Node => NODE_ALLOWED_RIGHTS,
+        ObjectKind::Cpus => CPUS_ALLOWED_RIGHTS,
         // The handle itself has at most the rights of the original.
         ObjectKind::Lent | ObjectKind::Loan => RIGHTS_MASK,
     }
@@ -198,6 +214,8 @@ enum ObjectKind {
     Initramfs,
     /// The partitions of all disks.
     Disks,
+    /// Which CPUs are in use.
+    Cpus,
     Block,
     /// A file or a directory.
     Node,
@@ -490,6 +508,12 @@ const DISKS: ObjectKey = ObjectKey {
         index: 0,
         generation: 0,
     },
+};
+
+/// So is there of this one.
+const ALL_CPUS: ObjectKey = ObjectKey {
+    kind: ObjectKind::Cpus,
+    ..DISKS
 };
 
 #[derive(Clone, Copy)]
@@ -970,6 +994,14 @@ impl ThreadStateData {
         }
     }
 
+    /// Where it goes if it cannot stay on its CPU: to its reserved time, or to any other.
+    fn new_place(&self) -> usize {
+        let reserved = self.reservation.as_ref().map(|it| it.cpu);
+        // Only when a CPU could not be switched on, its time has gone with it.
+        let reserved = reserved.filter(|cpu| cpus::is_chosen(*cpu));
+        reserved.unwrap_or_else(|| policy::choose(self.needs(), self.cpus))
+    }
+
     fn waits_for(&self, object: ObjectKey) -> bool {
         self.state == ThreadState::Blocked
             && self.pending.and_then(|pending| pending.object()) == Some(object)
@@ -1253,7 +1285,7 @@ fn object_exists(key: ObjectKey) -> bool {
         ObjectKind::Channel => CHANNELS.lock().contains(key.slot),
         ObjectKind::Event => EVENTS.lock().contains(key.slot),
         ObjectKind::Initramfs => INITRAMFS.lock().contains(key.slot),
-        ObjectKind::Disks => true,
+        ObjectKind::Disks | ObjectKind::Cpus => true,
         ObjectKind::Block => BLOCKS.lock().contains(key.slot),
         ObjectKind::Node => NODES.lock().contains(key.slot),
         ObjectKind::Lent | ObjectKind::Loan => loans::exists(key.slot),
@@ -1308,7 +1340,7 @@ fn add_ref(key: ObjectKey) {
             }
         }
         ObjectKind::Lent | ObjectKind::Loan => loans::add_ref(key),
-        ObjectKind::AddressSpace | ObjectKind::Disks => {}
+        ObjectKind::AddressSpace | ObjectKind::Disks | ObjectKind::Cpus => {}
     }
 }
 
@@ -1438,7 +1470,7 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
             }
         }
         ObjectKind::Lent | ObjectKind::Loan => loans::release(key, orphaned),
-        ObjectKind::AddressSpace | ObjectKind::Disks => {}
+        ObjectKind::AddressSpace | ObjectKind::Disks | ObjectKind::Cpus => {}
     }
 }
 
@@ -2640,7 +2672,10 @@ fn shootdown_user_tlb() -> u64 {
     if let Some(slot) = TLB_SHOOTDOWN_ACK.get(current) {
         slot.store(sequence, Ordering::Release);
     }
-    let online = policy::online_cpus();
+    // One that comes later has no translations yet, and one that goes loses them.
+    let online: Vec<_> = (0..cpu::count().min(MAX_CPUS))
+        .filter(|id| cpu::is_online(*id))
+        .collect();
     for id in &online {
         if *id != current {
             let _ = framework::ipi::send(*id);
@@ -2656,8 +2691,8 @@ fn shootdown_user_tlb() -> u64 {
     let acknowledged = || {
         online
             .iter()
-            .filter_map(|id| TLB_SHOOTDOWN_ACK.get(*id))
-            .filter(|slot| slot.load(Ordering::Acquire) == sequence)
+            .filter_map(|id| Some((*id, TLB_SHOOTDOWN_ACK.get(*id)?)))
+            .filter(|(id, slot)| slot.load(Ordering::Acquire) == sequence || !cpu::is_online(*id))
             .count()
     };
     let mut acked = acknowledged();
@@ -2674,10 +2709,11 @@ fn shootdown_user_tlb() -> u64 {
 /// Reports whether every CPU has flushed since the given shootdown. An answer to
 /// a later request also covers the earlier ones.
 fn tlb_answered(sequence: u64) -> bool {
-    policy::online_cpus()
+    TLB_SHOOTDOWN_ACK
         .iter()
-        .filter_map(|id| TLB_SHOOTDOWN_ACK.get(*id))
-        .all(|slot| slot.load(Ordering::Acquire) >= sequence)
+        .enumerate()
+        .filter(|(id, _)| cpu::is_online(*id))
+        .all(|(_, slot)| slot.load(Ordering::Acquire) >= sequence)
 }
 
 /// Gives up memory objects that a program could reach through mappings until now.
@@ -2957,23 +2993,42 @@ fn current_thread(cpu: usize) -> Option<Arc<ThreadObject>> {
     cpu_scheduler(cpu).and_then(|scheduler| scheduler.current.lock().clone())
 }
 
-fn enqueue_on_cpu(cpu: usize, thread: &ThreadObject) {
+/// Puts a thread into the queue of `cpu`, or of another one if that is about to be switched off.
+fn enqueue_on_cpu(mut cpu: usize, thread: &ThreadObject) {
+    while !try_enqueue(cpu, thread) {
+        cpu = thread.state.lock().new_place();
+    }
+}
+
+/// Fails if nobody would look at the queue any more.
+fn try_enqueue(cpu: usize, thread: &ThreadObject) -> bool {
     let Some(index) = cpu_scheduler(cpu) else {
-        return;
+        return true;
     };
     {
         let mut state = thread.state.lock();
         if state.state != ThreadState::Runnable {
             state.queued_on = None;
-            return;
+            return true;
         }
         if state.queued_on == Some(cpu) {
-            return;
+            return true;
+        }
+        let mut queue = index.queue.lock();
+        // A CPU that goes looks at its queue after it has left its last program. Until then the
+        // program has to stay, because the CPU still uses its page tables.
+        let uses_it = || {
+            let current = index.current.lock();
+            current
+                .as_ref()
+                .is_some_and(|current| core::ptr::eq(&**current, thread))
+        };
+        if !cpus::is_chosen(cpu) && cpu != cpu::current_id() && !uses_it() {
+            return false;
         }
         state.queued_on = Some(cpu);
         state.last_cpu = cpu;
         let key = thread.key();
-        let mut queue = index.queue.lock();
         if !queue.contains(key) {
             queue.push(cpu, key, thread.process.share(), &mut state.clock);
         }
@@ -2982,6 +3037,7 @@ fn enqueue_on_cpu(cpu: usize, thread: &ThreadObject) {
     if index.idle.load(Ordering::Acquire) {
         let _ = framework::ipi::send(cpu);
     }
+    true
 }
 
 /// Continues a thread that has waited, on the CPU where it ran last. If others already wait
@@ -3011,6 +3067,9 @@ fn enqueue_woken(last: usize, thread: &ThreadObject) {
         } else {
             last
         }
+    } else if !cpus.contains(last) && left() {
+        // One that it wants may be back.
+        policy::choose(needs, cpus)
     } else if !stays_on_its_cpu() && (others_wait && left() || too_good()) {
         policy::improve(last, needs, others_wait, cpus)
     } else {
@@ -3115,7 +3174,11 @@ fn user_trap_handler(frame: &mut TrapFrame, event: UserEvent) -> UserAction {
 fn continue_or_leave(cpu: usize, frame: &TrapFrame) -> UserAction {
     let slice_over =
         cpu_scheduler(cpu).is_some_and(|scheduler| scheduler.preempt.swap(false, Ordering::AcqRel));
-    if slice_over || gives_way(cpu) || framework::task::ready(cpu, Priority::Urgent) {
+    if slice_over
+        || gives_way(cpu)
+        || framework::task::ready(cpu, Priority::Urgent)
+        || !cpus::is_chosen(cpu)
+    {
         reschedule_current(cpu, frame, slice_over);
         UserAction::Leave
     } else {
@@ -3146,10 +3209,9 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         state.state = ThreadState::Runnable;
         state.last_cpu = cpu;
         state.queued_on = None;
-        if let Some(reservation) = &state.reservation {
-            reservation.cpu
-        } else if !state.cpus.contains(cpu) {
-            policy::choose(state.needs(), state.cpus)
+        let has_to_leave = !state.cpus.contains(cpu) || !cpus::is_chosen(cpu);
+        if state.reservation.is_some() || has_to_leave {
+            state.new_place()
         } else if full_slice && !stays_on_its_cpu() {
             state.full_slices = state.full_slices.saturating_add(1);
             if state.full_slices >= policy::PROMOTE_AFTER_FULL_SLICES {
@@ -3315,6 +3377,9 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         SYSCALL_THREAD_CPUS => DispatchOutcome::Return(
             set_cpus(cpu, &thread, args).unwrap_or_else(SyscallReturn::error),
         ),
+        SYSCALL_CPUS_USE => {
+            DispatchOutcome::Return(use_cpus(process, args).unwrap_or_else(SyscallReturn::error))
+        }
         SYSCALL_CPU_INFO => {
             DispatchOutcome::Return(cpu_info(args).unwrap_or_else(SyscallReturn::error))
         }
@@ -4418,8 +4483,7 @@ fn create_thread(creator: &ThreadObject, args: [usize; 6]) -> Result<u64, i64> {
 /// Chooses the CPUs for the calling thread. Returns what was allowed before, and all CPUs.
 fn set_cpus(cpu: usize, thread: &ThreadObject, args: [usize; 6]) -> Result<SyscallReturn, i64> {
     let cpus = CpuSet(args[0] as u32);
-    let online = CpuSet::online();
-    if cpus.0 & online.0 == 0 {
+    if cpus.0 & CpuSet::existing().0 == 0 {
         return Err(ERR_INVALID_ARGUMENT);
     }
     reserving::move_to(cpu, thread, cpus)?;
@@ -4428,7 +4492,16 @@ fn set_cpus(cpu: usize, thread: &ThreadObject, args: [usize; 6]) -> Result<Sysca
         leave_soon(cpu);
     }
     let former = i64::from(former.0);
-    Ok(SyscallReturn::pair(former, u64::from(online.0)))
+    Ok(SyscallReturn::pair(former, u64::from(cpus::in_use().0)))
+}
+
+fn use_cpus(process: &ProcessObject, args: [usize; 6]) -> Result<SyscallReturn, i64> {
+    let entry = lookup_handle(process, args[0] as u64, RIGHT_WRITE)?;
+    if entry.object.kind != ObjectKind::Cpus {
+        return Err(ERR_BAD_HANDLE);
+    }
+    let (former, now) = cpus::choose(CpuSet(args[1] as u32))?;
+    Ok(SyscallReturn::pair(i64::from(former.0), u64::from(now.0)))
 }
 
 /// Has the running program choose a CPU again before it goes on.
@@ -4440,7 +4513,7 @@ fn leave_soon(cpu: usize) {
 
 fn cpu_info(args: [usize; 6]) -> Result<SyscallReturn, i64> {
     let [id, ..] = args;
-    if id >= cpu::count() || !cpu::is_online(id) {
+    if id >= cpu::count() {
         return Err(ERR_NOT_FOUND);
     }
     let capacity = i64::from(cpu::capacity(id));
@@ -5218,6 +5291,11 @@ fn run_normal_tasks(cpu: usize, scheduler: &CpuScheduler) -> bool {
     true
 }
 
+/// Whether programs may use a CPU, or whether it is about to be switched off.
+pub fn is_wanted(cpu: usize) -> bool {
+    cpus::is_chosen(cpu)
+}
+
 /// Whether the work of this CPU should give way to an urgent task or to the next in line.
 pub fn must_reschedule(cpu: usize) -> bool {
     framework::task::ready(cpu, Priority::Urgent) || slice_expired(cpu) || gives_way(cpu)
@@ -5286,7 +5364,7 @@ fn run_thread(cpu: usize, thread: &Arc<ThreadObject>) {
         finish_thread(thread);
         return;
     };
-    if must_reschedule(cpu) {
+    if must_reschedule(cpu) || !cpus::is_chosen(cpu) {
         leave();
         enqueue_on_cpu(cpu, thread);
         return;
@@ -5390,6 +5468,12 @@ pub fn run_until(limit: Duration, done: impl Fn() -> bool) -> bool {
 fn run_on(cpu: usize) -> ! {
     loop {
         let epoch = wake_epoch();
+        if !cpus::is_chosen(cpu) {
+            if let Some(scheduler) = cpu_scheduler(cpu) {
+                cpus::leave(cpu, scheduler);
+                continue;
+            }
+        }
         if run_next(cpu) {
             continue;
         }
@@ -5425,8 +5509,12 @@ fn run_on(cpu: usize) -> ! {
     }
 }
 
+/// Runs every time that a CPU other than the first one is switched on.
 pub fn secondary_loop(cpu: usize) -> ! {
-    start_tasks();
+    if !tasks::has_threads(cpu) {
+        start_tasks();
+    }
+    cpus::arrived(cpu);
     run_on(cpu)
 }
 
@@ -5445,6 +5533,9 @@ pub fn start_tasks() {
     let cpu = cpu::current_id();
     if framework::task::spawn(cpu, Priority::Urgent, alarms::serve()).is_err() {
         framework::error!("tasks", "programs have no timers on cpu {cpu}");
+    }
+    if cpu == cpu::boot() && framework::task::spawn(cpu, Priority::Normal, cpus::serve()).is_err() {
+        framework::error!("tasks", "a CPU that is switched off stays off");
     }
     // Nothing is lost without them but the report about a CPU that is stuck.
     let _ = framework::task::spawn(cpu, Priority::Urgent, stuck::answer(cpu));
@@ -5671,6 +5762,7 @@ fn start_init_image(
         create_server_channel(&process, ChannelEndpointObject::display_server())?;
         create_input_channel(&process)?;
         insert_handle_for(&process, DISKS, BLOCK_ALLOWED_RIGHTS, false)?;
+        insert_handle_for(&process, ALL_CPUS, CPUS_ALLOWED_RIGHTS, false)?;
         if crate::terminal::is_listening() {
             create_terminal_channel(&process)?;
         }
@@ -6518,12 +6610,42 @@ static HAD_BOUND: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "selftest")]
 fn note_cpu(cpu: usize, thread: &ThreadObject) {
     let cpus = { thread.state.lock().cpus };
-    if !cpus.contains(cpu) {
+    if !cpus.contains(cpu) && cpus.0 & CpuSet::online().0 != 0 {
         ON_WRONG_CPU.fetch_add(1, Ordering::Relaxed);
     }
     if cpus == CpuSet(1 << cpu) {
         HAD_BOUND.fetch_or(cpus.0, Ordering::Relaxed);
     }
+}
+
+/// Programs with threads, disks and files while CPUs come and go.
+#[cfg(feature = "selftest")]
+pub fn run_switching_scenario(
+    child_image: &'static [u8],
+    root: Option<Root>,
+) -> cpus::selftest::Report {
+    let work = || {
+        run_threads_scenario(child_image).1
+            && run_random_scenario(child_image).1
+            && run_disk_scenario(child_image)
+            && root.is_none_or(|root| run_file_scenario(child_image, root))
+    };
+    // The interrupts of all disks have to arrive there.
+    cpus::selftest::run(work, || run_disk_scenario(child_image))
+}
+
+/// A program that switches CPUs off and on.
+#[cfg(feature = "selftest")]
+pub fn run_cpu_choice_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    let cpus = HandleEntry {
+        object: ALL_CPUS,
+        rights: CPUS_ALLOWED_RIGHTS,
+    };
+    let (code, pass) = run_with_handles(child_image, 112, &[cpus]);
+    let back = run_until(Duration::from_secs(5), || {
+        cpus::selftest::is_carried_out(CpuSet::existing())
+    });
+    (code, pass && back)
 }
 
 /// Threads that choose their CPUs. Nobody may ever run anywhere else.
@@ -6576,6 +6698,16 @@ pub fn run_crowds_scenario(child_image: &'static [u8]) -> (i64, bool) {
 /// afterwards as before. Returns the exit code too.
 #[cfg(feature = "selftest")]
 fn run_with_image(child_image: &'static [u8], argument: u64) -> (i64, bool) {
+    run_with_handles(child_image, argument, &[])
+}
+
+/// The program gets these handles after the one for its own image.
+#[cfg(feature = "selftest")]
+fn run_with_handles(
+    child_image: &'static [u8],
+    argument: u64,
+    more: &[HandleEntry],
+) -> (i64, bool) {
     let count = || {
         (
             PROCESSES.lock().len(),
@@ -6597,7 +6729,10 @@ fn run_with_image(child_image: &'static [u8], argument: u64) -> (i64, bool) {
         object: ObjectKey::new(ObjectKind::Memory, image),
         rights: MEMORY_ALLOWED_RIGHTS,
     };
-    let Ok(key) = spawn_kernel_process(child_image, vec![entry], argument, true) else {
+    let handles = core::iter::once(entry)
+        .chain(more.iter().copied())
+        .collect();
+    let Ok(key) = spawn_kernel_process(child_image, handles, argument, true) else {
         return (-1, false);
     };
     let _ = wait_for_process_key(cpu::current_id(), key);

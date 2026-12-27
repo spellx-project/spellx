@@ -881,6 +881,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: chosen cpus code={bound_code} pass={bound}\n"
     ));
+    let (choice_code, choice) = userland::run_cpu_choice_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: cpus in use code={choice_code} pass={choice}\n"
+    ));
     let (random_code, random) = userland::run_random_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: random numbers code={random_code} pass={random}\n"
@@ -1074,6 +1078,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && priorities
         && reserving
         && bound
+        && choice
         && limited
         && tables
         && shared
@@ -1492,6 +1497,13 @@ fn kmain(context: framework::BootContext) -> ! {
                         let journals = userland::run_journal_scenario(user_images::CHILD_IMAGE);
                         print_args(format_args!("selftest: journals pass={journals}\n"));
                         passed &= journals;
+                        let report =
+                            userland::run_switching_scenario(user_images::CHILD_IMAGE, root);
+                        print_args(format_args!(
+                            "selftest: switched cpus off={} on={} slowest_us={} failed={} one={} pass={}\n",
+                            report.off, report.on, report.slowest_us, report.failed, report.one, report.pass
+                        ));
+                        passed &= report.pass;
                         let follow = disks::interrupts_follow_the_work();
                         print_args(format_args!(
                             "selftest: interrupts of disks pass={follow}\n"

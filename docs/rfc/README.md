@@ -31,6 +31,7 @@ in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md)
 | [0019](0019-lending-a-priority.md) | Whoever waits for a lock lends its priority to the owner | in use |
 | [0020](0020-reserved-time.md) | A thread reserves time of a CPU in every period | in use |
 | [0021](0021-choosing-cpus.md) | Threads choose their CPUs, and interrupts follow the work | in use |
+| [0022](0022-switching-cpus-off.md) | A program chooses which CPUs are on | in use, not tried on a device |
 
 ## Writing one
 

@@ -208,7 +208,7 @@ Tasks run in kernel threads. Every CPU has two, with up to 64 tasks each:
 | normal | everything else | after a time slice, or for an urgent task |
 
 An interrupt that wakes an urgent task takes the CPU from a program or from the normal thread. The
-normal thread and programs take turns. A task stays on the CPU where it was started.
+normal thread and programs take turns. A task stays on the CPU where it was started, as long as that is on.
 
 Waking a task sets a bit and may interrupt another CPU. It needs no memory and no lock, so interrupt
 handlers can do it.
@@ -290,6 +290,11 @@ than a second, the caller goes on and the memory waits alone.
 
 **New programs.** Before code becomes executable, the data cache is written back and the instruction
 caches are cleared. On RISC-V, each CPU runs `fence.i` before it enters a program.
+
+**Switching CPUs off.** A program can say which CPUs are in use (`kernel/src/userland/cpus.rs`, RFC 0022). One that
+is not wanted any more gives its threads to others, finishes the task that it is in the middle of, and asks
+the firmware to switch it off. Until it is back, the first CPU serves its tasks and gets the interrupts of its devices.
+On its return, it finds its queues and stacks as it has left them. The first CPU always stays on.
 
 ### Locks
 

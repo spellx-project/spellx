@@ -71,6 +71,7 @@ scripts/run-qemu-terminal.sh aarch64
 | `help` | lists the commands |
 | `echo <text>` | prints the text |
 | `uptime` | the time since the start of the machine |
+| `cpus`, `cpus off <n>`, `cpus on <n>` | lists the CPUs, switches one off or on |
 | `disks` | lists the partitions |
 | `use <partition>` | takes the files from this partition, by its number or name |
 | `ls [folder]`, `cat <file>` | lists a folder, prints a file |

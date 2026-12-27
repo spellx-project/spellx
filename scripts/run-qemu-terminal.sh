@@ -118,6 +118,17 @@ type_keys 'uptime\r'
 expect " min "
 expect "> "
 
+# CPUs.
+type_keys 'cpus off 2\rcpus off 0\rcpus\r'
+expect $'cpus off 0\nthe first one stays on\n> '
+expect $'1: on, '
+expect $'2: off, '
+expect "> "
+type_keys 'cpus on 2\rcpus on 7\rcpus\r'
+expect $'cpus on 7\nnot found\n> '
+expect $'2: on, '
+expect "> "
+
 # Files.
 type_keys 'ls\r'
 expect $'ls\nnot found\n> '

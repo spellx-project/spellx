@@ -24,6 +24,7 @@ struct Handles {
     display: u64,
     input: u64,
     disks: u64,
+    cpus: u64,
     terminal: u64,
 }
 
@@ -31,7 +32,7 @@ struct Handles {
 struct Service {
     name: &'static [u8],
     /// What it gets, with the rights for that.
-    handles: [(u64, u32); 4],
+    handles: [(u64, u32); 5],
     argument: u64,
     process: Option<u64>,
     restarts: u32,
@@ -40,7 +41,7 @@ struct Service {
 impl Service {
     fn start(&mut self, initramfs: u64) -> Result<u64, i64> {
         let image = runtime::initramfs_open(initramfs, self.name)?;
-        let mut handles = [0; 4];
+        let mut handles = [0; 5];
         let mut count = 0;
         for (handle, rights) in self.handles.iter().filter(|(_, rights)| *rights != 0) {
             match runtime::handle_duplicate(*handle, *rights) {
@@ -106,6 +107,7 @@ fn supervise(handles: &Handles, test_crash: bool) -> ! {
             (handles.display, abi::RIGHT_READ | abi::RIGHT_WRITE | PASS_ON),
             (handles.input, abi::RIGHT_READ | PASS_ON),
             (0, 0),
+            (0, 0),
         ],
         argument: u64::from(test_crash),
         process: None,
@@ -118,6 +120,7 @@ fn supervise(handles: &Handles, test_crash: bool) -> ! {
             (handles.terminal, abi::RIGHT_READ | abi::RIGHT_WRITE | PASS_ON),
             (handles.initramfs, abi::RIGHT_READ | PASS_ON),
             (handles.disks, abi::RIGHT_READ | abi::RIGHT_EXECUTE | PASS_ON),
+            (handles.cpus, abi::RIGHT_WRITE | PASS_ON),
         ],
         argument: 0,
         process: None,
@@ -262,8 +265,9 @@ fn main(arg: u64) -> ! {
         display: abi::initial_handle(2),
         input: abi::initial_handle(3),
         disks: abi::initial_handle(4),
+        cpus: abi::initial_handle(5),
         // Only with a serial port.
-        terminal: abi::initial_handle(5),
+        terminal: abi::initial_handle(6),
     };
     let _ = runtime::log_line(handles.log, b"init: started\n");
     match arg {

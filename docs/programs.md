@@ -68,6 +68,7 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 | Memory | memory that programs can share | `memory_create`, `initramfs_open` | READ, WRITE, DUPLICATE, TRANSFER, MAP, EXECUTE |
 | Initramfs | the files that the bootloader has loaded | the kernel, for `init` | READ, DUPLICATE, TRANSFER |
 | Disks | all partitions | the kernel, for `init` | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE |
+| Cpus | which CPUs are on | the kernel, for `init` | WRITE, DUPLICATE, TRANSFER |
 | Block | one partition | `partition_open` | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE |
 | Loan | the way to take back a lent handle | `handle_lend` | DUPLICATE, TRANSFER, KILL |
 | Node | a file or a directory | a [ring](rings.md#files-and-directories) | READ, DUPLICATE, TRANSFER, EXECUTE |
@@ -152,6 +153,10 @@ with KILL has allowed it with `group_limit`. See [RFC 0020](rfc/0020-reserved-ti
 The kernel chooses the CPU for a thread. If the program knows better, it limits the choice with `thread_cpus`, and
 `cpu_info` tells how fast each CPU is. See [RFC 0021](rfc/0021-choosing-cpus.md).
 
+A program with the handle for all CPUs switches some of them off and on again with `cpus_use`, for example to save
+power. Threads do not notice, except that they get less time: one whose CPUs are all off runs on the first CPU
+until one of them is back. See [RFC 0022](rfc/0022-switching-cpus-off.md).
+
 ### Partitions
 
 A handle for all disks opens single partitions with `partition_open`. A service that keeps files
@@ -220,7 +225,8 @@ The kernel starts `/init` from the initramfs and gives it these handles:
 | 2 | display | READ, WRITE, DUPLICATE, TRANSFER | the messages of `idl/display.idl` |
 | 3 | keys | READ, DUPLICATE, TRANSFER | the messages of `idl/input.idl` |
 | 4 | all disks | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE | `partition_open` |
-| 5 | terminal, only with a serial port | READ, WRITE, DUPLICATE, TRANSFER | the bytes from and to the serial port |
+| 5 | all CPUs | WRITE, DUPLICATE, TRANSFER | `cpus_use` |
+| 6 | terminal, only with a serial port | READ, WRITE, DUPLICATE, TRANSFER | the bytes from and to the serial port |
 
 The log, the display, the keys and the terminal are channels with the kernel at the other end. The log takes no
 handles. It holds up to 8 KiB that the kernel has not printed yet, and after that a write fails with

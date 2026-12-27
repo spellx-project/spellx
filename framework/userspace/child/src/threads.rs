@@ -33,7 +33,9 @@ const WANTS_RESERVE: u64 = 109;
 const CHOOSES_CPUS: u64 = 110;
 /// Computes much at first and little later.
 const CALMS_DOWN: u64 = 111;
-pub const LAST: u64 = CALMS_DOWN;
+/// Switches CPUs off while its threads use them.
+const SWITCHES_CPUS: u64 = 112;
+pub const LAST: u64 = SWITCHES_CPUS;
 
 const STACK: usize = 16 * 1024;
 const THREADS: usize = 8;
@@ -66,8 +68,9 @@ pub fn run(which: u64) -> ! {
         TAKES_TURNS => takes_turns(),
         PRIORITIES => priorities(),
         RESERVES => reserves(),
-        CHOOSES_CPUS => chooses_cpus(),
+        CHOOSES_CPUS => run_checks(check_cpus),
         CALMS_DOWN => calms_down(),
+        SWITCHES_CPUS => run_checks(check_switching),
         WANTS_RESERVE => {
             let got = runtime::thread_reserve(2 * MS, 10 * MS);
             runtime::exit(match got {
@@ -856,21 +859,22 @@ extern "C" fn plays_sound(_: u64) -> ! {
     runtime::thread_exit(0)
 }
 
-fn chooses_cpus() -> ! {
+/// Ends with the number of the first check that has failed, or with 0.
+fn run_checks(checks: impl FnOnce(&mut dyn FnMut(i64, bool)) -> Result<(), i64>) -> ! {
     let mut failed = 0;
     let mut check = |number: i64, pass: bool| {
         if !pass && failed == 0 {
             failed = number;
         }
     };
-    if check_cpus(&mut check).is_err() {
+    if checks(&mut check).is_err() {
         check(100, false);
     }
     runtime::exit(failed)
 }
 
 /// The kernel checks where the threads run.
-fn check_cpus(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+fn check_cpus(check: &mut dyn FnMut(i64, bool)) -> Result<(), i64> {
     let (former, online) = runtime::thread_cpus(abi::ALL_CPUS)?;
     check(1, former == abi::ALL_CPUS && online & 1 != 0);
     check(2, runtime::thread_cpus(0) == Err(abi::ERR_INVALID_ARGUMENT));
@@ -976,4 +980,72 @@ fn calms_down() -> ! {
         compute(MS / 10);
     }
     runtime::exit(0)
+}
+
+/// The second handle is the one for the CPUs.
+fn check_switching(check: &mut dyn FnMut(i64, bool)) -> Result<(), i64> {
+    let cpus = abi::initial_handle(1);
+    let (_, all) = runtime::thread_cpus(abi::ALL_CPUS)?;
+    check(1, runtime::cpus_use(cpus, abi::ALL_CPUS) == Ok((all, all)));
+    let weak = runtime::handle_duplicate(cpus, abi::RIGHT_DUPLICATE)?;
+    check(2, runtime::cpus_use(weak, 0) == Err(abi::ERR_ACCESS_DENIED));
+    let (channel, _other_end) = runtime::channel_create()?;
+    check(3, runtime::cpus_use(channel, 0) == Err(abi::ERR_BAD_HANDLE));
+
+    // One stays, whatever anybody says.
+    let (former, first) = runtime::cpus_use(cpus, 0)?;
+    check(4, former == all && first.count_ones() == 1 && first & all != 0);
+    check(5, runtime::thread_cpus(abi::ALL_CPUS) == Ok((abi::ALL_CPUS, first)));
+    // Threads that want the others run there meanwhile, and all of them are still known.
+    for thread in start_all(stays_on_one_of_eight)? {
+        check(6, thread.wait() == Ok(0));
+    }
+    let known = (0..32).filter(|cpu| runtime::cpu_info(*cpu).is_ok()).count();
+    check(7, known == all.count_ones() as usize);
+    check(8, runtime::cpus_use(cpus, abi::ALL_CPUS) == Ok((first, all)));
+
+    let others = all & !first;
+    if others != 0 {
+        // Reserved time moves to a CPU that stays. Without room there, nothing changes.
+        let other = 1 << others.trailing_zeros();
+        runtime::thread_cpus(other)?;
+        runtime::thread_reserve(4 * MS, 10 * MS)?;
+        check(9, runtime::cpus_use(cpus, 0) == Err(abi::ERR_NO_SPACE));
+        check(10, runtime::thread_cpus(abi::ALL_CPUS) == Ok((other, all)));
+        check(11, runtime::cpus_use(cpus, 0) == Ok((all, first)));
+        // It takes most of what can be reserved there.
+        check(12, Thread::start(finds_no_time, 0, STACK)?.wait() == Ok(0));
+        runtime::thread_reserve(0, 0)?;
+        runtime::cpus_use(cpus, abi::ALL_CPUS)?;
+    }
+
+    // Under threads that jump around, sleep, and wake each other.
+    COUNTER.store(0, Ordering::Relaxed);
+    let threads = start_all(jumps)?;
+    let mut random = Random(0x4f46_46);
+    while COUNTER.load(Ordering::Relaxed) < THREADS as u64 {
+        runtime::cpus_use(cpus, random.below(256))?;
+        runtime::sleep_until(runtime::clock_read() + random.below(3 * MS), 0)?;
+    }
+    for thread in threads {
+        check(13, thread.wait() == Ok(0));
+    }
+    runtime::cpus_use(cpus, abi::ALL_CPUS)?;
+    Ok(())
+}
+
+extern "C" fn stays_on_one_of_eight(number: u64) -> ! {
+    let bound = runtime::thread_cpus(1 << number);
+    let until = runtime::clock_read() + 2 * MS;
+    while runtime::clock_read() < until {
+        core::hint::spin_loop();
+    }
+    // The number of CPUs can be smaller than that of the threads.
+    let good = matches!(bound, Ok(_) | Err(abi::ERR_INVALID_ARGUMENT));
+    runtime::thread_exit(i64::from(!good))
+}
+
+extern "C" fn finds_no_time(_: u64) -> ! {
+    let refused = runtime::thread_reserve(2 * MS, 10 * MS) == Err(abi::ERR_NO_SPACE);
+    runtime::thread_exit(i64::from(!refused))
 }

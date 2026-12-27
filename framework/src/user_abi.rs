@@ -41,6 +41,7 @@ pub const SYSCALL_THREAD_PRIORITY: u64 = 33;
 pub const SYSCALL_THREAD_RESERVE: u64 = 34;
 pub const SYSCALL_THREAD_CPUS: u64 = 35;
 pub const SYSCALL_CPU_INFO: u64 = 36;
+pub const SYSCALL_CPUS_USE: u64 = 37;
 
 /// What `group_limit` and `group_usage` speak of: bytes of memory, programs that run, and the
 /// time that threads have reserved, in thousandths of a CPU. Only `group_usage` knows the time

@@ -17,6 +17,7 @@ runtime::entry!(main);
 const HELP: &[u8] = b"help               this list
 echo <text>        print the text
 uptime             time since the start of the machine
+cpus [on|off <n>]  list the CPUs, or switch one on or off
 disks              list the partitions
 use <partition>    take the files from a partition, by its number or name
 ls [folder]        list the files in a folder
@@ -95,6 +96,7 @@ struct Prompt {
     terminal: Terminal,
     log: u64,
     initramfs: u64,
+    cpus: u64,
     input: Input,
     disk: Disk,
 }
@@ -123,12 +125,48 @@ impl Prompt {
                     self.terminal.show(unit);
                 }
             }
+            b"cpus" => self.cpus(rest)?,
             b"disks" => self.disk.list_partitions(self.terminal)?,
             b"use" => self.disk.choose(rest)?,
             b"ls" => self.disk.list(self.terminal, rest)?,
             b"cat" => self.disk.print(self.terminal, rest)?,
             b"run" => self.run(rest)?,
             _ => self.terminal.show(b"unknown, try help\n"),
+        }
+        Ok(())
+    }
+
+    fn cpus(&mut self, order: &[u8]) -> Result<(), i64> {
+        let terminal = self.terminal;
+        let (_, in_use) = runtime::thread_cpus(abi::ALL_CPUS)?;
+        if order.is_empty() {
+            for cpu in 0..32 {
+                let Ok((speed, cluster)) = runtime::cpu_info(cpu) else {
+                    break;
+                };
+                terminal.show_number(cpu);
+                terminal.show(if in_use >> cpu & 1 != 0 { b": on, " } else { b": off, " });
+                terminal.show(b"speed ");
+                terminal.show_number(speed);
+                terminal.show(b", cluster ");
+                terminal.show_number(cluster);
+                terminal.show(b"\n");
+            }
+            return Ok(());
+        }
+        let (on, number) = match (order.strip_prefix(b"on "), order.strip_prefix(b"off ")) {
+            (Some(number), _) => (true, number),
+            (_, Some(number)) => (false, number),
+            _ => return Err(abi::ERR_INVALID_ARGUMENT),
+        };
+        let number = core::str::from_utf8(number.trim_ascii()).ok();
+        let cpu = number.and_then(|number| number.parse::<u64>().ok());
+        let cpu = cpu.ok_or(abi::ERR_INVALID_ARGUMENT)?;
+        runtime::cpu_info(cpu)?;
+        let set = if on { in_use | 1 << cpu } else { in_use & !(1 << cpu) };
+        let (_, now) = runtime::cpus_use(self.cpus, set)?;
+        if now != set {
+            terminal.show(b"the first one stays on\n");
         }
         Ok(())
     }
@@ -279,6 +317,7 @@ fn main(_argument: u64) -> ! {
         terminal,
         log,
         initramfs: abi::initial_handle(2),
+        cpus: abi::initial_handle(4),
         input: Input::new(),
         disk,
     };

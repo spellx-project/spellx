@@ -77,15 +77,24 @@ extern "C" fn run_normal(_: usize) -> ! {
 fn run_tasks(priority: Priority) -> ! {
     framework::arch::enable_interrupts();
     loop {
-        task::run_ready(priority);
+        // A CPU that nobody wants has to get out between two tasks.
+        while task::run_ready(priority) && crate::userland::is_wanted(cpu::current_id()) {}
         thread::give_way();
     }
 }
 
 /// Whether a thread of this CPU has something to do.
 pub fn runnable(cpu: usize, priority: Priority) -> bool {
-    task::ready(cpu, priority)
-        || worker(cpu, priority).is_some_and(|worker| worker.interrupted.load(Ordering::Relaxed))
+    task::ready(cpu, priority) || interrupted(cpu, priority)
+}
+
+/// Whether a thread of this CPU was interrupted in the middle of a task.
+pub fn interrupted(cpu: usize, priority: Priority) -> bool {
+    worker(cpu, priority).is_some_and(|worker| worker.interrupted.load(Ordering::Relaxed))
+}
+
+pub fn has_threads(cpu: usize) -> bool {
+    worker(cpu, Priority::Urgent).is_some_and(|worker| worker.thread.lock().is_some())
 }
 
 /// Whether the normal thread of a CPU runs right now.

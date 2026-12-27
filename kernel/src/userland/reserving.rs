@@ -18,16 +18,16 @@ impl Reservation {
     /// Fails if the group must not have so much, or if every CPU has promised too much already.
     fn new(process: &ProcessObject, cpu: usize, cpus: CpuSet, parts: usize) -> Option<Self> {
         let charge = charge_group(process.group.as_deref(), Resource::ReservedTime, parts)?;
-        let mut others: Vec<_> = policy::online_cpus()
-            .into_iter()
-            .filter(|id| *id != cpu && !stays_on_its_cpu())
+        let in_use = cpus::in_use();
+        let mut others: Vec<_> = (0..cpu::count())
+            .filter(|id| *id != cpu && in_use.contains(*id) && !stays_on_its_cpu())
             .filter_map(|id| Some((cpu_scheduler(id)?.reserved.load(Ordering::Relaxed), id)))
             .collect();
         others.sort_unstable();
         // It stays where it is if there is room.
         let cpu = core::iter::once(cpu)
             .chain(others.into_iter().map(|(_, id)| id))
-            .filter(|id| cpus.contains(*id))
+            .filter(|id| cpus.contains(*id) && cpus::is_chosen(*id))
             .find(|id| take(*id, parts))?;
         Some(Self {
             cpu,
@@ -59,6 +59,7 @@ impl Drop for Reservation {
 pub fn reserve(cpu: usize, thread: &ThreadObject, args: [usize; 6]) -> Result<(), i64> {
     let [budget, period, ..] = args;
     let process = &*thread.process;
+    let guard = cpus::CHANGE.lock();
     let (reserve, reservation) = if (budget, period) == (0, 0) {
         (None, None)
     } else {
@@ -75,6 +76,7 @@ pub fn reserve(cpu: usize, thread: &ThreadObject, args: [usize; 6]) -> Result<()
         state.clock.reserve = reserve;
         core::mem::replace(&mut state.reservation, reservation)
     };
+    drop(guard);
     drop(former);
     process.has_priorities.store(true, Ordering::Release);
     lending::settle(process);
@@ -86,6 +88,28 @@ pub fn reserve(cpu: usize, thread: &ThreadObject, args: [usize; 6]) -> Result<()
 
 /// Finds another place for the reserved time of a thread if its CPU is not in `cpus`.
 pub fn move_to(cpu: usize, thread: &ThreadObject, cpus: CpuSet) -> Result<(), i64> {
+    let _guard = cpus::CHANGE.lock();
+    move_within(cpu, thread, cpus)
+}
+
+/// Finds places on these CPUs for all reserved time. The caller holds `cpus::CHANGE`.
+pub fn keep_to(chosen: CpuSet) -> Result<(), i64> {
+    let mut result = Ok(());
+    let threads = THREADS.lock().keys();
+    for thread in threads.into_iter().filter_map(get_thread) {
+        let (home, cpus) = {
+            let state = thread.state.lock();
+            (state.reservation.as_ref().map(|it| it.cpu), state.cpus)
+        };
+        if let Some(home) = home {
+            let moved = move_within(home, &thread, CpuSet(cpus.0 & chosen.0));
+            result = result.and(moved);
+        }
+    }
+    result
+}
+
+fn move_within(cpu: usize, thread: &ThreadObject, cpus: CpuSet) -> Result<(), i64> {
     let parts = {
         let state = thread.state.lock();
         let reservation = state.reservation.as_ref();

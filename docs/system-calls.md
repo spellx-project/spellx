@@ -125,8 +125,9 @@ much room the program has. The received handles are new ones, and their numbers 
 | 30 | `thread_exit` (`code`) | | never returns |
 | 33 | `thread_priority` (`priority`) | | what it was before |
 | 34 | `thread_reserve` (`budget`, `period`) | | 0 |
-| 35 | `thread_cpus` (`cpus`) | | what was allowed before, all CPUs |
+| 35 | `thread_cpus` (`cpus`) | | what was allowed before, the CPUs in use |
 | 36 | `cpu_info` (`cpu`) | | how fast it is, its cluster |
+| 37 | `cpus_use` (`cpus`, `set`) | WRITE | the CPUs in use before, and now |
 
 - `spawn` starts the program in the memory object `image`. The listed handles need TRANSFER and move
   into the new program, in this order. The handle for the image is closed. If the call fails because
@@ -149,6 +150,9 @@ much room the program has. The received handles are new ones, and their numbers 
   them exists, and with `ERR_NO_SPACE` if the reserved time of the thread has no room there.
 - `cpu_info` compares CPUs: 1024 is the fastest that there can be. It fails with `ERR_NOT_FOUND` if there is no
   such CPU.
+- `cpus_use` switches off all CPUs whose bit is not set, and the others on. The first one, number 0, always stays on.
+  Threads go on elsewhere. The call fails with `ERR_NO_SPACE` if the reserved time of a thread has no room on
+  the CPUs that stay.
 - `process_wait` sleeps until the process or the thread has ended. A process cannot wait for itself:
   `ERR_INVALID_ARGUMENT`.
 - `kill` ends a process, a loan, or every process in a group and in the groups inside it. It does not wait

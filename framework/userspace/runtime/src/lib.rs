@@ -340,9 +340,17 @@ pub fn thread_reserve(budget: u64, period: u64) -> Result<(), i64> {
 }
 
 /// Lets this thread run only on some CPUs, with a bit for each. Returns what was allowed before
-/// and which CPUs there are. Threads that it starts later begin with the same.
+/// and which CPUs are in use. Threads that it starts later begin with the same.
 pub fn thread_cpus(cpus: u64) -> Result<(u64, u64), i64> {
     let (first, second) = syscall_raw(abi::SYSCALL_THREAD_CPUS, cpus, 0, 0, 0, 0, 0);
+    result(first).map(|former| (former, second))
+}
+
+/// Chooses the CPUs that all programs may use, with a bit for each, and switches the others off.
+/// The first one always stays on. Returns what was in use before and what is in use now. Fails
+/// with `ERR_NO_SPACE` if the time that threads have reserved does not fit on what is left.
+pub fn cpus_use(cpus: u64, set: u64) -> Result<(u64, u64), i64> {
+    let (first, second) = syscall_raw(abi::SYSCALL_CPUS_USE, cpus, set, 0, 0, 0, 0);
     result(first).map(|former| (former, second))
 }
 

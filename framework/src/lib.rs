@@ -43,6 +43,7 @@ pub mod mm;
 pub mod mmio;
 #[cfg(target_os = "none")]
 mod panic;
+pub mod placement;
 pub mod probe;
 pub mod psci;
 pub mod pstore;

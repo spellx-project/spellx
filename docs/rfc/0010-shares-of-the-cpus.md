@@ -92,8 +92,8 @@ Existing programs do not change. A program that starts many others may get less 
 
 - The clocks and the queue have tests on the host: equal turns, shares of 3 to 1, groups inside
   groups, programs that sleep and programs that move.
-- In the selftest, two groups keep all CPUs busy, one with three times the share. The larger one
-  has to get clearly more.
+- In the selftest, two groups keep a CPU busy, one with three times the share and a third of the
+  programs. It has to get three times as much.
 - The random programs of the selftest run in groups with random shares.
 
 ## Open questions

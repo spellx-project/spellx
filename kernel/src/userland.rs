@@ -17,6 +17,7 @@ use framework::handles::{HandleTable, TableError};
 use framework::initramfs;
 use framework::mm::paging::{Mapping, PageTableError, PAGE_SIZE};
 use framework::mm::{FrameSpan, SharedBytes};
+use framework::placement::Demand;
 use framework::reserve::Reserve;
 use framework::share::{self, Clock, RunQueue, Share};
 use framework::slab::{Slab, SlabKey};
@@ -88,12 +89,14 @@ impl CpuSet {
 
 mod policy {
     use super::*;
+    use framework::placement::{self, Candidate, Candidates};
 
     // Slice length, promotion threshold and migration tie-break weights are
     // kept together so capacity placement can be tuned in one place.
     pub const SLICE_MS: u64 = 4;
     /// Less is not worth an interrupt.
     pub const MIN_SLICE_NS: u64 = 20_000;
+    /// So many time slices without sleeping show that a CPU is too slow for a program.
     pub const PROMOTE_AFTER_FULL_SLICES: u32 = 2;
     pub const MIGRATION_LOAD_PENALTY: usize = 1;
 
@@ -120,102 +123,49 @@ mod policy {
         })
     }
 
-    /// The ones of `allowed` that are online.
-    fn usable(allowed: CpuSet) -> Vec<usize> {
-        let mut cpus = online_cpus();
-        cpus.retain(|id| allowed.contains(*id));
-        cpus
-    }
-
-    pub fn choose_new_cpu(allowed: CpuSet) -> usize {
-        let online = usable(allowed);
-        let mut best_capacity = u32::MAX;
-        for id in &online {
-            best_capacity = best_capacity.min(cpu::capacity(*id).max(1));
-        }
-        let mut candidates = Vec::new();
-        let mut best_load = usize::MAX;
-        for id in &online {
-            if cpu::capacity(*id).max(1) != best_capacity {
-                continue;
-            }
-            let load = cpu_load(*id);
-            if load < best_load {
-                best_load = load;
-                candidates.clear();
-            }
-            if load == best_load {
-                candidates.push(*id);
-            }
-        }
-        if best_load > MIGRATION_LOAD_PENALTY {
-            if let Some(idle) = choose_idle(false, allowed) {
-                return idle;
-            }
-        }
-        if candidates.is_empty() {
-            return online.first().copied().unwrap_or(0);
-        }
-        let cursor = super::PLACE_CURSOR.fetch_add(1, Ordering::Relaxed);
-        candidates
-            .get(cursor % candidates.len())
-            .copied()
-            .unwrap_or(0)
-    }
-
-    pub fn choose_promotion(current: usize, allowed: CpuSet) -> Option<usize> {
-        let online = usable(allowed);
-        let current_capacity = cpu::capacity(current).max(1);
-        let mut highest = current_capacity;
-        for id in &online {
-            highest = highest.max(cpu::capacity(*id).max(1));
-        }
-        if highest <= current_capacity {
-            return None;
-        }
-        let mut best_load = usize::MAX;
-        let mut target = None;
-        for id in online {
-            if cpu::capacity(id).max(1) != highest || id == current {
-                continue;
-            }
-            let load = cpu_load(id);
-            if load < best_load {
-                best_load = load;
-                target = Some(id);
-            }
-        }
-        target
-    }
-
-    /// A CPU without work: the fastest for a program that has much to compute, and the slowest
-    /// for others.
-    pub fn choose_idle(fast: bool, allowed: CpuSet) -> Option<usize> {
-        let idle = (0..cpu::count().min(MAX_CPUS)).filter(|id| {
-            allowed.contains(*id)
-                && cpu::is_online(*id)
-                && super::is_idle(*id)
-                && cpu_load(*id) == MIGRATION_LOAD_PENALTY
-        });
-        if fast {
-            idle.max_by_key(|id| cpu::capacity(*id))
-        } else {
-            idle.min_by_key(|id| cpu::capacity(*id))
+    fn candidate(id: usize) -> Candidate {
+        let load = cpu_load(id);
+        // The kernel can have work there too.
+        let busy = usize::from(!super::is_idle(id));
+        Candidate {
+            id,
+            capacity: cpu::capacity(id),
+            cost: cpu::cost(id),
+            load: load.saturating_sub(MIGRATION_LOAD_PENALTY).max(busy),
         }
     }
 
-    /// Where a program goes on that has used up its time slice on `current`.
-    pub fn choose_after_slice(current: usize, promoted: bool, allowed: CpuSet) -> usize {
-        let others_wait = cpu_load(current) > MIGRATION_LOAD_PENALTY
-            || super::tasks::runnable(current, Priority::Normal);
-        match choose_idle(promoted, allowed) {
-            Some(idle)
-                if others_wait || promoted && cpu::capacity(idle) > cpu::capacity(current) =>
-            {
-                idle
-            }
-            _ => current,
-        }
+    fn candidates(allowed: CpuSet) -> Candidates {
+        core::array::from_fn(|id| {
+            let usable = id < cpu::count() && cpu::is_online(id) && allowed.contains(id);
+            usable.then(|| candidate(id))
+        })
+    }
+
+    /// A place for a program that is new or has to leave its CPU.
+    pub fn choose(demand: u32, allowed: CpuSet) -> usize {
+        let turn = super::PLACE_CURSOR.fetch_add(1, Ordering::Relaxed);
+        let chosen = placement::choose(&candidates(allowed), demand, turn);
+        chosen.unwrap_or_else(cpu::boot)
+    }
+
+    /// Whether `current` is as good as it gets for a program that has it for itself.
+    pub fn is_best(current: usize, demand: u32, allowed: CpuSet) -> bool {
+        let fits = |id| placement::fits(demand, cpu::capacity(id));
+        let mut others = (0..cpu::count().min(MAX_CPUS)).filter(|id| allowed.contains(*id));
+        fits(current) && others.all(|id| !fits(id) || cpu::cost(id) >= cpu::cost(current))
+    }
+
+    /// Where a program goes on that could stay on `current`.
+    pub fn improve(current: usize, demand: u32, crowded: bool, allowed: CpuSet) -> usize {
+        let better = placement::improve(&candidates(allowed), candidate(current), demand, crowded);
+        better.unwrap_or(current)
+    }
+
+    /// Whether others wait for a CPU whose program has used up its time slice.
+    pub fn is_crowded(current: usize) -> bool {
+        cpu_load(current) > MIGRATION_LOAD_PENALTY
+            || super::tasks::runnable(current, Priority::Normal)
     }
 }
 
@@ -1008,10 +958,18 @@ struct ThreadStateData {
     /// Where it may run.
     cpus: CpuSet,
     full_slices: u32,
-    promoted: bool,
+    demand: Demand,
 }
 
 impl ThreadStateData {
+    /// How fast a CPU has to be for it. A thread that can wait never needs a fast one.
+    fn needs(&self) -> u32 {
+        match self.clock.priority {
+            share::Priority::Low => 0,
+            _ => self.demand.amount(),
+        }
+    }
+
     fn waits_for(&self, object: ObjectKey) -> bool {
         self.state == ThreadState::Blocked
             && self.pending.and_then(|pending| pending.object()) == Some(object)
@@ -1076,7 +1034,7 @@ impl ThreadObject {
                 reservation: None,
                 cpus: CpuSet::ALL,
                 full_slices: 0,
-                promoted: false,
+                demand: Demand::new(),
             }),
             refs: AtomicU32::new(0),
             _charge: charge,
@@ -1236,6 +1194,8 @@ pub struct PlacementReport {
     pub max_capacity: u32,
     pub placed_small: bool,
     pub promoted: bool,
+    /// A program that does less than before has left the fast CPU again.
+    pub returned: bool,
     pub pass: bool,
 }
 
@@ -3025,35 +2985,34 @@ fn enqueue_on_cpu(cpu: usize, thread: &ThreadObject) {
 }
 
 /// Continues a thread that has waited, on the CPU where it ran last. If others already wait
-/// there, it goes to a CPU that has nothing to do.
+/// there or if it is not the right CPU for it, it goes to one that has nothing to do.
 fn enqueue_woken(last: usize, thread: &ThreadObject) {
     let others_wait =
         cpu_scheduler(last).is_some_and(|scheduler| !scheduler.queue.lock().is_empty());
     // A CPU that has not left the thread yet still uses its page tables, and the thread could
     // end somewhere else in the meantime.
     let left = || current_thread(last).is_none_or(|current| !core::ptr::eq(&*current, thread));
-    let home = {
+    let (home, needs, cpus) = {
         let mut state = thread.state.lock();
+        let now = alarms::now_ns();
         if let Some(reserve) = &mut state.clock.reserve {
-            reserve.wake(alarms::now_ns());
+            reserve.wake(now);
         }
-        state
-            .reservation
-            .as_ref()
-            .map(|reservation| reservation.cpu)
+        state.demand.slept(now);
+        state.full_slices = 0;
+        let home = state.reservation.as_ref().map(|it| it.cpu);
+        (home, state.needs(), state.cpus)
     };
+    // Two programs that wake each other stay together, also on a CPU that is too good for them.
+    let too_good = || current_thread(last).is_none() && !policy::is_best(last, needs, cpus);
     let cpu = if let Some(home) = home {
         if home == last || left() {
             home
         } else {
             last
         }
-    } else if others_wait && left() && !stays_on_its_cpu() {
-        let (promoted, cpus) = {
-            let state = thread.state.lock();
-            (state.promoted, state.cpus)
-        };
-        policy::choose_idle(promoted, cpus).unwrap_or(last)
+    } else if !stays_on_its_cpu() && (others_wait && left() || too_good()) {
+        policy::improve(last, needs, others_wait, cpus)
     } else {
         last
     };
@@ -3190,19 +3149,18 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         if let Some(reservation) = &state.reservation {
             reservation.cpu
         } else if !state.cpus.contains(cpu) {
-            policy::choose_new_cpu(state.cpus)
+            policy::choose(state.needs(), state.cpus)
         } else if full_slice && !stays_on_its_cpu() {
             state.full_slices = state.full_slices.saturating_add(1);
-            let promotion = (!state.promoted
-                && state.clock.priority != share::Priority::Low
-                && state.full_slices >= policy::PROMOTE_AFTER_FULL_SLICES)
-                .then(|| policy::choose_promotion(cpu, state.cpus))
-                .flatten();
-            if promotion.is_some() {
-                state.promoted = true;
+            if state.full_slices >= policy::PROMOTE_AFTER_FULL_SLICES {
+                state.demand.exceeds(cpu::capacity(cpu));
+            }
+            let crowded = policy::is_crowded(cpu);
+            let target = policy::improve(cpu, state.needs(), crowded, state.cpus);
+            if cpu::capacity(target) > cpu::capacity(cpu) {
                 PROMOTION_COUNT.fetch_add(1, Ordering::AcqRel);
             }
-            promotion.unwrap_or_else(|| policy::choose_after_slice(cpu, state.promoted, state.cpus))
+            target
         } else {
             cpu
         }
@@ -3219,7 +3177,7 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
     }
 }
 
-/// Whether programs keep their CPUs, and new threads that of the thread that starts them,
+/// Whether programs keep their CPUs, and new ones that of the thread that starts them,
 /// because a test compares what they get.
 fn stays_on_its_cpu() -> bool {
     #[cfg(feature = "selftest")]
@@ -3242,6 +3200,8 @@ fn count_time(cpu: usize, thread: &ThreadObject) {
         let time = timer::ticks_to_duration(ticks, Timer::frequency_hz());
         let mut state = thread.state.lock();
         state.clock.advance(thread.process.share(), cpu, time);
+        let capacity = cpu::capacity(cpu);
+        state.demand.ran(alarms::now_ns(), time, capacity);
     }
 }
 
@@ -4495,7 +4455,7 @@ fn set_priority(thread: &ThreadObject, args: [usize; 6]) -> Result<i64, i64> {
     let former = core::mem::replace(&mut state.priority, priority);
     if priority == share::Priority::Low {
         // It does not need a fast CPU any more.
-        state.promoted = false;
+        state.demand = Demand::new();
         state.full_slices = 0;
     }
     drop(state);
@@ -4656,10 +4616,13 @@ fn start_created_process(process: &ProcessObject, placement: Option<usize>) {
 }
 
 fn start_created_thread(thread: &ThreadObject, placement: Option<usize>) {
-    let cpus = { thread.state.lock().cpus };
+    let (needs, cpus) = {
+        let state = thread.state.lock();
+        (state.needs(), state.cpus)
+    };
     let cpu = placement
         .filter(|id| cpus.contains(*id))
-        .unwrap_or_else(|| policy::choose_new_cpu(cpus));
+        .unwrap_or_else(|| policy::choose(needs, cpus));
     let min_capacity = policy::online_cpus()
         .into_iter()
         .map(|id| cpu::capacity(id).max(1))
@@ -5190,7 +5153,8 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
         }
     };
     if let Some(child_process) = get_process(child.slot) {
-        start_created_process(&child_process, None);
+        let placement = stays_on_its_cpu().then(cpu::current_id);
+        start_created_process(&child_process, placement);
     }
     DispatchOutcome::Return(SyscallReturn::pair(process_handle as i64, pid))
 }
@@ -7046,6 +7010,7 @@ pub fn run_placement_scenario(child_image: &'static [u8]) -> PlacementReport {
         max_capacity,
         placed_small: false,
         promoted: false,
+        returned: false,
         pass: false,
     };
     let small_before = SMALL_PLACEMENT_COUNT.load(Ordering::Acquire);
@@ -7064,7 +7029,31 @@ pub fn run_placement_scenario(child_image: &'static [u8]) -> PlacementReport {
     report.promoted = PROMOTION_COUNT.load(Ordering::Acquire) > promotions_before;
     flush_log_pending();
     reap_pinned();
-    report.pass =
-        finished && report.placed_small && (max_capacity <= min_capacity || report.promoted);
+    report.returned = calms_down(child_image, min_capacity, max_capacity);
+    report.pass = finished
+        && report.placed_small
+        && report.returned
+        && (max_capacity <= min_capacity || report.promoted);
     report
+}
+
+/// Runs a program that computes much at first and little later. It has to end on a small CPU
+/// after it was on a fast one.
+fn calms_down(child_image: &'static [u8], min_capacity: u32, max_capacity: u32) -> bool {
+    let promotions = PROMOTION_COUNT.load(Ordering::Acquire);
+    let Ok((process, _pid)) = create_process_from_image(child_image, Vec::new(), 111, true) else {
+        return false;
+    };
+    let Some(created) = get_process(process.slot) else {
+        return false;
+    };
+    let thread = created.threads.lock().first().cloned();
+    start_created_process(&created, None);
+    let _ = wait_for_process_key(cpu::current_id(), process.slot);
+    let finished = get_process(process.slot).is_some_and(|process| ended_well(&process));
+    reap_pinned();
+    let went_up = PROMOTION_COUNT.load(Ordering::Acquire) > promotions;
+    let last = thread.map(|thread| thread.state.lock().last_cpu);
+    let on_small = last.is_some_and(|last| cpu::capacity(last).max(1) == min_capacity);
+    finished && on_small && (went_up || max_capacity <= min_capacity)
 }

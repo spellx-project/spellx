@@ -79,7 +79,7 @@ for expected in \
     "cpu: id=6 hardware_id=0x6 cluster=1 kind=CortexA73 capacity=1000 source=compatible" \
     "cpu: id=7 hardware_id=0x7 cluster=1 kind=CortexA73 capacity=1000 source=compatible" \
     "selftest: smp cpus=8 online=8 started=7 already_online=0 failed=0 pass=true" \
-    "selftest: placement online=8 small_cpus=6 high_cpus=2 min_capacity=400 max_capacity=1000 placed_small=true promoted=true pass=true" \
+    "selftest: placement online=8 small_cpus=6 high_cpus=2 min_capacity=400 max_capacity=1000 placed_small=true promoted=true returned=true pass=true" \
     "selftest: timer interval ticks=300 observed=300" \
     "selftest: timer interval busy_cpus=1 ticks=300 observed=300" \
     "selftest: user selftests pass=true" \

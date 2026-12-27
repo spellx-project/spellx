@@ -31,7 +31,9 @@ const RESERVES: u64 = 108;
 const WANTS_RESERVE: u64 = 109;
 /// Its threads choose their CPUs.
 const CHOOSES_CPUS: u64 = 110;
-pub const LAST: u64 = CHOOSES_CPUS;
+/// Computes much at first and little later.
+const CALMS_DOWN: u64 = 111;
+pub const LAST: u64 = CALMS_DOWN;
 
 const STACK: usize = 16 * 1024;
 const THREADS: usize = 8;
@@ -65,6 +67,7 @@ pub fn run(which: u64) -> ! {
         PRIORITIES => priorities(),
         RESERVES => reserves(),
         CHOOSES_CPUS => chooses_cpus(),
+        CALMS_DOWN => calms_down(),
         WANTS_RESERVE => {
             let got = runtime::thread_reserve(2 * MS, 10 * MS);
             runtime::exit(match got {
@@ -957,4 +960,20 @@ extern "C" fn jumps(number: u64) -> ! {
 extern "C" fn knows_its_cpus(expected: u64) -> ! {
     let cpus = runtime::thread_cpus(expected);
     runtime::thread_exit(i64::from(!cpus.is_ok_and(|(former, _)| former == expected)))
+}
+
+fn calms_down() -> ! {
+    let now = runtime::clock_read;
+    let compute = |time| {
+        let until = now() + time;
+        while now() < until {
+            core::hint::spin_loop();
+        }
+    };
+    compute(60 * MS);
+    for _ in 0..60 {
+        let _ = runtime::sleep_until(now() + 4 * MS, 0);
+        compute(MS / 10);
+    }
+    runtime::exit(0)
 }

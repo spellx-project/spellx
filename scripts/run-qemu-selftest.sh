@@ -260,7 +260,7 @@ if ! grep -qE '^selftest: scheduler preemptions=[1-9][0-9]* promotions=[0-9]+ mi
     exit 1
 fi
 
-if ! grep -qE '^selftest: placement online=4 small_cpus=4 high_cpus=4 min_capacity=[1-9][0-9]* max_capacity=[1-9][0-9]* placed_small=true promoted=false pass=true$' "$log"; then
+if ! grep -qE '^selftest: placement online=4 small_cpus=4 high_cpus=4 min_capacity=[1-9][0-9]* max_capacity=[1-9][0-9]* placed_small=true promoted=false returned=true pass=true$' "$log"; then
     echo "error: placement selftest did not report small-CPU placement" >&2
     exit 1
 fi

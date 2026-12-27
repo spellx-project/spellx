@@ -405,9 +405,10 @@ fn run_sharers() -> ! {
     runtime::exit(failed)
 }
 
-/// Keeps all CPUs busy with programs of two groups, one of which has the larger share.
+/// Keeps a CPU busy with programs of two groups. The one with the larger share has fewer. The
+/// kernel keeps all of them on one CPU for this test, because a share counts on each by itself.
 fn check_shares(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
-    const PROGRAMS: usize = 16;
+    const PROGRAMS: usize = 8;
     const LARGE: u32 = 3 * abi::DEFAULT_GROUP_SHARE;
     let image = abi::initial_handle(0);
     let used = |group| runtime::group_usage(group, abi::RESOURCE_CPU_TIME);
@@ -430,8 +431,7 @@ fn check_shares(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
 
     runtime::group_share(large, LARGE)?;
     for index in 0..PROGRAMS {
-        // New programs go to one CPU after the other, so each gets some of both groups.
-        let group = if index < PROGRAMS / 2 { large } else { small };
+        let group = if index < 2 { large } else { small };
         let program = start_with(group, Some(image), *ENDLESS.start())?;
         runtime::handle_close(program)?;
     }
@@ -441,10 +441,8 @@ fn check_shares(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
     runtime::sleep_until(runtime::clock_read() + 300_000_000, 0)?;
     let ran = [used(large)? - before[0], used(small)? - before[1]];
     check(6, ran[1] > 0);
-    // A share counts on each CPU by itself. The kernel keeps the programs where they are for
-    // this test, but two fast CPUs can still have only programs of the first group.
     let tenths = (ran[0] * 10 / ran[1].max(1)).min(100);
-    check(101 + tenths as i64, (20..=65).contains(&tenths));
+    check(101 + tenths as i64, (24..=36).contains(&tenths));
     runtime::kill(large)?;
     runtime::kill(small)?;
     Ok(())

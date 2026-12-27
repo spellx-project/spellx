@@ -959,7 +959,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     ));
     let placement = userland::run_placement_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
-        "selftest: placement online={} small_cpus={} high_cpus={} min_capacity={} max_capacity={} placed_small={} promoted={} pass={}\n",
+        "selftest: placement online={} small_cpus={} high_cpus={} min_capacity={} max_capacity={} placed_small={} promoted={} returned={} pass={}\n",
         placement.online,
         placement.small_cpus,
         placement.high_cpus,
@@ -967,6 +967,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         placement.max_capacity,
         placement.placed_small,
         placement.promoted,
+        placement.returned,
         placement.pass
     ));
     let balance = userland::run_balance_scenario(user_images::CHILD_IMAGE);

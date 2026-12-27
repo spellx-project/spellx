@@ -119,6 +119,7 @@ pub struct PerCpu {
     cluster: AtomicU32,
     capacity: AtomicU32,
     capacity_source: AtomicU32,
+    cost: AtomicU32,
     kind: AtomicU32,
     online: AtomicBool,
 }
@@ -144,6 +145,7 @@ impl PerCpu {
             cluster: AtomicU32::new(0),
             capacity: AtomicU32::new(0),
             capacity_source: AtomicU32::new(3),
+            cost: AtomicU32::new(0),
             kind: AtomicU32::new(0),
             online: AtomicBool::new(false),
         }
@@ -391,6 +393,25 @@ pub fn capacity_source(id: usize) -> CapacitySource {
         .unwrap_or(CapacitySource::Default)
 }
 
+/// How much energy a CPU needs for the same work, compared with the others.
+pub fn cost(id: usize) -> u32 {
+    entry(id)
+        .map(|cpu| cpu.cost.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// `power` is what a CPU needs at the same clock and voltage, from the devicetree. If it is not
+/// known for everybody, the slower of two CPUs is the cheaper one, as it always has been.
+fn cost_of_work(capacity: u32, power: Option<u32>) -> u32 {
+    match power {
+        Some(power) => {
+            let cost = u64::from(power) * 1024 / u64::from(capacity.max(1));
+            u32::try_from(cost).unwrap_or(u32::MAX)
+        }
+        None => capacity,
+    }
+}
+
 pub fn kind(id: usize) -> CpuKind {
     entry(id)
         .map(|cpu| CpuKind::from_code(cpu.kind.load(Ordering::Acquire)))
@@ -581,7 +602,7 @@ pub fn init(dtb: &[u8]) -> Result<CpuReport, CpuError> {
             node.phandle().unwrap_or(0),
             capacity,
             compatible_kind(node),
-            node.name(),
+            node.u32_property("dynamic-power-coefficient"),
         ));
     }
     if nodes.is_empty() {
@@ -629,9 +650,10 @@ pub fn init(dtb: &[u8]) -> Result<CpuReport, CpuError> {
         }
     }
 
+    let all_powers = nodes.iter().all(|(.., power)| power.is_some());
     let mut with_capacity_property = 0usize;
     let mut max_cluster = 0u32;
-    for (index, (hardware_id, _phandle, capacity, kind, _name)) in nodes.iter().enumerate() {
+    for (index, (hardware_id, _phandle, capacity, kind, power)) in nodes.iter().enumerate() {
         let cpu = entry(index).ok_or(CpuError::TooManyCpus)?;
         let (capacity, capacity_source) = if *capacity > 0 {
             with_capacity_property += 1;
@@ -654,6 +676,8 @@ pub fn init(dtb: &[u8]) -> Result<CpuReport, CpuError> {
             Ordering::Release,
         );
         cpu.capacity.store(capacity, Ordering::Release);
+        let cost = cost_of_work(capacity, power.filter(|_| all_powers));
+        cpu.cost.store(cost, Ordering::Release);
         cpu.capacity_source
             .store(u32::from(capacity_source.code()), Ordering::Release);
         cpu.kind.store(kind.code(), Ordering::Release);
@@ -681,7 +705,15 @@ pub fn init(dtb: &[u8]) -> Result<CpuReport, CpuError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CapacitySource, CpuKind};
+    use super::{cost_of_work, CapacitySource, CpuKind};
+
+    #[test]
+    fn the_cost_of_work_counts_power_and_speed() {
+        assert!(cost_of_work(400, None) < cost_of_work(1000, None));
+        // Twice as fast with three times the power, and with less than twice.
+        assert!(cost_of_work(500, Some(100)) < cost_of_work(1000, Some(300)));
+        assert!(cost_of_work(500, Some(100)) > cost_of_work(1000, Some(180)));
+    }
 
     #[test]
     fn capacity_source_names_are_stable() {

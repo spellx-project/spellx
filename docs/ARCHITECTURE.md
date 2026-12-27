@@ -220,12 +220,19 @@ says about a program holds for each thread by itself. There is no global queue a
 
 **Where a program runs**
 
-- A new program starts on the smallest CPU that has little to do. After two full time slices, it moves
-  once to a faster CPU.
-- A program that wakes up goes back to the CPU where it ran last.
+- A program runs on the CPU that needs the least energy for its work and is fast enough for it.
+- A new program starts on the cheapest CPU that has nothing to do. If it computes for two time slices without
+  sleeping, the CPU is too slow for it, and it moves up. When it wants less again, it moves back.
+- A program that wakes up goes back to the CPU where it ran last if that is still the right one.
 - If others wait there, or if a time slice is over while others wait, the program goes to a CPU that
   has nothing to do.
 - A thread can limit the choice to some CPUs (RFC 0021).
+
+The kernel measures how much a program computes, as an average that forgets half of it every 32 ms. A CPU is fast
+enough if a fifth of it stays free. What work costs comes from `dynamic-power-coefficient` and
+`capacity-dmips-mhz` in the devicetree. If the first one is missing, the slower CPU counts as the cheaper one. The rules
+are in `framework/src/placement.rs`. They do not know that waking a sleeping cluster costs energy too, and
+nobody has measured them on a device yet.
 
 Work moves only at these moments. Two programs that exchange short messages stay on one CPU, and a CPU
 without work never wakes up to look for some.

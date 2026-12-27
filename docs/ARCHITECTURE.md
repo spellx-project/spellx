@@ -169,6 +169,9 @@ and wait for it. When an interrupt arrives, the framework claims it, disables th
 that waits and completes the interrupt. The line is enabled again when the driver waits for the next
 one. The lock of the controller is held only for the claim and the completion.
 
+The line goes to the CPU whose task waits, so the work needs no second interrupt to get there. Whoever starts
+a driver chooses the CPU with it. Each disk gets another one.
+
 A driver says after each interrupt whether its device had a reason for it. After a hundred in a row
 without one, the line is enabled at most every 100 ms. A broken device thus cannot keep a CPU busy.
 
@@ -222,6 +225,7 @@ says about a program holds for each thread by itself. There is no global queue a
 - A program that wakes up goes back to the CPU where it ran last.
 - If others wait there, or if a time slice is over while others wait, the program goes to a CPU that
   has nothing to do.
+- A thread can limit the choice to some CPUs (RFC 0021).
 
 Work moves only at these moments. Two programs that exchange short messages stay on one CPU, and a CPU
 without work never wakes up to look for some.

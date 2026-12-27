@@ -877,6 +877,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: reserved time code={reserving_code} pass={reserving}\n"
     ));
+    let (bound_code, bound) = userland::run_binding_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: chosen cpus code={bound_code} pass={bound}\n"
+    ));
     let (random_code, random) = userland::run_random_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: random numbers code={random_code} pass={random}\n"
@@ -1068,6 +1072,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && threads
         && priorities
         && reserving
+        && bound
         && limited
         && tables
         && shared

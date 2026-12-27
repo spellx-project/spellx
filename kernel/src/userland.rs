@@ -69,6 +69,23 @@ const MAX_BACKGROUND_BUSY_CPUS: usize = 1;
 #[cfg(not(feature = "selftest-light-load"))]
 const MAX_BACKGROUND_BUSY_CPUS: usize = 3;
 
+/// CPUs that a thread may use, with a bit for each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CpuSet(u32);
+
+impl CpuSet {
+    const ALL: Self = Self(u32::MAX);
+
+    fn contains(self, id: usize) -> bool {
+        self.0.checked_shr(id as u32).unwrap_or(0) & 1 != 0
+    }
+
+    fn online() -> Self {
+        let online = policy::online_cpus();
+        Self(online.into_iter().fold(0, |set, id| set | 1 << id))
+    }
+}
+
 mod policy {
     use super::*;
 
@@ -103,8 +120,15 @@ mod policy {
         })
     }
 
-    pub fn choose_new_cpu() -> usize {
-        let online = online_cpus();
+    /// The ones of `allowed` that are online.
+    fn usable(allowed: CpuSet) -> Vec<usize> {
+        let mut cpus = online_cpus();
+        cpus.retain(|id| allowed.contains(*id));
+        cpus
+    }
+
+    pub fn choose_new_cpu(allowed: CpuSet) -> usize {
+        let online = usable(allowed);
         let mut best_capacity = u32::MAX;
         for id in &online {
             best_capacity = best_capacity.min(cpu::capacity(*id).max(1));
@@ -125,7 +149,7 @@ mod policy {
             }
         }
         if best_load > MIGRATION_LOAD_PENALTY {
-            if let Some(idle) = choose_idle(false) {
+            if let Some(idle) = choose_idle(false, allowed) {
                 return idle;
             }
         }
@@ -139,8 +163,8 @@ mod policy {
             .unwrap_or(0)
     }
 
-    pub fn choose_promotion(current: usize) -> Option<usize> {
-        let online = online_cpus();
+    pub fn choose_promotion(current: usize, allowed: CpuSet) -> Option<usize> {
+        let online = usable(allowed);
         let current_capacity = cpu::capacity(current).max(1);
         let mut highest = current_capacity;
         for id in &online {
@@ -166,9 +190,12 @@ mod policy {
 
     /// A CPU without work: the fastest for a program that has much to compute, and the slowest
     /// for others.
-    pub fn choose_idle(fast: bool) -> Option<usize> {
+    pub fn choose_idle(fast: bool, allowed: CpuSet) -> Option<usize> {
         let idle = (0..cpu::count().min(MAX_CPUS)).filter(|id| {
-            cpu::is_online(*id) && super::is_idle(*id) && cpu_load(*id) == MIGRATION_LOAD_PENALTY
+            allowed.contains(*id)
+                && cpu::is_online(*id)
+                && super::is_idle(*id)
+                && cpu_load(*id) == MIGRATION_LOAD_PENALTY
         });
         if fast {
             idle.max_by_key(|id| cpu::capacity(*id))
@@ -178,10 +205,10 @@ mod policy {
     }
 
     /// Where a program goes on that has used up its time slice on `current`.
-    pub fn choose_after_slice(current: usize, promoted: bool) -> usize {
+    pub fn choose_after_slice(current: usize, promoted: bool, allowed: CpuSet) -> usize {
         let others_wait = cpu_load(current) > MIGRATION_LOAD_PENALTY
             || super::tasks::runnable(current, Priority::Normal);
-        match choose_idle(promoted) {
+        match choose_idle(promoted, allowed) {
             Some(idle)
                 if others_wait || promoted && cpu::capacity(idle) > cpu::capacity(current) =>
             {
@@ -978,6 +1005,8 @@ struct ThreadStateData {
     priority: share::Priority,
     clock: Clock,
     reservation: Option<reserving::Reservation>,
+    /// Where it may run.
+    cpus: CpuSet,
     full_slices: u32,
     promoted: bool,
 }
@@ -1045,6 +1074,7 @@ impl ThreadObject {
                 priority,
                 clock: Clock::new(priority),
                 reservation: None,
+                cpus: CpuSet::ALL,
                 full_slices: 0,
                 promoted: false,
             }),
@@ -3019,8 +3049,11 @@ fn enqueue_woken(last: usize, thread: &ThreadObject) {
             last
         }
     } else if others_wait && left() && !stays_on_its_cpu() {
-        let promoted = thread.state.lock().promoted;
-        policy::choose_idle(promoted).unwrap_or(last)
+        let (promoted, cpus) = {
+            let state = thread.state.lock();
+            (state.promoted, state.cpus)
+        };
+        policy::choose_idle(promoted, cpus).unwrap_or(last)
     } else {
         last
     };
@@ -3156,18 +3189,20 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
         state.queued_on = None;
         if let Some(reservation) = &state.reservation {
             reservation.cpu
+        } else if !state.cpus.contains(cpu) {
+            policy::choose_new_cpu(state.cpus)
         } else if full_slice && !stays_on_its_cpu() {
             state.full_slices = state.full_slices.saturating_add(1);
             let promotion = (!state.promoted
                 && state.clock.priority != share::Priority::Low
                 && state.full_slices >= policy::PROMOTE_AFTER_FULL_SLICES)
-                .then(|| policy::choose_promotion(cpu))
+                .then(|| policy::choose_promotion(cpu, state.cpus))
                 .flatten();
             if promotion.is_some() {
                 state.promoted = true;
                 PROMOTION_COUNT.fetch_add(1, Ordering::AcqRel);
             }
-            promotion.unwrap_or_else(|| policy::choose_after_slice(cpu, state.promoted))
+            promotion.unwrap_or_else(|| policy::choose_after_slice(cpu, state.promoted, state.cpus))
         } else {
             cpu
         }
@@ -3316,6 +3351,12 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
                 Ok(()) => SyscallReturn::ok(0),
                 Err(error) => SyscallReturn::error(error),
             })
+        }
+        SYSCALL_THREAD_CPUS => DispatchOutcome::Return(
+            set_cpus(cpu, &thread, args).unwrap_or_else(SyscallReturn::error),
+        ),
+        SYSCALL_CPU_INFO => {
+            DispatchOutcome::Return(cpu_info(args).unwrap_or_else(SyscallReturn::error))
         }
         SYSCALL_ADDRESS_WAIT => addresses::syscall_wait(&thread, frame, args),
         SYSCALL_ADDRESS_WAKE => DispatchOutcome::Return(match addresses::wake(process, args) {
@@ -4398,8 +4439,12 @@ fn create_thread(creator: &ThreadObject, args: [usize; 6]) -> Result<u64, i64> {
         thread_pointer,
     };
     let process = Arc::clone(&creator.process);
-    let priority = creator.state.lock().priority;
+    let (priority, cpus) = {
+        let state = creator.state.lock();
+        (state.priority, state.cpus)
+    };
     let thread = add_thread(&process, start, priority)?;
+    thread.state.lock().cpus = cpus;
     let object = ObjectKey::new(ObjectKind::Thread, thread.key());
     let handle = insert_handle_for(&process, object, THREAD_ALLOWED_RIGHTS, true);
     if handle.is_err() {
@@ -4408,6 +4453,38 @@ fn create_thread(creator: &ThreadObject, args: [usize; 6]) -> Result<u64, i64> {
         start_created_thread(&thread, stays_on_its_cpu().then(cpu::current_id));
     }
     handle
+}
+
+/// Chooses the CPUs for the calling thread. Returns what was allowed before, and all CPUs.
+fn set_cpus(cpu: usize, thread: &ThreadObject, args: [usize; 6]) -> Result<SyscallReturn, i64> {
+    let cpus = CpuSet(args[0] as u32);
+    let online = CpuSet::online();
+    if cpus.0 & online.0 == 0 {
+        return Err(ERR_INVALID_ARGUMENT);
+    }
+    reserving::move_to(cpu, thread, cpus)?;
+    let former = core::mem::replace(&mut thread.state.lock().cpus, cpus);
+    if !cpus.contains(cpu) {
+        leave_soon(cpu);
+    }
+    let former = i64::from(former.0);
+    Ok(SyscallReturn::pair(former, u64::from(online.0)))
+}
+
+/// Has the running program choose a CPU again before it goes on.
+fn leave_soon(cpu: usize) {
+    if let Some(scheduler) = cpu_scheduler(cpu) {
+        scheduler.give_way.store(true, Ordering::Release);
+    }
+}
+
+fn cpu_info(args: [usize; 6]) -> Result<SyscallReturn, i64> {
+    let [id, ..] = args;
+    if id >= cpu::count() || !cpu::is_online(id) {
+        return Err(ERR_NOT_FOUND);
+    }
+    let capacity = i64::from(cpu::capacity(id));
+    Ok(SyscallReturn::pair(capacity, u64::from(cpu::cluster(id))))
 }
 
 /// Sets how urgent the calling thread is and returns what it was before.
@@ -4579,7 +4656,10 @@ fn start_created_process(process: &ProcessObject, placement: Option<usize>) {
 }
 
 fn start_created_thread(thread: &ThreadObject, placement: Option<usize>) {
-    let cpu = placement.unwrap_or_else(policy::choose_new_cpu);
+    let cpus = { thread.state.lock().cpus };
+    let cpu = placement
+        .filter(|id| cpus.contains(*id))
+        .unwrap_or_else(|| policy::choose_new_cpu(cpus));
     let min_capacity = policy::online_cpus()
         .into_iter()
         .map(|id| cpu::capacity(id).max(1))
@@ -5251,6 +5331,8 @@ fn run_thread(cpu: usize, thread: &Arc<ThreadObject>) {
         leave();
         return;
     };
+    #[cfg(feature = "selftest")]
+    note_cpu(cpu, thread);
     scheduler.program.store(process.pid, Ordering::Relaxed);
     let now = framework::arch::timer_counter();
     scheduler.since.store(now, Ordering::Relaxed);
@@ -6460,6 +6542,34 @@ pub fn run_reserving_scenario(child_image: &'static [u8]) -> (i64, bool) {
     KEEP_CPUS.store(false, Ordering::Relaxed);
     let reserved = |cpu: &CpuScheduler| cpu.reserved.load(Ordering::Relaxed);
     (code, pass && CPUS.iter().all(|cpu| reserved(cpu) == 0))
+}
+
+/// How often a thread was on a CPU that it had not allowed.
+#[cfg(feature = "selftest")]
+static ON_WRONG_CPU: AtomicU64 = AtomicU64::new(0);
+/// CPUs with a thread that had allowed only this one.
+#[cfg(feature = "selftest")]
+static HAD_BOUND: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "selftest")]
+fn note_cpu(cpu: usize, thread: &ThreadObject) {
+    let cpus = { thread.state.lock().cpus };
+    if !cpus.contains(cpu) {
+        ON_WRONG_CPU.fetch_add(1, Ordering::Relaxed);
+    }
+    if cpus == CpuSet(1 << cpu) {
+        HAD_BOUND.fetch_or(cpus.0, Ordering::Relaxed);
+    }
+}
+
+/// Threads that choose their CPUs. Nobody may ever run anywhere else.
+#[cfg(feature = "selftest")]
+pub fn run_binding_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    HAD_BOUND.store(0, Ordering::Relaxed);
+    let (code, pass) = run_with_image(child_image, 110);
+    let everywhere = HAD_BOUND.load(Ordering::Relaxed) == CpuSet::online().0;
+    let never_wrong = ON_WRONG_CPU.load(Ordering::Relaxed) == 0;
+    (code, pass && everywhere && never_wrong)
 }
 
 /// A program that lends handles of every kind and takes them back.

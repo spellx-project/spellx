@@ -125,6 +125,8 @@ much room the program has. The received handles are new ones, and their numbers 
 | 30 | `thread_exit` (`code`) | | never returns |
 | 33 | `thread_priority` (`priority`) | | what it was before |
 | 34 | `thread_reserve` (`budget`, `period`) | | 0 |
+| 35 | `thread_cpus` (`cpus`) | | what was allowed before, all CPUs |
+| 36 | `cpu_info` (`cpu`) | | how fast it is, its cluster |
 
 - `spawn` starts the program in the memory object `image`. The listed handles need TRANSFER and move
   into the new program, in this order. The handle for the image is closed. If the call fails because
@@ -142,6 +144,11 @@ much room the program has. The received handles are new ones, and their numbers 
   Both 0 gives the time back. The call fails with `ERR_NO_SPACE` if no CPU has so much left or if the group of
   the program must not reserve so much, see `group_limit`. A thread that has reserved time has high priority for
   the rest, and `yield` ends its time in the current period.
+- `thread_cpus` lets the calling thread run only on CPUs whose bit is set. A program starts with all of them, and
+  a new thread with those of the one that starts it. The call fails with `ERR_INVALID_ARGUMENT` if none of
+  them exists, and with `ERR_NO_SPACE` if the reserved time of the thread has no room there.
+- `cpu_info` compares CPUs: 1024 is the fastest that there can be. It fails with `ERR_NOT_FOUND` if there is no
+  such CPU.
 - `process_wait` sleeps until the process or the thread has ended. A process cannot wait for itself:
   `ERR_INVALID_ARGUMENT`.
 - `kill` ends a process, a loan, or every process in a group and in the groups inside it. It does not wait
@@ -315,6 +322,7 @@ A handle is `(generation << 32) | place`. The first handles of a program have th
 | `PRIORITY_LOW` | 0, a thread that can wait |
 | `PRIORITY_NORMAL` | 1, the priority of a new program |
 | `PRIORITY_HIGH` | 2, a thread that somebody waits for |
+| `ALL_CPUS` | `0xffff_ffff`, for `thread_cpus` |
 | `MIN_RESERVED` | 50000 ns, the shortest time that a thread can reserve |
 | `MIN_PERIOD` | 500000 ns, the shortest period |
 | `MAX_PERIOD` | 1000000000 ns, the longest period |

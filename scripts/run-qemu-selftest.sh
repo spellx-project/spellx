@@ -195,6 +195,7 @@ for expected in \
     "selftest: threads code=0 pass=true" \
     "selftest: priorities of threads code=0 " \
     "selftest: reserved time code=0 pass=true" \
+    "selftest: chosen cpus code=0 pass=true" \
     "selftest: random numbers code=0 pass=true" \
     "selftest: random start pass=true" \
     "selftest: memory exhaustion pass=true" \

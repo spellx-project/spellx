@@ -1755,6 +1755,7 @@ fn call_at_random(
             29 => abi::SYSCALL_ADDRESS_WAKE,
             30 => abi::SYSCALL_THREAD_PRIORITY,
             31 => abi::SYSCALL_THREAD_RESERVE,
+            32 => abi::SYSCALL_THREAD_CPUS,
             _ => random.next(),
         };
         let mut args = [0u64; 6];

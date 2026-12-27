@@ -339,6 +339,20 @@ pub fn thread_reserve(budget: u64, period: u64) -> Result<(), i64> {
     result(syscall_raw(abi::SYSCALL_THREAD_RESERVE, budget, period, 0, 0, 0, 0).0).map(|_| ())
 }
 
+/// Lets this thread run only on some CPUs, with a bit for each. Returns what was allowed before
+/// and which CPUs there are. Threads that it starts later begin with the same.
+pub fn thread_cpus(cpus: u64) -> Result<(u64, u64), i64> {
+    let (first, second) = syscall_raw(abi::SYSCALL_THREAD_CPUS, cpus, 0, 0, 0, 0, 0);
+    result(first).map(|former| (former, second))
+}
+
+/// How fast a CPU is, with 1024 for the fastest that there can be, and the number of the cluster
+/// that it belongs to.
+pub fn cpu_info(cpu: u64) -> Result<(u64, u64), i64> {
+    let (first, second) = syscall_raw(abi::SYSCALL_CPU_INFO, cpu, 0, 0, 0, 0, 0);
+    result(first).map(|capacity| (capacity, second))
+}
+
 /// Waits until somebody calls `address_wake` for this number, unless it is not `expected` any
 /// more. Look at the number again afterwards, because the wait can also end without a reason.
 /// Fails with `ERR_TIMED_OUT` if the deadline comes first.

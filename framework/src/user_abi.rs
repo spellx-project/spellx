@@ -39,6 +39,8 @@ pub const SYSCALL_ADDRESS_WAIT: u64 = 31;
 pub const SYSCALL_ADDRESS_WAKE: u64 = 32;
 pub const SYSCALL_THREAD_PRIORITY: u64 = 33;
 pub const SYSCALL_THREAD_RESERVE: u64 = 34;
+pub const SYSCALL_THREAD_CPUS: u64 = 35;
+pub const SYSCALL_CPU_INFO: u64 = 36;
 
 /// What `group_limit` and `group_usage` speak of: bytes of memory, programs that run, and the
 /// time that threads have reserved, in thousandths of a CPU. Only `group_usage` knows the time
@@ -106,6 +108,8 @@ pub const MIN_RESERVED: u64 = 50_000;
 pub const MIN_PERIOD: u64 = 500_000;
 pub const MAX_PERIOD: u64 = 1_000_000_000;
 pub const MAX_RESERVED: usize = 500;
+/// For `thread_cpus`: a bit for each CPU, also for those that do not exist.
+pub const ALL_CPUS: u64 = 0xffff_ffff;
 /// Groups inside each other.
 pub const MAX_GROUP_DEPTH: usize = 8;
 

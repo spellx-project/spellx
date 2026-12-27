@@ -29,7 +29,9 @@ const PRIORITIES: u64 = 107;
 const RESERVES: u64 = 108;
 /// Tries to reserve a fifth of a CPU.
 const WANTS_RESERVE: u64 = 109;
-pub const LAST: u64 = WANTS_RESERVE;
+/// Its threads choose their CPUs.
+const CHOOSES_CPUS: u64 = 110;
+pub const LAST: u64 = CHOOSES_CPUS;
 
 const STACK: usize = 16 * 1024;
 const THREADS: usize = 8;
@@ -62,6 +64,7 @@ pub fn run(which: u64) -> ! {
         TAKES_TURNS => takes_turns(),
         PRIORITIES => priorities(),
         RESERVES => reserves(),
+        CHOOSES_CPUS => chooses_cpus(),
         WANTS_RESERVE => {
             let got = runtime::thread_reserve(2 * MS, 10 * MS);
             runtime::exit(match got {
@@ -490,6 +493,7 @@ fn ends_with_threads(code: i64) -> ! {
 extern "C" fn waits_somehow(number: u64) -> ! {
     let _ = runtime::thread_priority(number % 3);
     let _ = runtime::thread_reserve((number + 1) * MS / 2, 10 * MS);
+    let _ = runtime::thread_cpus(1 << (number % 4));
     match number % 5 {
         0 => loop {
             COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -847,4 +851,110 @@ extern "C" fn plays_sound(_: u64) -> ! {
         begin += 10 * MS;
     }
     runtime::thread_exit(0)
+}
+
+fn chooses_cpus() -> ! {
+    let mut failed = 0;
+    let mut check = |number: i64, pass: bool| {
+        if !pass && failed == 0 {
+            failed = number;
+        }
+    };
+    if check_cpus(&mut check).is_err() {
+        check(100, false);
+    }
+    runtime::exit(failed)
+}
+
+/// The kernel checks where the threads run.
+fn check_cpus(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    let (former, online) = runtime::thread_cpus(abi::ALL_CPUS)?;
+    check(1, former == abi::ALL_CPUS && online & 1 != 0);
+    check(2, runtime::thread_cpus(0) == Err(abi::ERR_INVALID_ARGUMENT));
+    let nowhere = !online & abi::ALL_CPUS;
+    check(3, runtime::thread_cpus(nowhere) == Err(abi::ERR_INVALID_ARGUMENT));
+    for cpu in 0..64 {
+        let exists = online >> cpu & 1 != 0;
+        check(4, runtime::cpu_info(cpu).is_ok_and(|(speed, _)| (1..=1024).contains(&speed)) == exists);
+    }
+    check(5, runtime::cpu_info(u64::MAX) == Err(abi::ERR_NOT_FOUND));
+
+    // One thread for each CPU at the same time, and then this one everywhere in turn.
+    let first = 1 << online.trailing_zeros();
+    let threads = start_all(stays_on_one)?;
+    for (number, thread) in threads.into_iter().enumerate() {
+        check(6, thread.wait() == Ok(number as i64));
+    }
+    for cpu in (0..32).filter(|cpu| online >> cpu & 1 != 0) {
+        runtime::thread_cpus(1 << cpu)?;
+        runtime::yield_now()?;
+        runtime::sleep_until(runtime::clock_read() + 100_000, 0)?;
+    }
+
+    // Reserved time moves along, and stays if there is no room.
+    runtime::thread_cpus(first)?;
+    runtime::thread_reserve(4 * MS, 10 * MS)?;
+    if online.count_ones() > 1 {
+        check(7, runtime::thread_cpus(online & !first) == Ok((first, online)));
+        runtime::yield_now()?;
+        check(8, runtime::thread_cpus(abi::ALL_CPUS).is_ok());
+    }
+    runtime::thread_reserve(0, 0)?;
+
+    // Threads that jump around, sleep, and wake each other.
+    COUNTER.store(0, Ordering::Relaxed);
+    for thread in start_all(jumps)? {
+        check(9, thread.wait() == Ok(0));
+    }
+    check(10, COUNTER.load(Ordering::Relaxed) == THREADS as u64);
+    // A new thread begins with the CPUs of the one that starts it.
+    runtime::thread_cpus(first)?;
+    check(11, Thread::start(knows_its_cpus, first, STACK)?.wait() == Ok(0));
+    Ok(())
+}
+
+extern "C" fn stays_on_one(number: u64) -> ! {
+    let (_, online) = runtime::thread_cpus(abi::ALL_CPUS).unwrap_or((0, 1));
+    let bound = 1 << (number % u64::from(online.count_ones()));
+    let result = runtime::thread_cpus(bound);
+    let until = runtime::clock_read() + 20 * MS;
+    while runtime::clock_read() < until {
+        core::hint::spin_loop();
+    }
+    let kept = runtime::thread_cpus(bound) == Ok((bound, online));
+    runtime::thread_exit(if result.is_ok() && kept { number as i64 } else { 99 })
+}
+
+extern "C" fn jumps(number: u64) -> ! {
+    let mut random = Random(0x4a55_4d50 + number);
+    let mut wrong = 0;
+    for _ in 0..200 {
+        // The first CPU is always there.
+        wrong |= i64::from(runtime::thread_cpus(random.below(256) | 1).is_err());
+        let one = runtime::thread_cpus(1 << random.below(8));
+        wrong |= i64::from(!matches!(one, Ok(_) | Err(abi::ERR_INVALID_ARGUMENT)));
+        match random.below(4) {
+            0 => drop(PAIR.lock()),
+            1 => {
+                let _ = runtime::yield_now();
+            }
+            2 => {
+                let time = runtime::clock_read() + random.below(200_000);
+                let _ = runtime::sleep_until(time, 0);
+            }
+            _ => {
+                let mut pair = PAIR.lock();
+                pair.0 += 1;
+                let _ = runtime::yield_now();
+                pair.1 += 1;
+            }
+        }
+    }
+    COUNTER.fetch_add(1, Ordering::Relaxed);
+    runtime::thread_exit(wrong)
+}
+
+extern "C" fn knows_its_cpus(expected: u64) -> ! {
+    let cpus = runtime::thread_cpus(expected);
+    runtime::thread_exit(i64::from(!cpus.is_ok_and(|(former, _)| former == expected)))
 }

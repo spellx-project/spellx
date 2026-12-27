@@ -16,7 +16,7 @@ pub struct Reservation {
 
 impl Reservation {
     /// Fails if the group must not have so much, or if every CPU has promised too much already.
-    fn new(process: &ProcessObject, cpu: usize, parts: usize) -> Option<Self> {
+    fn new(process: &ProcessObject, cpu: usize, cpus: CpuSet, parts: usize) -> Option<Self> {
         let charge = charge_group(process.group.as_deref(), Resource::ReservedTime, parts)?;
         let mut others: Vec<_> = policy::online_cpus()
             .into_iter()
@@ -27,6 +27,7 @@ impl Reservation {
         // It stays where it is if there is room.
         let cpu = core::iter::once(cpu)
             .chain(others.into_iter().map(|(_, id)| id))
+            .filter(|id| cpus.contains(*id))
             .find(|id| take(*id, parts))?;
         Some(Self {
             cpu,
@@ -63,7 +64,9 @@ pub fn reserve(cpu: usize, thread: &ThreadObject, args: [usize; 6]) -> Result<()
     } else {
         let reserve = Reserve::new(budget as u64, period as u64, alarms::now_ns())
             .ok_or(ERR_INVALID_ARGUMENT)?;
-        let reservation = Reservation::new(process, cpu, reserve.parts()).ok_or(ERR_NO_SPACE)?;
+        let cpus = { thread.state.lock().cpus };
+        let reservation =
+            Reservation::new(process, cpu, cpus, reserve.parts()).ok_or(ERR_NO_SPACE)?;
         (Some(reserve), Some(reservation))
     };
     let home = reservation.as_ref().map(|reservation| reservation.cpu);
@@ -76,10 +79,24 @@ pub fn reserve(cpu: usize, thread: &ThreadObject, args: [usize; 6]) -> Result<()
     process.has_priorities.store(true, Ordering::Release);
     lending::settle(process);
     if home.is_some_and(|home| home != cpu) {
-        // The thread moves as soon as it is interrupted.
-        if let Some(scheduler) = cpu_scheduler(cpu) {
-            scheduler.give_way.store(true, Ordering::Release);
-        }
+        leave_soon(cpu);
+    }
+    Ok(())
+}
+
+/// Finds another place for the reserved time of a thread if its CPU is not in `cpus`.
+pub fn move_to(cpu: usize, thread: &ThreadObject, cpus: CpuSet) -> Result<(), i64> {
+    let parts = {
+        let state = thread.state.lock();
+        let reservation = state.reservation.as_ref();
+        reservation
+            .filter(|it| !cpus.contains(it.cpu))
+            .map(|it| it.parts)
+    };
+    if let Some(parts) = parts {
+        let new = Reservation::new(&thread.process, cpu, cpus, parts).ok_or(ERR_NO_SPACE)?;
+        let former = thread.state.lock().reservation.replace(new);
+        drop(former);
     }
     Ok(())
 }

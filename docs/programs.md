@@ -149,6 +149,9 @@ Sound is broken if it comes too late, however urgent it was. For this, a thread 
 such as 1 ms in every 10 ms. Then it gets this, whatever others do. A group may only reserve time after somebody
 with KILL has allowed it with `group_limit`. See [RFC 0020](rfc/0020-reserved-time.md).
 
+The kernel chooses the CPU for a thread. If the program knows better, it limits the choice with `thread_cpus`, and
+`cpu_info` tells how fast each CPU is. See [RFC 0021](rfc/0021-choosing-cpus.md).
+
 ### Partitions
 
 A handle for all disks opens single partitions with `partition_open`. A service that keeps files

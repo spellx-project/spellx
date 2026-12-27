@@ -7,6 +7,7 @@
 | see it run | [Try it](../README.md#try-it) |
 | understand the kernel | [Architecture](ARCHITECTURE.md) |
 | understand what programs can do | [Programs and handles](programs.md) |
+| know what it protects against | [Threat model](threat-model.md) |
 | write a program | [Writing a program](writing-a-program.md) |
 | write a driver | [Writing a driver](writing-a-driver.md) |
 | bring the kernel to another board | [Adding a board](adding-a-board.md) |

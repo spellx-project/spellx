@@ -2,6 +2,8 @@
 
 SpellX is in early development and has no supported releases yet.
 
+The [threat model](docs/threat-model.md) says what the kernel defends and which gaps are known.
+
 ## Reporting a vulnerability
 
 Please do not open a public issue for security problems.

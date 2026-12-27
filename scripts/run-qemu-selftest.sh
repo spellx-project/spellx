@@ -10,6 +10,7 @@ fi
 
 arch="$1"
 light_load="${SELFTEST_LIGHT_LOAD:-0}"
+cpus=4
 repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 
 case "$arch" in
@@ -27,6 +28,14 @@ case "$arch" in
         features="qemu-virt-riscv64"
         qemu_bin="qemu-system-riscv64"
         qemu_args=(-machine virt -cpu "${SELFTEST_CPU:-rv64}")
+        if [[ "${SELFTEST_CPU:-}" == u74 ]]; then
+            # The SiFive U74 of the VisionFive 2. All that rv64 has beyond it is off.
+            cpu="rv64,zba=on,zbb=on,sstc=off,svpbmt=off,svadu=off,svinval=off,svnapot=off"
+            cpu+=",h=off,zbc=off,zbs=off,zfa=off,zawrs=off,zicbom=off,zicboz=off"
+            cpu+=",sv48=off,sv57=off"
+            qemu_args=(-machine virt -cpu "$cpu")
+            cpus=5
+        fi
         ;;
     *)
         echo "error: unsupported architecture '$arch'" >&2
@@ -75,12 +84,22 @@ fi
 
 make_disks "qemu-selftest-$arch" "$initrd"
 
+if [[ "$cpus" == 5 ]]; then
+    # The first CPU of that chip is a small one that no kernel can use.
+    dtb="$repo_root/target/qemu-selftest-$arch-u74.dtb"
+    "$qemu_bin" "${qemu_args[@]}" -machine dumpdtb="$dtb" -m "${SELFTEST_MEMORY:-256M}" \
+        -smp "$cpus" -display none -monitor none -serial none 2>/dev/null
+    fdtput -t s "$dtb" /cpus/cpu@0 status disabled
+    fdtput -t s "$dtb" /cpus/cpu@0 riscv,isa rv64imac_zicntr_zicsr_zifencei_zihpm_zba_zbb
+    qemu_args+=(-dtb "$dtb")
+fi
+
 echo "$("$qemu_bin" --version | sed -n '1p')"
 
 run_until_verdict "$log" "$qemu_bin" \
     "${qemu_args[@]}" \
     -m "${SELFTEST_MEMORY:-256M}" \
-    -smp 4 \
+    -smp "$cpus" \
     -display none \
     -monitor none \
     -serial stdio \
@@ -195,6 +214,15 @@ for expected in \
         exit 1
     fi
 done
+if [[ "$cpus" == 5 ]]; then
+    for expected in "timer: frequency_hz=10000000 set_through=SBI" "svpbmt=off" \
+        "cpu: cpu@0: not usable for the kernel"; do
+        if ! grep -qF -- "$expected" "$log"; then
+            echo "error: the kernel does not take the CPU for a U74: $expected" >&2
+            exit 1
+        fi
+    done
+fi
 reject_failed_tests "$log"
 
 if ! grep -qE 'selftest: stack size=[1-9][0-9]* peak=[1-9][0-9]* pass=true' "$log"; then

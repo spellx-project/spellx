@@ -271,6 +271,8 @@ jobs:
           key: apt-linux-qemu-riscv-${{ hashFiles('ci/apt-packages.txt') }}
       - run: bash ci/install-apt-packages.sh qemu-riscv target/ci-apt/qemu-riscv
       - run: scripts/run-qemu-selftest.sh riscv64
+      # The extensions of the VisionFive 2 and nothing beyond them.
+      - run: SELFTEST_CPU=u74 scripts/run-qemu-selftest.sh riscv64
       - run: SELFTEST_PROFILE=release scripts/run-qemu-selftest.sh riscv64
       - run: SELFTEST_MEMORY=6G scripts/run-qemu-selftest.sh riscv64
       - run: scripts/run-qemu-selftest-wx.sh riscv64

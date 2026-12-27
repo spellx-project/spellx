@@ -64,6 +64,7 @@ These variables change a run:
 | `SELFTEST_LIGHT_LOAD=1` | keeps only one CPU busy during the timer test. Use it on a busy computer, as CI does |
 | `SELFTEST_PROFILE=release` | an optimised kernel |
 | `SELFTEST_CPU=cortex-a76` | another CPU of QEMU. `max` has every feature, also the random instruction |
+| `SELFTEST_CPU=u74` | RISC-V with the extensions of the VisionFive 2: no Sstc, no Svpbmt, and a first CPU that no kernel can use |
 | `SELFTEST_GIC=2` | the interrupt controller of the Galaxy A30s in place of a GICv3 |
 | `SELFTEST_MEMORY=6G` | more memory than the usual 256 MiB |
 

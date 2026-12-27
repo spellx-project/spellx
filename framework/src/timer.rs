@@ -610,19 +610,10 @@ fn init_riscv(fdt: &Fdt<'_>) -> Result<(), TimerError> {
     FREQUENCY.store(frequency, Ordering::Release);
     crate::arch::riscv64::timer_set_frequency(frequency);
 
-    let mut sstc = false;
-    let mut svpbmt = false;
-    for node in fdt.nodes() {
-        for property in ["riscv,isa-extensions", "riscv,isa"] {
-            if let Some(value) = node.property(property) {
-                let text = property_text(value);
-                sstc |= contains_token(text, b"sstc");
-                svpbmt |= contains_token(text, b"svpbmt");
-            }
-        }
-    }
+    let sstc = crate::isa::every_cpu_has(fdt, "sstc");
     crate::arch::riscv64::timer_mark_sstc(sstc);
-    crate::arch::riscv64::set_svpbmt(svpbmt);
+    let setter = if sstc { "stimecmp" } else { "SBI" };
+    crate::info!("timer", "frequency_hz={frequency} set_through={setter}");
     crate::arch::riscv64::clear_sum_mxr();
     crate::arch::riscv64::enable_external_and_timer_interrupts();
     crate::arch::timer_disable();
@@ -637,25 +628,6 @@ fn parse_u32_cells(bytes: &[u8]) -> alloc::vec::Vec<u32> {
         .iter()
         .map(|chunk| u32::from_be_bytes(*chunk))
         .collect()
-}
-
-#[cfg(all(target_os = "none", target_arch = "riscv64"))]
-fn property_text(bytes: &[u8]) -> &[u8] {
-    let end = bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len());
-    bytes.get(..end).unwrap_or(&[])
-}
-
-#[cfg(all(target_os = "none", target_arch = "riscv64"))]
-fn contains_token(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }
 
 fn frequency() -> u64 {

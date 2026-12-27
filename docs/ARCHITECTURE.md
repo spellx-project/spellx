@@ -73,6 +73,11 @@ that of the board, which the build compiles into the kernel. A board can ask for
 `spellx,boot-source = "embedded"` in `/chosen`. The parser reads the blob in place and allocates
 nothing (RFC 0003).
 
+**CPUs.** On RISC-V, the kernel is built for `rv64gc` and leaves out a CPU that lacks a part of that or
+that the devicetree calls disabled, like the small first one of the JH7110. It uses other extensions only
+if all CPUs have them: Sstc for timers and Svpbmt for the memory of devices. Without them, timers go
+through SBI.
+
 ## Memory
 
 ### Where it comes from

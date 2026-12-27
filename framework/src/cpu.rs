@@ -531,45 +531,43 @@ fn detect_boot_hardware_id() -> Option<usize> {
     }
 }
 
+/// All CPUs in the devicetree, also those that the kernel cannot use.
+pub(crate) fn nodes<'a>(fdt: &Fdt<'a>) -> impl Iterator<Item = Node<'a>> {
+    let cpus = fdt.find_by_path("/cpus").map(|cpus| cpus.index());
+    fdt.nodes().filter(move |node| {
+        let device_type = node.property("device_type").unwrap_or(&[]);
+        cpus.is_some()
+            && node.parent_index() == cpus
+            && (device_type.starts_with(b"cpu\0") || node.name().starts_with("cpu@"))
+    })
+}
+
+pub(crate) fn node_hardware_id(cpu: Node<'_>) -> Option<usize> {
+    // Up to two cells. The first one is zero on all known boards.
+    let last = cpu.property("reg")?.last_chunk::<4>()?;
+    usize::try_from(u32::from_be_bytes(*last)).ok()
+}
+
 pub fn init(dtb: &[u8]) -> Result<CpuReport, CpuError> {
     let mut fdt = Fdt::empty();
     fdt.parse_into(dtb)
         .map_err(|_| CpuError::InvalidDevicetree)?;
     let cpus = fdt.find_by_path("/cpus").ok_or(CpuError::NoCpus)?;
 
+    let boot_hw = detect_boot_hardware_id();
     let mut nodes = Vec::new();
-    for node in fdt.nodes() {
-        if node.parent_index() != Some(cpus.index()) {
-            continue;
-        }
-        if node.name() == "cpu-map" || node.name() == "idle-states" || node.name() == "hmp" {
-            continue;
-        }
-        let is_cpu = node.property("device_type").is_some_and(|value| {
-            value.split(|&byte| byte == 0).find(|part| !part.is_empty()) == Some(b"cpu")
-        }) || node.name().starts_with("cpu@");
-        if !is_cpu {
+    for node in self::nodes(&fdt) {
+        let hardware_id = node_hardware_id(node);
+        // The boot CPU runs this, whatever the devicetree says about it.
+        let is_boot = hardware_id.is_some() && hardware_id == boot_hw;
+        if cfg!(target_arch = "riscv64") && !is_boot && !crate::isa::is_usable(node) {
+            crate::info!("cpu", "{}: not usable for the kernel", node.name());
             continue;
         }
         if nodes.len() >= MAX_CPUS {
             return Err(CpuError::TooManyCpus);
         }
-        let hardware_id = node
-            .regions()
-            .next()
-            .map(|region| region.base)
-            .or_else(|| {
-                node.property("reg").and_then(|value| {
-                    if value.len() >= 4 {
-                        let mut bytes = [0u8; 4];
-                        bytes.copy_from_slice(&value[value.len() - 4..]);
-                        Some(u32::from_be_bytes(bytes) as usize)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .unwrap_or(usize::MAX);
+        let hardware_id = hardware_id.unwrap_or(usize::MAX);
         let capacity = node.u32_property("capacity-dmips-mhz").unwrap_or(0);
         nodes.push((
             hardware_id,
@@ -583,7 +581,6 @@ pub fn init(dtb: &[u8]) -> Result<CpuReport, CpuError> {
         return Err(CpuError::NoCpus);
     }
 
-    let boot_hw = detect_boot_hardware_id();
     let boot_position = boot_hw
         .and_then(|hardware| {
             nodes

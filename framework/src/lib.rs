@@ -32,6 +32,7 @@ pub mod handles;
 pub mod initramfs;
 pub mod ipi;
 pub mod irq;
+mod isa;
 #[cfg(all(debug_assertions, any(target_os = "none", test)))]
 mod lock_order;
 #[cfg(not(all(debug_assertions, any(target_os = "none", test))))]

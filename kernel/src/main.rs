@@ -1204,6 +1204,7 @@ fn kmain(context: framework::BootContext) -> ! {
     }
 
     framework::console::write(b"SpellX\n");
+    #[cfg(target_arch = "aarch64")]
     match framework::psci::init_from_dtb(context.devicetree()) {
         Ok(conduit) => framework::info!("psci", "conduit={conduit:?}"),
         Err(error) => framework::warning!("psci", "{error}"),

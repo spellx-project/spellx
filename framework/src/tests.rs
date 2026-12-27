@@ -910,3 +910,104 @@ fn cpu_topology_parses_a30s_eight_core_capacity_fallback() {
         assert_eq!(crate::cpu::cluster(id), 1);
     }
 }
+
+/// The CPUs and the interrupt controller of the JH7110: the first CPU is a small one that the
+/// firmware keeps. `with_lists` adds the newer description of the extensions.
+fn jh7110_dtb(with_lists: bool) -> Vec<u8> {
+    let mut builder = DtbBuilder::new();
+    builder.begin_node("");
+    builder.prop("#address-cells", &cells(&[2]));
+    builder.prop("#size-cells", &cells(&[2]));
+    builder.begin_node("cpus");
+    builder.prop("#address-cells", &cells(&[1]));
+    builder.prop("#size-cells", &cells(&[0]));
+    for hart in 0..3u32 {
+        builder.begin_node(&format!("cpu@{hart}"));
+        builder.prop("device_type", &strings(&["cpu"]));
+        builder.prop("reg", &cells(&[hart]));
+        let (isa, status): (&str, &str) = match hart {
+            0 => ("rv64imac_zba_zbb", "disabled"),
+            _ => ("rv64imafdc_zba_zbb", "okay"),
+        };
+        builder.prop("status", &strings(&[status]));
+        builder.prop("riscv,isa", &strings(&[isa]));
+        if with_lists {
+            let mut list = vec!["i", "m", "a", "c", "zba", "zbb", "sstc"];
+            if hart != 0 {
+                list.extend(["f", "d"]);
+            }
+            if hart == 2 {
+                list.retain(|name| *name != "zbb");
+            }
+            builder.prop("riscv,isa-extensions", &strings(&list));
+        }
+        builder.begin_node("interrupt-controller");
+        builder.prop("#interrupt-cells", &cells(&[1]));
+        builder.prop("phandle", &cells(&[10 + hart]));
+        builder.end_node();
+        builder.end_node();
+    }
+    builder.begin_node("cpu-map");
+    builder.end_node();
+    builder.end_node();
+    builder.begin_node("interrupt-controller@c000000");
+    builder.prop("reg", &cells(&[0, 0xc00_0000, 0, 0x400_0000]));
+    let machine = u32::MAX;
+    let outputs = [10, machine, 11, machine, 11, 9, 12, machine, 12, 9];
+    builder.prop("interrupts-extended", &cells(&outputs));
+    builder.end_node();
+    builder.end_node();
+    builder.end();
+    builder.finish()
+}
+
+#[test]
+fn a_cpu_that_cannot_run_the_kernel_is_left_out() {
+    for with_lists in [false, true] {
+        let dtb = jh7110_dtb(with_lists);
+        let fdt = Fdt::parse(&dtb).unwrap();
+        let usable = |cpu: &crate::fdt::Node<'_>| crate::isa::is_usable(*cpu);
+        assert_eq!(crate::cpu::nodes(&fdt).count(), 3);
+        let harts = crate::cpu::nodes(&fdt).filter(usable);
+        let harts: Vec<_> = harts.filter_map(crate::cpu::node_hardware_id).collect();
+        assert_eq!(harts, [1, 2]);
+    }
+}
+
+#[test]
+fn an_extension_counts_only_if_all_cpus_have_it() {
+    let has = |with_lists, name| {
+        let dtb = jh7110_dtb(with_lists);
+        let fdt = Fdt::parse(&dtb).unwrap();
+        crate::isa::every_cpu_has(&fdt, name)
+    };
+    assert!(has(false, "zbb") && has(false, "f"));
+    assert!(!has(false, "sstc") && !has(false, "zb") && !has(false, "z"));
+    // The list counts if there are both. Only one of the CPUs has Zbb there.
+    assert!(has(true, "sstc") && has(true, "f"));
+    assert!(!has(true, "zbb"));
+}
+
+#[test]
+fn the_string_of_extensions_has_several_forms() {
+    for (isa, sstc, float) in [
+        ("rv64gc_sstc", true, true),
+        ("rv64imafdcsstc", true, true),
+        ("rv64imafdc_zicsr_sstc_svpbmt", true, true),
+        ("rv64imac_zfh_sstcx", false, false),
+        ("rv32imafdc_sstc", false, false),
+        ("", false, false),
+    ] {
+        let mut builder = DtbBuilder::new();
+        builder.begin_node("");
+        builder.prop("riscv,isa", &strings(&[isa]));
+        builder.end_node();
+        builder.end();
+        let dtb = builder.finish();
+        let fdt = Fdt::parse(&dtb).unwrap();
+        let node = fdt.root().unwrap();
+        assert_eq!(crate::isa::has_extension(node, "sstc"), sstc, "{isa}");
+        assert_eq!(crate::isa::has_extension(node, "d"), float, "{isa}");
+        assert_eq!(crate::isa::is_usable(node), float, "{isa}");
+    }
+}

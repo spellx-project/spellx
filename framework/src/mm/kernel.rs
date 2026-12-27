@@ -332,7 +332,9 @@ pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
 
     #[cfg(target_arch = "riscv64")]
     let protections = {
-        let svpbmt = detect_riscv_svpbmt(context.devicetree());
+        let mut fdt = Fdt::empty();
+        let svpbmt = fdt.parse_into(context.devicetree()).is_ok()
+            && crate::isa::every_cpu_has(&fdt, "svpbmt");
         crate::arch::riscv64::set_svpbmt(svpbmt);
         if svpbmt {
             build_riscv::<true>(context, memory, kernel_reserved_start, kernel_reserved_end)?
@@ -1082,30 +1084,6 @@ fn walk_mapped<A: PageTableArch>(root: usize, address: usize) -> bool {
             None => return false,
         };
     }
-}
-
-#[cfg(target_arch = "riscv64")]
-fn detect_riscv_svpbmt(dtb: &[u8]) -> bool {
-    let mut fdt = Fdt::empty();
-    if fdt.parse_into(dtb).is_err() {
-        return false;
-    }
-    for node in fdt.nodes() {
-        for property in ["riscv,isa-extensions", "riscv,isa"] {
-            if let Some(value) = node.property(property) {
-                let end = value
-                    .iter()
-                    .position(|&byte| byte == 0)
-                    .unwrap_or(value.len());
-                if let Some(text) = value.get(..end) {
-                    if text.windows(6).any(|window| window == b"svpbmt") {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

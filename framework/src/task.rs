@@ -2,15 +2,15 @@
 
 //! Asynchronous tasks of the kernel.
 //!
-//! Every CPU has one queue for each priority. A task stays on the CPU it was
-//! spawned on. A queue is a table with a bit for each task that may make progress,
+//! Every CPU has one queue for each priority. A task stays in the queue of the CPU it was
+//! spawned on. While that CPU is switched off, the first CPU serves its queues. A queue is a table with a bit for each task that may make progress,
 //! so waking a task sets a bit: it needs neither memory nor a lock and works from
 //! an interrupt handler.
 
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use crate::cpu::{self, MAX_CPUS};
@@ -56,12 +56,20 @@ impl core::fmt::Display for SpawnError {
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+#[derive(Default)]
+struct Slot {
+    /// Missing while it is polled.
+    task: Option<Task>,
+    /// The task was woken during a poll on another CPU.
+    missed: bool,
+}
+
 struct Queue {
     /// Slots that belong to a task, from the spawn until the task has finished.
     used: AtomicU64,
     /// Tasks to poll.
     ready: AtomicU64,
-    tasks: [SpinLock<Option<Task>>; QUEUE_CAPACITY],
+    tasks: [SpinLock<Slot>; QUEUE_CAPACITY],
 }
 
 impl Queue {
@@ -69,13 +77,50 @@ impl Queue {
         Self {
             used: AtomicU64::new(0),
             ready: AtomicU64::new(0),
-            tasks: [const { SpinLock::new(None) }; QUEUE_CAPACITY],
+            tasks: [const {
+                SpinLock::new(Slot {
+                    task: None,
+                    missed: false,
+                })
+            }; QUEUE_CAPACITY],
         }
     }
 }
 
 static QUEUES: [[Queue; Priority::COUNT]; MAX_CPUS] =
     [const { [const { Queue::new() }; Priority::COUNT] }; MAX_CPUS];
+
+/// The CPUs whose queues the first one serves, as bits.
+static HANDED_OVER: AtomicUsize = AtomicUsize::new(0);
+
+/// Leaves the tasks of this CPU to the first one.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+pub(crate) fn hand_over() {
+    HANDED_OVER.fetch_or(1 << cpu::current_id(), Ordering::SeqCst);
+    // Somebody may have woken one just before and told this CPU.
+    let _ = crate::ipi::send(cpu::boot());
+}
+
+/// Serves the tasks of this CPU here again.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+pub(crate) fn take_back() {
+    HANDED_OVER.fetch_and(!(1 << cpu::current_id()), Ordering::SeqCst);
+}
+
+/// The CPUs whose tasks `cpu` runs.
+fn served_by(cpu: usize) -> impl Iterator<Item = usize> {
+    let mut others = if cpu == cpu::boot() {
+        HANDED_OVER.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    let next = move || {
+        let next = others.trailing_zeros() as usize;
+        (others != 0).then(|| others &= others - 1)?;
+        Some(next)
+    };
+    core::iter::once(cpu).chain(core::iter::from_fn(next))
+}
 
 fn queue(cpu: usize, priority: Priority) -> Option<&'static Queue> {
     QUEUES.get(cpu)?.get(priority.index())
@@ -109,7 +154,10 @@ pub fn spawn(
         }
     };
     if let Some(slot) = queue.tasks.get(index) {
-        *slot.lock() = Some(task);
+        *slot.lock() = Slot {
+            task: Some(task),
+            missed: false,
+        };
     }
     wake(TaskId {
         cpu,
@@ -119,22 +167,23 @@ pub fn spawn(
     Ok(())
 }
 
-/// Whether a task on `cpu` waits to be polled.
+/// Whether a task that `cpu` serves waits to be polled.
 pub fn ready(cpu: usize, priority: Priority) -> bool {
-    queue(cpu, priority).is_some_and(|queue| queue.ready.load(Ordering::Acquire) != 0)
+    served_by(cpu)
+        .filter_map(|owner| queue(owner, priority))
+        .any(|queue| queue.ready.load(Ordering::Acquire) != 0)
 }
 
-/// Polls the tasks of this CPU until none of them can make progress.
-pub fn run_ready(priority: Priority) {
-    let cpu = cpu::current_id();
-    let Some(queue) = queue(cpu, priority) else {
-        return;
-    };
-    loop {
+/// Polls the tasks of this CPU that can make progress, each once. Returns false if there was
+/// none.
+pub fn run_ready(priority: Priority) -> bool {
+    let mut any = false;
+    for cpu in served_by(cpu::current_id()) {
+        let Some(queue) = queue(cpu, priority) else {
+            continue;
+        };
         let mut ready = queue.ready.swap(0, Ordering::AcqRel);
-        if ready == 0 {
-            return;
-        }
+        any |= ready != 0;
         while ready != 0 {
             let index = ready.trailing_zeros() as usize;
             ready &= ready - 1;
@@ -148,6 +197,7 @@ pub fn run_ready(priority: Priority) {
             );
         }
     }
+    any
 }
 
 fn poll(queue: &Queue, id: TaskId) {
@@ -155,14 +205,29 @@ fn poll(queue: &Queue, id: TaskId) {
         return;
     };
     // The lock must not be held during the poll, or the thread could not lose the
-    // CPU. A task is missing here when a late wakeup reaches an empty slot.
-    let Some(mut task) = slot.lock().take() else {
+    // CPU. A task is missing here when a late wakeup reaches an empty slot, or when the first
+    // CPU still polls it while its own one has come back.
+    let task = {
+        let mut slot = slot.lock();
+        slot.missed = slot.task.is_none();
+        slot.task.take()
+    };
+    let Some(mut task) = task else {
         return;
     };
     // SAFETY: the vtable accepts every value and owns nothing.
     let waker = unsafe { Waker::from_raw(raw_waker(id.encode())) };
     match task.as_mut().poll(&mut Context::from_waker(&waker)) {
-        Poll::Pending => *slot.lock() = Some(task),
+        Poll::Pending => {
+            let missed = {
+                let mut slot = slot.lock();
+                slot.task = Some(task);
+                slot.missed
+            };
+            if missed {
+                wake(id);
+            }
+        }
         Poll::Ready(()) => {
             drop(task);
             queue.used.fetch_and(!(1 << id.index), Ordering::Release);
@@ -203,10 +268,15 @@ fn wake(id: TaskId) {
         return;
     };
     queue.ready.fetch_or(1 << id.index, Ordering::AcqRel);
+    // A CPU that hands over its tasks does that first and then tells the first one to look.
+    // Without the fence, both could miss what the other one has written.
+    fence(Ordering::SeqCst);
+    let handed_over = HANDED_OVER.load(Ordering::SeqCst) >> id.cpu & 1 != 0;
+    let server = if handed_over { cpu::boot() } else { id.cpu };
     // An interrupt makes the other CPU look at its queues. This CPU does so on its
     // way back to the scheduler.
-    if id.cpu != cpu::current_id() {
-        let _ = crate::ipi::send(id.cpu);
+    if server != cpu::current_id() {
+        let _ = crate::ipi::send(server);
     }
 }
 
@@ -237,6 +307,10 @@ mod tests {
     // tolerates tasks of others.
     static NORMAL_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    fn run_all(priority: Priority) {
+        while run_ready(priority) {}
+    }
+
     #[test]
     fn a_task_runs_again_after_each_wakeup() {
         let _guard = NORMAL_QUEUE.lock().unwrap();
@@ -250,7 +324,7 @@ mod tests {
         })
         .unwrap();
         assert!(ready(0, Priority::Normal));
-        run_ready(Priority::Normal);
+        run_all(Priority::Normal);
         assert_eq!(steps.load(Ordering::Relaxed), 3);
         assert!(!ready(0, Priority::Normal));
     }
@@ -265,9 +339,9 @@ mod tests {
             spawn(0, Priority::Normal, async {}),
             Err(SpawnError::QueueFull)
         );
-        run_ready(Priority::Normal);
+        run_all(Priority::Normal);
         assert_eq!(spawn(0, Priority::Normal, async {}), Ok(()));
-        run_ready(Priority::Normal);
+        run_all(Priority::Normal);
     }
 
     #[test]
@@ -283,10 +357,43 @@ mod tests {
             }),
         )
         .unwrap();
-        run_ready(Priority::Urgent);
+        run_all(Priority::Urgent);
         kept.lock().take().unwrap().wake();
-        run_ready(Priority::Urgent);
+        run_all(Priority::Urgent);
         assert!(!ready(0, Priority::Urgent));
+    }
+
+    #[test]
+    fn a_wakeup_that_finds_the_task_running_is_not_lost() {
+        let _guard = NORMAL_QUEUE.lock().unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = polls.clone();
+        spawn(
+            0,
+            Priority::Normal,
+            core::future::poll_fn(move |context| {
+                if counter.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return Poll::Ready(());
+                }
+                // Another CPU serves the queue too and finds the slot empty.
+                context.waker().wake_by_ref();
+                assert!(run_ready(Priority::Normal));
+                assert!(!ready(0, Priority::Normal));
+                Poll::Pending
+            }),
+        )
+        .unwrap();
+        run_all(Priority::Normal);
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn the_first_cpu_serves_the_queues_of_those_that_are_off() {
+        HANDED_OVER.store(0b1010, Ordering::Relaxed);
+        assert!(served_by(0).eq([0, 1, 3]));
+        assert!(served_by(2).eq([2]));
+        HANDED_OVER.store(0, Ordering::Relaxed);
+        assert!(served_by(0).eq([0]));
     }
 
     #[test]

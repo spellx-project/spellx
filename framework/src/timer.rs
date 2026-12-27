@@ -683,6 +683,25 @@ pub fn init_cpu() {
     }
 }
 
+/// Takes all deadlines from this CPU, which is about to be switched off. Whoever sleeps wakes up
+/// and sleeps on where it runs then. Interrupts have to be masked.
+pub(crate) fn leave_cpu() {
+    let Some(timer) = cpu_timer(cpu::current_id()) else {
+        return;
+    };
+    timer.tick_deadline.store(u64::MAX, Ordering::Release);
+    timer.watch_deadline.store(u64::MAX, Ordering::Release);
+    loop {
+        let waker = timer.sleeps.lock().pop_reached(u64::MAX);
+        let Some(waker) = waker else {
+            break;
+        };
+        waker.wake();
+    }
+    timer.programmed.store(u64::MAX, Ordering::Release);
+    crate::arch::timer_disable();
+}
+
 pub struct Sleep {
     deadline: u64,
     entry: Entry,
@@ -700,11 +719,16 @@ impl Future for Sleep {
             this.leave();
             return Poll::Ready(());
         }
-        // The task may have been created on another CPU than the one it runs on.
-        let timer = this.timer.or_else(|| {
-            let cpu = cpu::current_id();
-            Some((cpu, cpu_timer(cpu)?))
-        });
+        // The task may have been created on another CPU than the one it runs on, or its CPU was
+        // switched off since the last poll.
+        let cpu = cpu::current_id();
+        if this.timer.is_some_and(|(former, _)| former != cpu) {
+            this.leave();
+            this.timer = None;
+        }
+        let timer = this
+            .timer
+            .or_else(|| cpu_timer(cpu).map(|timer| (cpu, timer)));
         this.timer = timer;
         if let Some((cpu, timer)) = timer {
             // SAFETY: the future is pinned and `drop` takes the entry out. From now on
@@ -726,7 +750,7 @@ impl Future for Sleep {
 impl Sleep {
     fn leave(&mut self) {
         if let Some((cpu, timer)) = self.timer {
-            // SAFETY: this queue is the only one that has seen the entry.
+            // SAFETY: this queue is the last one that has seen the entry.
             let waker = unsafe { timer.sleeps.lock().remove(&self.entry) };
             if waker.is_some() {
                 reprogram_cpu(cpu);

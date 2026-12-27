@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Secondary CPU startup through PSCI CPU_ON and SBI HSM.
+//! Switches CPUs on and off through PSCI or the hart state management of SBI.
 
 use core::fmt;
 use core::mem::size_of;
@@ -20,6 +20,7 @@ pub enum SmpError {
     DeviceTree,
     InvalidTarget,
     AlreadyOnline,
+    FirstCpu,
     Unsupported,
     StartFailed,
     Psci(crate::psci::PsciError),
@@ -35,9 +36,10 @@ impl fmt::Display for SmpError {
             Self::DeviceTree => "invalid devicetree",
             Self::InvalidTarget => "invalid IPI target CPU",
             Self::AlreadyOnline => "CPU is already online",
+            Self::FirstCpu => "the first CPU stays on",
             Self::Unsupported => "secondary CPU bring-up is not supported",
-            Self::StartFailed => "firmware rejected CPU startup",
-            Self::Psci(error) => return write!(f, "firmware rejected CPU startup: {error}"),
+            Self::StartFailed => "the firmware refused",
+            Self::Psci(error) => return write!(f, "the firmware refused: {error}"),
             Self::Timeout => "secondary CPU did not come online",
         })
     }
@@ -197,6 +199,69 @@ fn start_cpu(id: usize) -> Result<bool, SmpError> {
     if cpu::is_online(id) {
         return Ok(false);
     }
+    launch(id)?;
+    if wait_online(id) {
+        Ok(true)
+    } else {
+        Err(SmpError::Timeout)
+    }
+}
+
+/// Switches a CPU on that is off, see `is_off`. It is there once `cpu::is_online` says so.
+pub fn start(id: usize) -> Result<(), SmpError> {
+    let _guard = STARTING.lock();
+    if cpu::is_online(id) {
+        return Err(SmpError::AlreadyOnline);
+    }
+    launch(id)
+}
+
+/// Whether the firmware has switched the CPU off. Its stacks are free only then.
+pub fn is_off(id: usize) -> bool {
+    let hardware_id = cpu::hardware_id(id);
+    #[cfg(target_arch = "aarch64")]
+    {
+        const OFF: u32 = 1;
+        crate::psci::affinity_info(hardware_id as u64, 0) == Ok(OFF)
+    }
+    #[cfg(target_arch = "riscv64")]
+    crate::sbi::hart_is_stopped(hardware_id as u64)
+}
+
+/// Switches the calling CPU off. Its tasks go on on the first one, and so do interrupts of
+/// devices. When it is switched on again, it begins like at the start of the system, with the
+/// hook for secondary CPUs. The caller must not have anything left to do here.
+///
+/// Returns only if that is not possible. Then the CPU goes on as before.
+pub fn stop() -> SmpError {
+    let id = cpu::current_id();
+    if id == cpu::boot() {
+        return SmpError::FirstCpu;
+    }
+    let interrupts = crate::arch::disable_interrupts();
+    crate::timer::leave_cpu();
+    if let Err(error) = crate::irq::move_lines(id, cpu::boot()) {
+        crate::error!("smp", "interrupts of cpu {id} are lost: {error}");
+    }
+    cpu::mark_online(id, false);
+    crate::task::hand_over();
+    #[cfg(target_arch = "aarch64")]
+    let error = match crate::psci::cpu_off() {
+        Ok(()) => SmpError::StartFailed,
+        Err(error) => SmpError::Psci(error),
+    };
+    #[cfg(target_arch = "riscv64")]
+    let error = {
+        crate::sbi::hart_stop();
+        SmpError::StartFailed
+    };
+    crate::task::take_back();
+    cpu::mark_online(id, true);
+    crate::arch::restore_interrupts(interrupts);
+    error
+}
+
+fn launch(id: usize) -> Result<(), SmpError> {
     let root_phys = crate::mm::kernel::kernel_root_physical().ok_or(SmpError::NoKernelRoot)?;
     let high_entry = spellx_secondary_resume as *const () as usize;
     let stack_top = cpu::kernel_stack_top(id);
@@ -260,11 +325,7 @@ fn start_cpu(id: usize) -> Result<bool, SmpError> {
     {
         return Err(SmpError::Unsupported);
     }
-    if wait_online(id) {
-        Ok(true)
-    } else {
-        Err(SmpError::Timeout)
-    }
+    Ok(())
 }
 
 pub fn start_all() -> Result<SmpReport, SmpError> {
@@ -347,6 +408,7 @@ extern "C" fn spellx_secondary_main(cpu_id: usize) -> ! {
     crate::ipi::init_cpu();
     set_stage(cpu_id, 6);
     cpu::mark_online(cpu_id, true);
+    crate::task::take_back();
     set_stage(cpu_id, 7);
     crate::arch::enable_interrupts();
     match SECONDARY_HOOK.get() {

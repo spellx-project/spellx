@@ -50,7 +50,8 @@ impl Entry {
 /// The queue does not keep its entries alive. Whoever inserts one promises that
 ///
 /// - it stays at its address until it was removed or popped, and
-/// - from the first insertion on, only one queue ever gets to see it.
+/// - only one queue at a time gets to see it, so it was removed from the last one before another
+///   inserts it.
 ///
 /// With that, `&mut SleepQueue` is the exclusive access to the links of its entries.
 pub(crate) struct SleepQueue {
@@ -113,7 +114,7 @@ impl SleepQueue {
     ///
     /// # Safety
     ///
-    /// Only this queue may ever have seen the entry.
+    /// This is the last queue that has seen the entry.
     pub(crate) unsafe fn remove(&mut self, entry: &Entry) -> Option<Waker> {
         // SAFETY: the caller promises that this queue is the only one that uses the entry.
         // Its neighbours are linked and therefore alive.

@@ -84,8 +84,8 @@ pub trait IrqController {
 
     fn map_interrupt(&self, specifier: InterruptSpecifier) -> Result<u32, IrqError>;
 
-    /// Sends an interrupt to a linear CPU index from now on. This is called on that CPU before
-    /// every `enable`, so a controller that cannot choose may ignore it.
+    /// Sends an interrupt to a linear CPU index from now on. The line is off, and this is called
+    /// before every `enable`. A controller that cannot choose may ignore it.
     fn set_target(&mut self, _number: u32, _cpu: usize) -> Result<(), IrqError> {
         Ok(())
     }

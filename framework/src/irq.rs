@@ -5,7 +5,7 @@
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
@@ -64,10 +64,15 @@ unsafe impl Send for ControllerHolder {}
 
 static CONTROLLER: SpinLock<Option<ControllerHolder>> = SpinLock::new(None);
 
+/// Instead of a CPU, for a line that is off.
+const NOBODY: usize = usize::MAX;
+
 struct IrqSlot {
     pending: AtomicBool,
     /// Interrupts in a row for which the driver found no reason.
     useless: AtomicU32,
+    /// The CPU that gets the next interrupt. Changes under the lock of the controller.
+    target: AtomicUsize,
     waker: IrqSpinLock<Option<Waker>>,
 }
 
@@ -76,6 +81,7 @@ impl IrqSlot {
         Self {
             pending: AtomicBool::new(false),
             useless: AtomicU32::new(0),
+            target: AtomicUsize::new(NOBODY),
             waker: IrqSpinLock::new(None),
         }
     }
@@ -140,13 +146,16 @@ impl Irq {
 
     pub fn enable(&self) -> Result<(), IrqError> {
         with_controller(|controller| {
-            controller.set_target(self.number, cpu::current_id())?;
+            send_here(controller, self.number)?;
             controller.enable(self.number)
         })?
     }
 
     pub fn disable(&self) -> Result<(), IrqError> {
-        with_controller(|controller| controller.disable(self.number))?
+        with_controller(|controller| {
+            set_target(self.number, NOBODY);
+            controller.disable(self.number)
+        })?
     }
 
     pub fn set_priority(&self, priority: u8) -> Result<(), IrqError> {
@@ -219,9 +228,23 @@ impl Drop for IrqWait<'_> {
     }
 }
 
+fn set_target(number: u32, cpu: usize) {
+    if let Some(slot) = SLOTS.get(number as usize) {
+        slot.target.store(cpu, Ordering::Relaxed);
+    }
+}
+
+/// Has the interrupts of a line arrive at this CPU.
+fn send_here(controller: &mut dyn IrqController, number: u32) -> Result<(), IrqError> {
+    let cpu = cpu::current_id();
+    controller.set_target(number, cpu)?;
+    set_target(number, cpu);
+    Ok(())
+}
+
 fn activate(number: u32) -> Result<(), IrqError> {
     with_controller(|controller| {
-        controller.set_target(number, cpu::current_id())?;
+        send_here(controller, number)?;
         controller.set_priority(number, 1)?;
         controller.enable(number)
     })?
@@ -229,7 +252,26 @@ fn activate(number: u32) -> Result<(), IrqError> {
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn activate_number(number: u32) -> Result<(), IrqError> {
-    activate(number)
+    activate(number)?;
+    // Every CPU has its own, so it never moves.
+    set_target(number, NOBODY);
+    Ok(())
+}
+
+/// Sends the interrupts of devices that would arrive at `from` to another CPU.
+pub(crate) fn move_lines(from: usize, to: usize) -> Result<(), IrqError> {
+    with_controller(|controller| {
+        for (number, slot) in (0..).zip(&SLOTS) {
+            if slot.target.load(Ordering::Relaxed) == from {
+                // One that has arrived in the meantime stays pending while the line is off.
+                controller.disable(number)?;
+                controller.set_target(number, to)?;
+                slot.target.store(to, Ordering::Relaxed);
+                controller.enable(number)?;
+            }
+        }
+        Ok(())
+    })?
 }
 
 fn with_controller<T>(body: impl FnOnce(&mut dyn IrqController) -> T) -> Result<T, IrqError> {
@@ -323,6 +365,7 @@ pub(crate) fn dispatch() {
         } else {
             crate::arch::without_interrupts(|| {
                 if let Some(holder) = CONTROLLER.lock().as_mut() {
+                    set_target(number, NOBODY);
                     let _ = holder.0.as_mut().disable(number);
                 }
             });

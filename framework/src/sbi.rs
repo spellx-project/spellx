@@ -4,6 +4,11 @@
 
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 fn ecall(extension: u64, arg0: u64, arg1: u64, arg2: u64) -> (isize, isize) {
+    call(extension, 0, [arg0, arg1, arg2])
+}
+
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+fn call(extension: u64, function: u64, [arg0, arg1, arg2]: [u64; 3]) -> (isize, isize) {
     let error: isize;
     let value: isize;
     // SAFETY: OpenSBI implements the standard SBI calling convention; the
@@ -14,7 +19,7 @@ fn ecall(extension: u64, arg0: u64, arg1: u64, arg2: u64) -> (isize, isize) {
             inlateout("a0") arg0 => error,
             inlateout("a1") arg1 => value,
             in("a2") arg2,
-            in("a6") 0u64,
+            in("a6") function,
             in("a7") extension,
             options(nostack, preserves_flags)
         );
@@ -61,10 +66,25 @@ pub fn send_ipi(hart_mask: u64) {
     }
 }
 
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+const HART_STATE_MANAGEMENT: u64 = 0x48_53_4d;
+
+/// Switches the calling hart off. Returns only if the firmware refuses.
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+pub(crate) fn hart_stop() {
+    let _ = call(HART_STATE_MANAGEMENT, 1, [0; 3]);
+}
+
+#[cfg(all(target_os = "none", target_arch = "riscv64"))]
+pub(crate) fn hart_is_stopped(hartid: u64) -> bool {
+    const STOPPED: isize = 1;
+    call(HART_STATE_MANAGEMENT, 2, [hartid, 0, 0]) == (0, STOPPED)
+}
+
 pub fn hart_start(hartid: u64, start_addr: u64, opaque: u64) -> Result<(), isize> {
     #[cfg(all(target_os = "none", target_arch = "riscv64"))]
     {
-        let (error, _) = ecall(0x48_53_4d, hartid, start_addr, opaque);
+        let (error, _) = ecall(HART_STATE_MANAGEMENT, hartid, start_addr, opaque);
         if error == 0 {
             Ok(())
         } else {

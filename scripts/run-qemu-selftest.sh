@@ -131,6 +131,8 @@ for expected in \
     "selftest: ring handle transfer pass=true" \
     "selftest: user selftests pass=true" \
     "selftest: boot initramfs pass=true" \
+    "selftest: read-only memory tables=" \
+    "writable=0 pass=true" \
     "selftest: init loader missing=true malformed=true write_execute=true pass=true" \
     "selftest: display full_us=" \
     "rejected=true reclaimed=true pass=true" \

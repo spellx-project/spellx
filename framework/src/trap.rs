@@ -266,15 +266,16 @@ pub type UserTrapHandler = fn(&mut TrapFrame, UserEvent) -> UserAction;
     target_os = "none",
     any(target_arch = "aarch64", target_arch = "riscv64")
 ))]
-static USER_HANDLER: crate::spin::SpinLock<Option<UserTrapHandler>> =
-    crate::spin::SpinLock::new(None);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
+static USER_HANDLER: crate::boot_value::BootValue<UserTrapHandler> =
+    crate::boot_value::BootValue::new();
 
 #[cfg(all(
     target_os = "none",
     any(target_arch = "aarch64", target_arch = "riscv64")
 ))]
 pub fn set_user_trap_handler(handler: UserTrapHandler) {
-    *USER_HANDLER.lock() = Some(handler);
+    USER_HANDLER.set(handler);
 }
 
 #[cfg(all(
@@ -282,10 +283,7 @@ pub fn set_user_trap_handler(handler: UserTrapHandler) {
     any(target_arch = "aarch64", target_arch = "riscv64")
 ))]
 fn dispatch_user_trap(frame: &mut TrapFrame, event: UserEvent) {
-    // Copy the handler out first: a guard in the match would stay locked for
-    // the whole trap and serialise every CPU.
-    let handler = *USER_HANDLER.lock();
-    let action = match handler {
+    let action = match USER_HANDLER.get() {
         Some(handler) => handler(frame, event),
         None => UserAction::Leave,
     };

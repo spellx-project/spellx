@@ -6,6 +6,7 @@ use core::fmt;
 use core::mem::size_of;
 use core::time::Duration;
 
+use crate::boot_value::BootValue;
 use crate::cpu;
 use crate::spin::SpinLock;
 
@@ -84,7 +85,8 @@ impl SecondaryParams {
 static mut SPELLX_BOOT_PARAMS: [SecondaryParams; cpu::MAX_CPUS] =
     [const { SecondaryParams::empty() }; cpu::MAX_CPUS];
 const _: () = assert!(size_of::<SecondaryParams>() == 64);
-static SECONDARY_HOOK: SpinLock<Option<fn(usize) -> !>> = SpinLock::new(None);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
+static SECONDARY_HOOK: BootValue<fn(usize) -> !> = BootValue::new();
 static STARTING: SpinLock<()> = SpinLock::new(());
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
@@ -109,7 +111,7 @@ extern "C" {
 }
 
 pub fn set_secondary_hook(hook: fn(usize) -> !) {
-    *SECONDARY_HOOK.lock() = Some(hook);
+    SECONDARY_HOOK.set(hook);
 }
 
 fn params_pointer(id: usize) -> Option<*mut SecondaryParams> {
@@ -347,8 +349,7 @@ extern "C" fn spellx_secondary_main(cpu_id: usize) -> ! {
     cpu::mark_online(cpu_id, true);
     set_stage(cpu_id, 7);
     crate::arch::enable_interrupts();
-    let hook = *SECONDARY_HOOK.lock();
-    match hook {
+    match SECONDARY_HOOK.get() {
         Some(hook) => hook(cpu_id),
         None => loop {
             crate::arch::enable_interrupts();

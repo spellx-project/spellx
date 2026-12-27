@@ -151,7 +151,9 @@ impl PerCpu {
 }
 
 static PER_CPU: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static BOOT_CPU: AtomicUsize = AtomicUsize::new(0);
 static IPI_PING: AtomicBool = AtomicBool::new(false);
 static IPI_ACK_TICKS: AtomicU64 = AtomicU64::new(0);

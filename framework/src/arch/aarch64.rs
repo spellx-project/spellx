@@ -466,6 +466,20 @@ pub fn flush_user_tlb() {
     }
 }
 
+/// Makes changed page-table entries take effect on all CPUs.
+pub fn flush_tlb() {
+    // SAFETY: dropping cached translations is always allowed.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 pub fn tlb_flush_all() {
     // SAFETY: invalidating all EL1 stage-1 translations is safe and required
     // after replacing the page tables.

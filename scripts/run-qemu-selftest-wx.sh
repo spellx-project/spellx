@@ -41,52 +41,65 @@ cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root
     --target "$target" --bin spellx --features "$features,selftest-wx"
 
 kernel="$repo_root/target/$target/debug/spellx"
-log="$repo_root/target/qemu-selftest-wx-$arch.log"
+if [[ "$arch" == aarch64 ]]; then
+    # QEMU passes the command line only to a kernel that is no ELF file.
+    "$repo_root/scripts/raw-kernel-image.sh" "$kernel" "$kernel.bin"
+    kernel="$kernel.bin"
+fi
 mkdir -p "$repo_root/target"
 
 echo "$("$qemu_bin" --version | sed -n '1p')"
 
-status=0
-set +e
-timeout "${QEMU_TIMEOUT:-8}" "$qemu_bin" \
-    "${qemu_args[@]}" \
-    -m 128M \
-    -smp 4 \
-    -display none \
-    -monitor none \
-    -serial stdio \
-    -kernel "$kernel" >"$log" 2>&1
-status=$?
-set -e
+# Starts the kernel, which writes to one read-only place, and checks its report.
+check_write() {
+    local option="$1" name="$2" log="$repo_root/target/qemu-selftest-wx-$arch-$2.log" status=0
+    set +e
+    timeout "${QEMU_TIMEOUT:-8}" "$qemu_bin" \
+        "${qemu_args[@]}" \
+        -m 128M \
+        -smp 4 \
+        -display none \
+        -monitor none \
+        -serial stdio \
+        -append "write=$option" \
+        -kernel "$kernel" >"$log" 2>&1
+    status=$?
+    set -e
 
-cat "$log"
+    cat "$log"
 
-if [[ "$status" -ne 0 && "$status" -ne 124 ]]; then
-    echo "error: qemu exited with unexpected status $status" >&2
-    exit 1
-fi
+    if [[ "$status" -ne 0 && "$status" -ne 124 ]]; then
+        echo "error: qemu exited with unexpected status $status" >&2
+        exit 1
+    fi
 
-if ! grep -qF -- "selftest: writing kernel text" "$log"; then
-    echo "error: text-write selftest did not start" >&2
-    exit 1
-fi
+    if ! grep -qF -- "selftest: writing $name" "$log"; then
+        echo "error: the write to $name did not start" >&2
+        exit 1
+    fi
 
-fault_lines="$(grep -c "$fault_pattern" "$log" || true)"
-if [[ "$fault_lines" -ne 1 ]]; then
-    echo "error: expected exactly one permission fault report line, found $fault_lines" >&2
-    exit 1
-fi
+    local fault_lines
+    fault_lines="$(grep -c "$fault_pattern" "$log" || true)"
+    if [[ "$fault_lines" -ne 1 ]]; then
+        echo "error: expected exactly one permission fault report line, found $fault_lines" >&2
+        exit 1
+    fi
 
-if grep -qF "kernel text write did not fault" "$log"; then
-    echo "error: kernel text write was not rejected" >&2
-    exit 1
-fi
+    if grep -qF "the write did not fault" "$log"; then
+        echo "error: the write to $name was not rejected" >&2
+        exit 1
+    fi
 
-# The report names the function that wrote and the ones that called it.
-if ! grep -aA3 '^backtrace:' "$log" | grep ' framework::mm::kernel::selftest_write_text+0x' >/dev/null \
-    || ! grep -aA12 '^backtrace:' "$log" | grep ' spellx_entry+0x' >/dev/null; then
-    echo "error: the backtrace does not lead from the write to the entry of the kernel" >&2
-    exit 1
-fi
+    # The report names the function that wrote and the ones that called it.
+    if ! grep -aA3 '^backtrace:' "$log" | grep ' framework::mm::kernel::selftest_write_read_only+0x' >/dev/null \
+        || ! grep -aA12 '^backtrace:' "$log" | grep ' spellx_entry+0x' >/dev/null; then
+        echo "error: the backtrace does not lead from the write to the entry of the kernel" >&2
+        exit 1
+    fi
+}
+
+check_write text Text
+check_write page-table PageTable
+check_write sealed Sealed
 
 echo "selftest-wx $arch passed"

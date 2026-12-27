@@ -601,23 +601,24 @@ async fn measure_intervals(allowed_off: u32) -> framework::timer::TimerIntervals
     }
 }
 
+#[cfg(feature = "selftest")]
+static CALLS: framework::spin::IrqSpinLock<Option<framework::log::Text<4096>>> =
+    framework::spin::IrqSpinLock::new(None);
+
+/// Keeps the list of calls, from the timer interrupt.
+#[cfg(feature = "selftest")]
+fn keep_calls(_: usize) -> Duration {
+    let mut text = framework::log::Text::new();
+    framework::backtrace::write(&mut text);
+    *CALLS.lock() = Some(text);
+    Duration::MAX
+}
+
 /// An interrupt has to find the function that it interrupted, and the one that called it.
 #[cfg(feature = "selftest")]
 #[inline(never)]
 fn calls_behind_an_interrupt() -> bool {
-    use framework::log::Text;
-    use framework::spin::IrqSpinLock;
-
-    static CALLS: IrqSpinLock<Option<Text<4096>>> = IrqSpinLock::new(None);
-
-    fn look(_: usize) -> Duration {
-        let mut text = Text::new();
-        framework::backtrace::write(&mut text);
-        *CALLS.lock() = Some(text);
-        Duration::MAX
-    }
-
-    framework::timer::watch(look);
+    framework::timer::watch();
     let start = framework::arch::timer_counter();
     let limit = framework::timer::Timer::frequency_hz();
     let calls = loop {
@@ -752,6 +753,13 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     userland::warm_up();
     let dma = framework::dma::selftest();
     print_args(format_args!("selftest: dma cache maintenance pass={dma}\n"));
+    let read_only = framework::mm::read_only_report();
+    let read_only_ok =
+        read_only.tables > 0 && read_only.sealed_pages > 0 && read_only.writable == 0;
+    print_args(format_args!(
+        "selftest: read-only memory tables={} sealed_pages={} writable={} pass={read_only_ok}\n",
+        read_only.tables, read_only.sealed_pages, read_only.writable
+    ));
     let user_frames_before = framework::mm::frame::GLOBAL.stats();
     let objects_before = framework::mm::heap::objects();
     let user_init_ok =
@@ -997,6 +1005,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && user_fault_ok
         && user_preempt_ok
         && registers
+        && read_only_ok
         && kernel_tasks.pass
         && sleeps_ok
         && calls_ok
@@ -1198,8 +1207,14 @@ fn kmain(context: framework::BootContext) -> ! {
     {
         #[cfg(feature = "selftest-wx")]
         {
-            framework::console::write(b"selftest: writing kernel text\n");
-            framework::mm::selftest_write_text();
+            use framework::mm::ReadOnlyPlace::{PageTable, Sealed, Text};
+            let place = match context.command_line {
+                Some("write=page-table") => PageTable,
+                Some("write=sealed") => Sealed,
+                _ => Text,
+            };
+            print_args(format_args!("selftest: writing {place:?}\n"));
+            framework::mm::selftest_write_read_only(place);
         }
 
         #[cfg(not(feature = "selftest-wx"))]
@@ -1220,8 +1235,16 @@ fn kmain(context: framework::BootContext) -> ! {
 
             framework::timer::init_cpu();
             userland::init_trap_handler();
+            #[cfg(feature = "selftest")]
+            framework::timer::set_watch_hook(keep_calls);
+            #[cfg(not(feature = "selftest"))]
+            framework::timer::set_watch_hook(stuck::check_others);
             framework::smp::set_secondary_hook(userland::secondary_loop);
             userland::start_tasks();
+            // The last moment for it: the next CPUs come with TLBs of their own.
+            if !framework::mm::seal() {
+                print_args(format_args!("memory: some constants stay writable\n"));
+            }
             arch::enable_interrupts();
             let smp_result = framework::smp::start_all();
             #[cfg(not(feature = "selftest"))]

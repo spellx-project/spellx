@@ -14,8 +14,11 @@ const PAINT_PATTERN: u64 = 0xa5a5_a5a5_a5a5_a5a5;
 #[cfg(target_os = "none")]
 const PAINT_MARGIN: usize = 1024;
 
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static STACK_START: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static STACK_TOP: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static PAINT_SP: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_os = "none")]

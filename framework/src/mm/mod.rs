@@ -20,6 +20,6 @@ pub use paging::{
 pub(crate) use kernel::is_stack;
 #[cfg(target_os = "none")]
 pub use kernel::{
-    flush_memory_range, protections, selftest_write_text, virtual_page_mapped, MemoryInfo, MmError,
-    Protections,
+    flush_memory_range, protections, read_only_report, seal, selftest_write_read_only,
+    virtual_page_mapped, MemoryInfo, MmError, Protections, ReadOnlyPlace, ReadOnlyReport,
 };

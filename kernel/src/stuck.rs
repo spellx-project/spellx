@@ -139,16 +139,10 @@ pub fn check(cpu: usize, limit: Duration) -> Option<Report> {
     None
 }
 
-/// Lets this CPU check the others from now on.
-#[cfg(not(feature = "selftest"))]
-pub fn start_watching() {
-    framework::timer::watch(check_others);
-}
-
 /// Runs in the timer interrupt, because a lock that is never released soon holds up all
 /// CPUs. Returns when to check again.
 #[cfg(not(feature = "selftest"))]
-fn check_others(own: usize) -> Duration {
+pub fn check_others(own: usize) -> Duration {
     static IDLE_ROUNDS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
     let others = || (0..cpu::count()).filter(|cpu| *cpu != own && cpu::is_online(*cpu));

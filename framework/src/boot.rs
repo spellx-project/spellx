@@ -14,7 +14,9 @@ const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_HEADER_LEN: usize = 40;
 const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
 
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static CURRENT_DTB_POINTER: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static CURRENT_DTB_LEN: AtomicUsize = AtomicUsize::new(0);
 
 struct FirmwareDtbCopy(UnsafeCell<[u8; MAX_DTB_SIZE]>);
@@ -580,6 +582,7 @@ struct CurrentBoard(UnsafeCell<BoardDescription>);
 // handler runs, and is only copied out afterwards.
 unsafe impl Sync for CurrentBoard {}
 
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static CURRENT_BOARD: CurrentBoard = CurrentBoard(UnsafeCell::new(BoardDescription::EMPTY));
 
 fn store_current_board(board: BoardDescription) {

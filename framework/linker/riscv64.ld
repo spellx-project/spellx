@@ -50,6 +50,15 @@ SECTIONS
         __got_end = .;
     }
 
+    /* What only changes while the kernel starts. Read-only from then on. */
+    . = ALIGN(4096);
+    .sealed : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
+        __sealed_start = .;
+        *(.sealed)
+        . = ALIGN(4096);
+        __sealed_end = .;
+    }
+
     . = ALIGN(4096);
     .data : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
         __data_start = .;
@@ -61,6 +70,8 @@ SECTIONS
     .bss (NOLOAD) : AT(KERNEL_PHYS_BASE + (. - KERNEL_VIRT_BASE)) {
         __bss_start = .;
         KEEP(*(.bss.boot))
+        . = ALIGN(4096);
+        __boot_tables_end = .;
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(16);

@@ -4839,7 +4839,7 @@ pub fn start_tasks() {
     let _ = framework::task::spawn(cpu, Priority::Urgent, stuck::answer(cpu));
     #[cfg(not(feature = "selftest"))]
     if cpu < 2 {
-        stuck::start_watching();
+        timer::watch();
     }
 }
 

@@ -5,8 +5,8 @@
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::boot_value::BootValue;
 use crate::cpu;
-use crate::spin::IrqSpinLock;
 
 pub const IPI_NUMBER: u32 = 0;
 
@@ -30,10 +30,11 @@ impl fmt::Display for IpiError {
 /// The CPUs that have been asked for the calls they are in, as bits.
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 
-static HANDLER: IrqSpinLock<Option<fn()>> = IrqSpinLock::new(None);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
+static HANDLER: BootValue<fn()> = BootValue::new();
 
 pub fn set_handler(handler: fn()) {
-    *HANDLER.lock() = Some(handler);
+    HANDLER.set(handler);
 }
 
 pub fn init_cpu() {
@@ -117,8 +118,7 @@ pub(crate) fn handle() {
         any(target_arch = "aarch64", target_arch = "riscv64")
     ))]
     answer_with_calls(cpu_id);
-    let handler = *HANDLER.lock();
-    if let Some(handler) = handler {
+    if let Some(handler) = HANDLER.get() {
         handler();
     }
 }

@@ -20,6 +20,7 @@ const CONDUIT_NONE: u8 = 0;
 const CONDUIT_SMC: u8 = 1;
 const CONDUIT_HVC: u8 = 2;
 
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static CONDUIT: AtomicU8 = AtomicU8::new(CONDUIT_NONE);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

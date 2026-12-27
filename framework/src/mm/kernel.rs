@@ -33,6 +33,10 @@ const WINDOW_BASE: usize = 0xffff_fff8_0000_0000;
 const DIRECT_MAP_LEN: usize = DEVICE_MAP_BASE - DIRECT_MAP_BASE;
 const DEVICE_MAP_LEN: usize = WINDOW_BASE - DEVICE_MAP_BASE;
 
+/// The part of the window that is in use. One entry of the root covers it on every
+/// architecture, because the root cannot change any more.
+const WINDOW_LEN: usize = 1 << 30;
+
 /// Pages already handed out from the window for mappings made at runtime, guard
 /// pages included.
 static WINDOW_PAGES: SpinLock<usize> = SpinLock::new(0);
@@ -54,9 +58,12 @@ unsafe extern "C" {
     static __rodata_end: u8;
     static __got_start: u8;
     static __got_end: u8;
+    static __sealed_start: u8;
+    static __sealed_end: u8;
     static __data_start: u8;
     static __data_end: u8;
     static __bss_start: u8;
+    static __boot_tables_end: u8;
     static __bss_end: u8;
     static __stack_start: u8;
     static __stack_top: u8;
@@ -66,9 +73,13 @@ unsafe extern "C" {
     static __boot_l0_low: u8;
 }
 
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static MMU_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static ROOT_PHYSICAL: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static PROTECTION_BITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static KERNEL_VIRT_OFFSET_RUNTIME: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn kernel_root_physical() -> Option<usize> {
@@ -201,6 +212,28 @@ impl TableStorage for KernelStorage {
     }
 }
 
+/// Runs the code with the page table of the kernel in `$table`.
+macro_rules! with_kernel_table {
+    ($storage:expr, |$table:ident| $body:block) => {
+        if let Some(root) = kernel_root_physical() {
+            #[cfg(target_arch = "aarch64")]
+            {
+                #[allow(unused_mut)]
+                let mut $table = PageTable::<paging::AArch64, _>::from_root($storage, root);
+                $body
+            }
+            #[cfg(target_arch = "riscv64")]
+            if crate::arch::riscv64::has_svpbmt() {
+                let mut $table = PageTable::<paging::RiscV<true>, _>::from_root($storage, root);
+                $body
+            } else {
+                let mut $table = PageTable::<paging::RiscV<false>, _>::from_root($storage, root);
+                $body
+            }
+        }
+    };
+}
+
 macro_rules! symbol {
     ($name:ident) => {{
         // Linker symbols are addresses fixed by the linker script.
@@ -290,6 +323,7 @@ pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
             kernel_reserved_end,
         )?;
         map_devices::<paging::AArch64, _>(&mut table, context)?;
+        protect_fixed_memory(&mut table, context)?;
         let root = table.root();
         activate_aarch64(root)
     };
@@ -325,6 +359,7 @@ fn build_riscv<const SVPBMT: bool>(
         kernel_reserved_end,
     )?;
     map_devices::<paging::RiscV<SVPBMT>, _>(&mut table, context)?;
+    protect_fixed_memory(&mut table, context)?;
     let root = table.root();
     Ok(activate_riscv(root, SVPBMT))
 }
@@ -375,9 +410,23 @@ fn map_kernel_sections<A: PageTableArch, S: TableStorage>(
         symbol!(__data_end),
         Mapping::ReadWrite,
     )?;
+    // `seal` makes this read-only.
+    map_section::<A, S>(
+        table,
+        symbol!(__sealed_start),
+        symbol!(__sealed_end),
+        Mapping::ReadWrite,
+    )?;
+    // The page tables that every CPU starts with. The first CPU wrote them before this.
     map_section::<A, S>(
         table,
         symbol!(__bss_start),
+        symbol!(__boot_tables_end),
+        Mapping::ReadOnly,
+    )?;
+    map_section::<A, S>(
+        table,
+        symbol!(__boot_tables_end),
         symbol!(__bss_end),
         Mapping::ReadWrite,
     )?;
@@ -554,6 +603,117 @@ fn map_devices<A: PageTableArch, S: TableStorage>(
     Ok(())
 }
 
+/// Takes away the permission to write to the initramfs and to all page tables that no
+/// longer change, before the tables are in use. Only the tables of the window stay
+/// writable, because stacks are mapped there later.
+fn protect_fixed_memory<A: PageTableArch, S: TableStorage>(
+    table: &mut PageTable<A, S>,
+    context: &BootContext,
+) -> Result<(), MmError> {
+    table.reserve(WINDOW_BASE)?;
+    if let Some(initramfs) = context.initramfs {
+        // Other data can share the first and the last page.
+        let end = align_down(initramfs.base.saturating_add(initramfs.len));
+        for page in (align_up(initramfs.base)?..end).step_by(FRAME_SIZE) {
+            if let Err(error) = table.protect_page(DIRECT_MAP_BASE + page, Mapping::ReadOnly) {
+                crate::log::global().error(format_args!("initramfs: stays writable: {error}"));
+                break;
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        table.visit_tables(WINDOW_BASE, &mut |table, address| {
+            let address = DIRECT_MAP_BASE + address;
+            if table.mapping_at(address) != Some(Mapping::ReadOnly) {
+                table.protect_page(address, Mapping::ReadOnly)?;
+                changed = true;
+            }
+            Ok(())
+        })?;
+        // Splitting a block adds tables, which need the same.
+        if !changed {
+            return Ok(());
+        }
+    }
+}
+
+/// Drops what the TLBs know about the kernel. On RISC-V only that of this CPU.
+fn flush_kernel_tlb() {
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::aarch64::flush_tlb();
+    #[cfg(target_arch = "riscv64")]
+    crate::arch::riscv64::flush_tlb();
+}
+
+/// Reaches tables that are read-only by mapping them a second time for a moment.
+struct ProtectedStorage;
+
+impl TableStorage for ProtectedStorage {
+    fn alloc_table(&mut self) -> Option<usize> {
+        None
+    }
+
+    fn read_entry(&self, table: usize, index: usize) -> u64 {
+        KernelStorage.read_entry(table, index)
+    }
+
+    fn write_entry(&mut self, table: usize, index: usize, value: u64) {
+        let Some(page) = map_in_window(table, 1, Mapping::ReadWrite) else {
+            return;
+        };
+        // SAFETY: the page was just mapped writable, holds a table and is dropped below.
+        unsafe { core::ptr::write_volatile((page + index * 8) as *mut u64, value) };
+        with_kernel_table!(KernelStorage, |table| {
+            let _ = table.unmap_page(page);
+        });
+        flush_kernel_tlb();
+    }
+}
+
+/// Makes the values that only change while the kernel starts read-only. The first CPU
+/// calls this before it starts the others, so no other TLB can hold the old permission.
+/// Returns false if a page stayed writable.
+pub fn seal() -> bool {
+    let mut sealed = true;
+    for page in (symbol!(__sealed_start)..symbol!(__sealed_end)).step_by(FRAME_SIZE) {
+        with_kernel_table!(ProtectedStorage, |table| {
+            sealed &= table.protect_page(page, Mapping::ReadOnly).is_ok()
+                && table.mapping_at(page) == Some(Mapping::ReadOnly);
+        });
+    }
+    flush_kernel_tlb();
+    sealed
+}
+
+/// What cannot be written any more, for the selftest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadOnlyReport {
+    pub tables: usize,
+    pub sealed_pages: usize,
+    /// Pages of either kind that can still be written.
+    pub writable: usize,
+}
+
+/// Looks up all page tables that do not change and all sealed pages in the page tables.
+pub fn read_only_report() -> ReadOnlyReport {
+    let mut report = ReadOnlyReport::default();
+    with_kernel_table!(KernelStorage, |table| {
+        let _ = table.visit_tables(WINDOW_BASE, &mut |table, address| {
+            report.tables += 1;
+            let mapping = table.mapping_at(DIRECT_MAP_BASE + address);
+            report.writable += usize::from(mapping != Some(Mapping::ReadOnly));
+            Ok(())
+        });
+        for page in (symbol!(__sealed_start)..symbol!(__sealed_end)).step_by(FRAME_SIZE) {
+            report.sealed_pages += 1;
+            let mapping = table.mapping_at(page);
+            report.writable += usize::from(mapping != Some(Mapping::ReadOnly));
+        }
+    });
+    report
+}
+
 fn map_device_window<A: PageTableArch, S: TableStorage>(
     table: &mut PageTable<A, S>,
     start: usize,
@@ -590,23 +750,19 @@ pub(crate) fn map_uncached(physical: usize, len: usize) -> Option<usize> {
 
 /// Maps `pages` behind an unmapped page.
 fn map_in_window(physical: usize, pages: usize, mapping: Mapping) -> Option<usize> {
-    let root = kernel_root_physical()?;
     let mut used = WINDOW_PAGES.lock();
-    let base = WINDOW_BASE.checked_add(used.checked_add(1)?.checked_mul(FRAME_SIZE)?)?;
+    let offset = used.checked_add(1)?.checked_mul(FRAME_SIZE)?;
     let len = pages.checked_mul(FRAME_SIZE)?;
-    #[cfg(target_arch = "aarch64")]
-    PageTable::<paging::AArch64, _>::from_root(KernelStorage, root)
-        .map_range(base, physical, len, mapping)
-        .ok()?;
-    #[cfg(target_arch = "riscv64")]
-    if crate::arch::riscv64::has_svpbmt() {
-        PageTable::<paging::RiscV<true>, _>::from_root(KernelStorage, root)
-            .map_range(base, physical, len, mapping)
-            .ok()?;
-    } else {
-        PageTable::<paging::RiscV<false>, _>::from_root(KernelStorage, root)
-            .map_range(base, physical, len, mapping)
-            .ok()?;
+    if offset.checked_add(len)? > WINDOW_LEN {
+        return None;
+    }
+    let base = WINDOW_BASE + offset;
+    let mut mapped = false;
+    with_kernel_table!(KernelStorage, |table| {
+        mapped = table.map_range(base, physical, len, mapping).is_ok();
+    });
+    if !mapped {
+        return None;
     }
     *used += pages + 1;
     #[cfg(target_arch = "aarch64")]
@@ -949,15 +1105,29 @@ fn detect_riscv_svpbmt(dtb: &[u8]) -> bool {
     false
 }
 
-/// Deliberately writes to read-only kernel text for the write-xor-execute
-/// self test. The store must raise a permission fault before this returns.
-pub fn selftest_write_text() -> ! {
-    let address = symbol!(__text_start) as *mut u8;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOnlyPlace {
+    Text,
+    PageTable,
+    Sealed,
+}
+
+/// Deliberately writes to memory that is read-only, for a test of the protection. The store
+/// must raise a permission fault before this returns.
+pub fn selftest_write_read_only(place: ReadOnlyPlace) -> ! {
+    let address = match place {
+        ReadOnlyPlace::Text => symbol!(__text_start),
+        ReadOnlyPlace::PageTable => DIRECT_MAP_BASE + ROOT_PHYSICAL.load(Ordering::Acquire),
+        ReadOnlyPlace::Sealed => {
+            seal();
+            symbol!(__sealed_start)
+        }
+    } as *mut u8;
     // SAFETY: this write is intentionally invalid so the fault handler reports
     // a permission fault; it is only called by the selftest-wx image.
     unsafe {
-        core::ptr::write_volatile(address, 0);
+        core::ptr::write_volatile(address, core::ptr::read_volatile(address));
     }
-    crate::console::write(b"selftest: kernel text write did not fault\n");
+    crate::console::write(b"selftest: the write did not fault\n");
     crate::arch::halt();
 }

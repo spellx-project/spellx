@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
+use crate::boot_value::BootValue;
 use crate::cpu::{self, MAX_CPUS};
 use crate::fdt::Fdt;
 use crate::sleep_queue::{Entry, SleepQueue};
@@ -21,12 +22,16 @@ const INVALID_IRQ: u32 = u32::MAX;
 const INTERVAL_TOLERANCE_DIVISOR: u64 = 4;
 const LATE_TOLERANCE_DIVISOR: u64 = 20;
 
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static TIMER_IRQ: AtomicU32 = AtomicU32::new(INVALID_IRQ);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
-static TICK_HOOK: IrqSpinLock<Option<fn(usize)>> = IrqSpinLock::new(None);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
+static TICK_HOOK: BootValue<fn(usize)> = BootValue::new();
 pub type WatchHook = fn(usize) -> Duration;
-static WATCH_HOOK: IrqSpinLock<Option<WatchHook>> = IrqSpinLock::new(None);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
+static WATCH_HOOK: BootValue<WatchHook> = BootValue::new();
 
 struct CpuTimer {
     programmed: AtomicU64,
@@ -337,7 +342,7 @@ fn interval_active(cpu: usize) -> bool {
 }
 
 pub fn set_tick_hook(hook: fn(usize)) {
-    *TICK_HOOK.lock() = Some(hook);
+    TICK_HOOK.set(hook);
 }
 
 /// Arms the scheduler time slice deadline on one CPU. `None` disarms it.
@@ -350,10 +355,14 @@ pub fn set_tick_deadline(cpu: usize, deadline: Option<u64>) {
     }
 }
 
-/// Calls `hook` in the timer interrupt of this CPU, now and then again each time after as
+/// Sets the function for `watch`. Like all hooks, it has to come before `mm::seal`.
+pub fn set_watch_hook(hook: WatchHook) {
+    WATCH_HOOK.set(hook);
+}
+
+/// Calls the hook in the timer interrupt of this CPU, now and then again each time after as
 /// long as it returned. Unlike a task, it also runs while the CPU waits for a lock.
-pub fn watch(hook: WatchHook) {
-    *WATCH_HOOK.lock() = Some(hook);
+pub fn watch() {
     let cpu = cpu::current_id();
     if let Some(timer) = cpu_timer(cpu) {
         timer.watch_deadline.store(counter(), Ordering::Release);
@@ -884,14 +893,14 @@ pub(crate) fn timer_expired(cpu: usize) {
     }
     if now >= timer.tick_deadline.load(Ordering::Acquire) {
         timer.tick_deadline.store(u64::MAX, Ordering::Release);
-        let hook = *TICK_HOOK.lock();
-        if let Some(hook) = hook {
+        if let Some(hook) = TICK_HOOK.get() {
             hook(cpu);
         }
     }
     if now >= timer.watch_deadline.load(Ordering::Acquire) {
-        let hook = *WATCH_HOOK.lock();
-        let next = hook.map(|hook| duration_to_ticks(frequency(), hook(cpu)));
+        let next = WATCH_HOOK
+            .get()
+            .map(|hook| duration_to_ticks(frequency(), hook(cpu)));
         let next = next.map_or(u64::MAX, |ticks| counter().saturating_add(ticks.max(1)));
         timer.watch_deadline.store(next, Ordering::Release);
     }

@@ -51,7 +51,7 @@ Each script builds a kernel, starts it, checks what it prints and fails if somet
 | `scripts/run-qemu-aarch64.sh`, `scripts/run-qemu-riscv64.sh` | the kernel boots with four CPUs |
 | `scripts/run-qemu-aarch64-relocated.sh` | it boots at another address than the one it was linked for |
 | `scripts/run-qemu-selftest.sh` `<arch>` | the tests inside the kernel |
-| `scripts/run-qemu-selftest-wx.sh` `<arch>` | a write to kernel code is a fault, and the report names the calls |
+| `scripts/run-qemu-selftest-wx.sh` `<arch>` | writes to kernel code, a page table and a constant are faults, and the report names the calls |
 | `scripts/run-qemu-console.sh` `<arch>` | `/init` starts the console shell, and it reacts to keys |
 | `scripts/run-qemu-a30s-topology.sh` | the selftest with the CPUs and the interrupt controller of the Galaxy A30s |
 | `scripts/run-qemu-probe.sh` | the image that reports how a phone has started it |

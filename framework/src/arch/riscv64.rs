@@ -5,8 +5,11 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static TIMER_FREQUENCY: AtomicU64 = AtomicU64::new(0);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static SSTC_AVAILABLE: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static SVPBMT_PRESENT: AtomicBool = AtomicBool::new(false);
 
 pub fn wait_for_interrupt() {

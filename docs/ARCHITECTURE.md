@@ -110,6 +110,11 @@ tables and entries in the TLB. The address of the kernel is not random.
 - No page is writable and executable. `Mapping` has no such variant, so the mistake cannot be
   written down. On AArch64, `SCTLR_EL1.WXN` enforces it too.
 - Kernel code is read-only, and nothing but code is executable.
+- What only changes while the kernel starts is read-only from then on: the page tables of the kernel, the
+  initramfs, and a section for constants like the clock frequency and the functions that interrupts and
+  traps call. Before the first CPU starts the others, `mm::seal` closes this section. A later write to it
+  is a fault. Two kinds of page tables stay writable, because they change all the time: those of programs
+  and those of the area for stacks.
 - The kernel cannot reach the memory of a program by accident: `FEAT_PAN` prevents it on AArch64 and
   a clear `sstatus.SUM` on RISC-V. The Cortex-A53 and Cortex-A73 do not have PAN.
 - Programs cannot mask interrupts and cannot read or set timers and performance counters. Every CPU

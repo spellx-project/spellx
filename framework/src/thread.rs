@@ -11,6 +11,7 @@
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::boot_value::BootValue;
 use crate::cpu::{self, MAX_CPUS};
 use crate::trap::TrapFrame;
 
@@ -22,8 +23,8 @@ const RETRY_MICROSECONDS: u64 = 100;
 static RUNNING: [AtomicPtr<TrapFrame>; MAX_CPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
 
-/// A `fn() -> bool`, or null.
-static PREEMPT_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+#[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
+static PREEMPT_HOOK: BootValue<fn() -> bool> = BootValue::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -130,18 +131,11 @@ pub fn give_way() {
 /// has to stop. It runs with interrupts masked and must not take a lock that is held
 /// with interrupts enabled.
 pub fn set_preempt_hook(hook: fn() -> bool) {
-    PREEMPT_HOOK.store(hook as *mut (), Ordering::Release);
+    PREEMPT_HOOK.set(hook);
 }
 
 fn must_stop() -> bool {
-    let hook = PREEMPT_HOOK.load(Ordering::Acquire);
-    if hook.is_null() {
-        return false;
-    }
-    // SAFETY: only `set_preempt_hook` stores a value here, and it stores a function
-    // of this type.
-    let hook: fn() -> bool = unsafe { core::mem::transmute::<*mut (), fn() -> bool>(hook) };
-    hook()
+    PREEMPT_HOOK.get().is_some_and(|hook| hook())
 }
 
 /// Called at the end of an interrupt that arrived in the kernel.

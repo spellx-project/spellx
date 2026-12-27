@@ -44,6 +44,7 @@ pub struct Sha256 {
     pending: [u8; BLOCK],
     filled: usize,
     len: u64,
+    vectors: bool,
 }
 
 impl Default for Sha256 {
@@ -59,6 +60,24 @@ impl Sha256 {
             pending: [0; BLOCK],
             filled: 0,
             len: 0,
+            vectors: true,
+        }
+    }
+
+    /// For interrupt handlers. They would destroy the vector registers of the code that they
+    /// have interrupted.
+    pub(crate) const fn without_vectors() -> Self {
+        Self {
+            vectors: false,
+            ..Self::new()
+        }
+    }
+
+    fn compress(&mut self, blocks: &[[u8; BLOCK]]) {
+        if self.vectors {
+            compress(&mut self.state, blocks);
+        } else {
+            compress_portable(&mut self.state, blocks);
         }
     }
 
@@ -73,11 +92,11 @@ impl Sha256 {
             if self.filled < BLOCK {
                 return;
             }
-            compress(&mut self.state, &[self.pending]);
+            self.compress(&[self.pending]);
             self.filled = 0;
         }
         let (blocks, rest) = data.as_chunks::<BLOCK>();
-        compress(&mut self.state, blocks);
+        self.compress(blocks);
         self.pending[..rest.len()].copy_from_slice(rest);
         self.filled = rest.len();
     }

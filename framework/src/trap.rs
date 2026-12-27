@@ -375,10 +375,14 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
     if is_interrupt {
         crate::lock_order::in_handler(|| match code {
             1 => {
+                crate::random::note_interrupt(1);
                 riscv64::clear_software_interrupt();
                 crate::ipi::handle();
             }
-            5 => crate::timer::handle_timer_trap(),
+            5 => {
+                crate::random::note_interrupt(5);
+                crate::timer::handle_timer_trap();
+            }
             9 => crate::irq::dispatch(),
             _ => {}
         });

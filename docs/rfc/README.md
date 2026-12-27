@@ -23,6 +23,7 @@ in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md)
 | [0011](0011-larger-rings-and-handle-tables.md) | Programs choose the size of rings, and tables grow | in use |
 | [0012](0012-files-and-directories.md) | A handle for a directory is the right to what is inside | in use |
 | [0013](0013-lending-handles.md) | A handle can be lent and taken back | in use |
+| [0014](0014-random-numbers.md) | The kernel makes random numbers, and one call returns them | in use |
 
 ## Writing one
 

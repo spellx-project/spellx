@@ -554,6 +554,30 @@ pub fn has_sha256() -> bool {
     (value >> 12) & 0xf != 0
 }
 
+/// A random number from the CPU. Fails if it has no instruction for that, or no number ready.
+pub fn random() -> Option<u64> {
+    let features: u64;
+    // SAFETY: ID_AA64ISAR0_EL1 is a read-only feature register.
+    unsafe {
+        asm!("mrs {}, id_aa64isar0_el1", out(reg) features, options(nomem, nostack, preserves_flags));
+    }
+    if features >> 60 == 0 {
+        return None;
+    }
+    let (value, success): (u64, u64);
+    // SAFETY: the CPU has the register RNDR. Reading it sets the zero flag if it fails.
+    unsafe {
+        asm!(
+            "mrs {}, s3_3_c2_c4_0",
+            "cset {}, ne",
+            out(reg) value,
+            out(reg) success,
+            options(nomem, nostack),
+        );
+    }
+    (success != 0).then_some(value)
+}
+
 /// Adds blocks to the state of SHA-256.
 ///
 /// # Safety

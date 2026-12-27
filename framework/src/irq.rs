@@ -267,6 +267,7 @@ pub(crate) fn dispatch() {
         let Some(number) = claimed else {
             break;
         };
+        crate::random::note_interrupt(number);
         if number == crate::ipi::IPI_NUMBER {
             crate::ipi::handle();
         } else if crate::timer::handle_interrupt(number) {

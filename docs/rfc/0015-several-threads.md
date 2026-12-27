@@ -76,8 +76,8 @@ away one of the handles in the meantime.
 ## Drawbacks
 
 - To wake one of many threads, the kernel looks at all of them. The limit of 256 keeps that short.
-- Locks between threads need an event for now, so every wait for one is a system call. Waiting for a value in
-  memory comes later.
+- Locks between threads need an event for now, so taking one is a system call. [RFC
+  0016](0016-waiting-for-a-value.md) changes that.
 
 ## Migration
 
@@ -91,6 +91,5 @@ through a fault or from outside. Eight threads call the kernel at random and clo
 
 ## Open questions
 
-- Waiting for a value in memory.
 - Names of threads, for the report about a crash.
 - A thread that stays on one CPU.

@@ -25,6 +25,7 @@ in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md)
 | [0013](0013-lending-handles.md) | A handle can be lent and taken back | in use |
 | [0014](0014-random-numbers.md) | The kernel makes random numbers, and one call returns them | in use |
 | [0015](0015-several-threads.md) | A program can have several threads | in use |
+| [0016](0016-waiting-for-a-value.md) | A thread waits until a number in memory changes | in use |
 
 ## Writing one
 

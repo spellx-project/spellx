@@ -182,6 +182,21 @@ The clock is the same for all programs and never goes back. It does not know the
 `sleep_until` never ends early, and a deadline in the past ends it at once. `slack` allows the kernel
 to be late by this many nanoseconds, so that deadlines close together share one interrupt.
 
+## Values in memory
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 31 | `address_wait` (`address`, `expected`, `deadline`, `slack`) | | 0 |
+| 32 | `address_wake` (`address`, `count`) | | how many threads it has woken |
+
+`address_wait` sleeps if the 32-bit number at `address` equals `expected`, until somebody calls `address_wake`
+for it. `address` has to be a multiple of 4. Look at the number again afterwards, since the wait can also end
+without a reason. `deadline` and `slack` are those of `sleep_until`. The wait fails with `ERR_TIMED_OUT` if the
+deadline comes first, and with `NO_DEADLINE`, the largest number, there is none.
+
+`address_wake` wakes up to `count` threads, those first that have waited longest. If the memory is shared, they
+can belong to other programs.
+
 ## Random numbers
 
 | No. | Call | Needs | Result |
@@ -249,6 +264,7 @@ fails with `ERR_INVALID_ARGUMENT` if the memory object is too small or does not 
 | -13 | `ERR_NOT_DIRECTORY` | a name in the middle of a path is no directory |
 | -14 | `ERR_REVOKED` | the handle was lent, and the loan is over |
 | -15 | `ERR_NOT_READY` | not enough noise for random numbers yet |
+| -16 | `ERR_TIMED_OUT` | the deadline came first |
 | 0 | `EXIT_NORMAL` | the program ended by itself |
 | 253 | `EXIT_KILLED` | another program ended it |
 | 254 | `EXIT_FAULT` | it did something that the CPU refused |

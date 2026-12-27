@@ -132,6 +132,10 @@ The handle of a thread only tells when it has ended, with `process_wait` or in a
 thread from outside. `exit` and a crash end the whole program with all its threads, `thread_exit` ends one of
 them, and the program ends with the last. [RFC 0015](rfc/0015-several-threads.md) has the reasons.
 
+Threads share data with atomic numbers and locks. `sync::Mutex` in the runtime calls the kernel only if a thread
+has to wait: `address_wait` sleeps until a number in memory changes, and `address_wake` ends that. This works
+between programs too, if they share the memory. See [RFC 0016](rfc/0016-waiting-for-a-value.md).
+
 ### Partitions
 
 A handle for all disks opens single partitions with `partition_open`. A service that keeps files

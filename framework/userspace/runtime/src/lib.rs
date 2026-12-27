@@ -4,6 +4,10 @@
 
 #![no_std]
 
+use core::sync::atomic::AtomicU32;
+
+pub mod sync;
+
 #[path = "../../../src/user_abi.rs"]
 pub mod abi;
 
@@ -319,6 +323,42 @@ pub fn thread_exit(code: i64) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// Waits until somebody calls `address_wake` for this number, unless it is not `expected` any
+/// more. Look at the number again afterwards, because the wait can also end without a reason.
+/// Fails with `ERR_TIMED_OUT` if the deadline comes first.
+pub fn address_wait(
+    number: &AtomicU32,
+    expected: u32,
+    deadline: u64,
+    slack: u64,
+) -> Result<(), i64> {
+    let (first, _) = syscall_raw(
+        abi::SYSCALL_ADDRESS_WAIT,
+        number.as_ptr() as u64,
+        u64::from(expected),
+        deadline,
+        slack,
+        0,
+        0,
+    );
+    result(first).map(|_| ())
+}
+
+/// Wakes up to `count` threads that wait for a change of this number, those first that have
+/// waited longest. Returns how many it were.
+pub fn address_wake(number: &AtomicU32, count: usize) -> Result<u64, i64> {
+    let (first, _) = syscall_raw(
+        abi::SYSCALL_ADDRESS_WAKE,
+        number.as_ptr() as u64,
+        count as u64,
+        0,
+        0,
+        0,
+        0,
+    );
+    result(first)
 }
 
 /// What the thread was started with, for data of its own. It is 0 in the first one.

@@ -34,6 +34,7 @@ use crate::files::{self, Opened, Outcome, Work};
 use crate::transfers::{self, Action, Place, Transfer};
 use crate::{disks, stuck, tasks};
 
+mod addresses;
 mod loans;
 pub use loans::Through;
 
@@ -613,6 +614,10 @@ enum PendingOp {
     Sleep {
         alarm: AlarmId,
     },
+    Address {
+        key: addresses::Key,
+        alarm: Option<AlarmId>,
+    },
 }
 
 impl PendingOp {
@@ -623,7 +628,16 @@ impl PendingOp {
             Self::ProcessWait { target } => Some(*target),
             Self::EventWait { event } => Some(*event),
             Self::RingWait { ring, .. } => Some(*ring),
-            Self::Sleep { .. } => None,
+            Self::Sleep { .. } | Self::Address { .. } => None,
+        }
+    }
+
+    /// The deadline that ends it.
+    fn alarm(&self) -> Option<AlarmId> {
+        match self {
+            Self::Sleep { alarm } => Some(*alarm),
+            Self::Address { alarm, .. } => *alarm,
+            _ => None,
         }
     }
 }
@@ -2265,11 +2279,16 @@ pub fn alarm_reached(key: SlabKey, id: AlarmId) {
     };
     let mut sleeper = false;
     process.each_thread(|thread| {
+        let pending = thread.state.lock().pending;
+        let reached = |pending: &PendingOp| pending.alarm() == Some(id);
+        let result = match pending.filter(reached) {
+            Some(PendingOp::Address { key, .. }) if addresses::leave(thread, key) => ERR_TIMED_OUT,
+            Some(PendingOp::Sleep { .. }) => 0,
+            _ => return,
+        };
         let mut state = thread.state.lock();
-        let sleeps = state.state == ThreadState::Blocked
-            && matches!(state.pending, Some(PendingOp::Sleep { alarm }) if alarm == id);
-        if sleeps {
-            let cpu = make_runnable(&mut state, 0);
+        if state.state == ThreadState::Blocked && state.pending.as_ref().is_some_and(reached) {
+            let cpu = make_runnable(&mut state, result as usize);
             drop(state);
             enqueue_woken(cpu, thread);
             sleeper = true;
@@ -2779,7 +2798,7 @@ fn end_process(process: &ProcessObject, end: End) {
     }
     process.each_thread(|thread| {
         let pending = thread.state.lock().pending;
-        if let Some(PendingOp::Sleep { alarm }) = pending {
+        if let Some(alarm) = pending.and_then(|pending| pending.alarm()) {
             alarms::cancel(alarm);
         }
         wake_ending(thread);
@@ -2809,6 +2828,10 @@ const KILLED: End = End {
 fn wake_ending(thread: &Arc<ThreadObject>) {
     if !thread.process.is_ending() {
         return;
+    }
+    let pending = thread.state.lock().pending;
+    if let Some(PendingOp::Address { key, .. }) = pending {
+        addresses::leave(thread, key);
     }
     let cpu = {
         let mut state = thread.state.lock();
@@ -3161,6 +3184,11 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         SYSCALL_PARTITION_OPEN => syscall_partition_open(process, args),
         SYSCALL_THREAD_CREATE => DispatchOutcome::Return(match create_thread(process, args) {
             Ok(handle) => SyscallReturn::ok(handle as i64),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_ADDRESS_WAIT => addresses::syscall_wait(&thread, frame, args),
+        SYSCALL_ADDRESS_WAKE => DispatchOutcome::Return(match addresses::wake(process, args) {
+            Ok(count) => SyscallReturn::ok(count),
             Err(error) => SyscallReturn::error(error),
         }),
         SYSCALL_KILL => syscall_kill(process, args),
@@ -5282,6 +5310,7 @@ pub fn warm_up() {
         })
         .collect::<Vec<_>>();
     loans::warm_up(OTHER_OBJECTS);
+    addresses::warm_up(32);
     let initramfs_keys = (0..4)
         .filter_map(|_| {
             INITRAMFS.lock().insert(Arc::new(InitramfsObject {

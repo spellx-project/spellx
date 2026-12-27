@@ -4,6 +4,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use runtime::sync::Mutex;
 use runtime::{abi, Thread};
 
 use crate::{call_at_random, Random};
@@ -20,10 +21,16 @@ const THREAD_FAULTS: u64 = 103;
 const ABUSE: u64 = 104;
 /// Runs until it is ended.
 const ENDLESS: u64 = 105;
-pub const LAST: u64 = ENDLESS;
+/// Shares a number with its parent.
+const TAKES_TURNS: u64 = 106;
+pub const LAST: u64 = TAKES_TURNS;
 
 const STACK: usize = 16 * 1024;
 const THREADS: usize = 8;
+
+/// Both numbers always change together.
+static PAIR: Mutex<(u64, u64)> = Mutex::new((0, 0));
+static NUMBER: AtomicU32 = AtomicU32::new(0);
 
 /// What the threads work on. Each test begins with its own value.
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +53,7 @@ pub fn run(which: u64) -> ! {
         ENDS_WITH_THREADS => ends_with_threads(3),
         THREAD_FAULTS => thread_faults(),
         ABUSE => abuse(),
+        TAKES_TURNS => takes_turns(),
         ENDLESS => {
             let _ = start_all(waits_somehow);
             waits_somehow(0)
@@ -100,6 +108,9 @@ fn test_all() -> Result<i64, i64> {
     test_rings(&mut check)?;
     test_handles(&mut check)?;
     test_limit(&mut check)?;
+    test_mutex(&mut check)?;
+    test_addresses(&mut check)?;
+    test_shared_address(&mut check)?;
 
     let image = abi::initial_handle(0);
     let start = |argument| {
@@ -314,6 +325,120 @@ fn test_limit(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
     runtime::handle_close(event)
 }
 
+fn test_mutex(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    for thread in start_all(adds_to_pair)? {
+        check(70, thread.wait() == Ok(0));
+    }
+    let total = THREADS as u64 * u64::from(ADDITIONS);
+    check(71, *PAIR.lock() == (total, total));
+    Ok(())
+}
+
+extern "C" fn adds_to_pair(number: u64) -> ! {
+    let mut wrong = 0;
+    for round in 0..ADDITIONS {
+        let mut pair = PAIR.lock();
+        wrong |= i64::from(pair.0 != pair.1);
+        pair.0 += 1;
+        if round % 50 == number as u32 {
+            // Everybody else has to wait now.
+            let _ = runtime::yield_now();
+        }
+        pair.1 += 1;
+    }
+    runtime::thread_exit(wrong)
+}
+
+fn test_addresses(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    let now = runtime::clock_read;
+    NUMBER.store(5, Ordering::Relaxed);
+    check(80, runtime::address_wait(&NUMBER, 4, abi::NO_DEADLINE, 0) == Ok(()));
+    let start = now();
+    let late = runtime::address_wait(&NUMBER, 5, start + 2_000_000, 0);
+    check(81, late == Err(abi::ERR_TIMED_OUT) && now() >= start + 2_000_000);
+    check(82, runtime::address_wait(&NUMBER, 5, 1, 0) == Err(abi::ERR_TIMED_OUT));
+    check(83, runtime::address_wake(&NUMBER, 1) == Ok(0));
+    let address = NUMBER.as_ptr() as u64;
+    for (address, error) in [
+        (address + 2, abi::ERR_INVALID_ARGUMENT),
+        (0, abi::ERR_BAD_POINTER),
+        (0xffff_8000_0000_0000, abi::ERR_BAD_POINTER),
+    ] {
+        for call in [abi::SYSCALL_ADDRESS_WAIT, abi::SYSCALL_ADDRESS_WAKE] {
+            check(84, runtime::syscall_raw(call, address, 5, 0, 0, 0, 0).0 == error);
+        }
+    }
+
+    COUNTER.store(0, Ordering::Relaxed);
+    let threads = start_all(waits_for_number)?;
+    let mut woken = 0;
+    while woken < 3 {
+        // They may not wait yet.
+        woken += runtime::address_wake(&NUMBER, 3 - woken as usize)?;
+        runtime::sleep_until(now() + 200_000, 0)?;
+    }
+    let limit = now() + 10_000_000_000;
+    while COUNTER.load(Ordering::Relaxed) < 3 && now() < limit {
+        runtime::sleep_until(now() + 200_000, 0)?;
+    }
+    check(85, COUNTER.load(Ordering::Relaxed) == 3);
+    NUMBER.store(6, Ordering::Release);
+    runtime::address_wake(&NUMBER, usize::MAX)?;
+    for thread in threads {
+        check(86, thread.wait() == Ok(0));
+    }
+    check(87, COUNTER.load(Ordering::Relaxed) == THREADS as u64);
+    Ok(())
+}
+
+extern "C" fn waits_for_number(_: u64) -> ! {
+    let result = runtime::address_wait(&NUMBER, 5, abi::NO_DEADLINE, 0);
+    COUNTER.fetch_add(1, Ordering::Relaxed);
+    runtime::thread_exit(-result.err().unwrap_or(0))
+}
+
+const TURNS: u32 = 500;
+
+/// Two programs take turns with a number in memory that they share. It has a different address
+/// in each of them.
+fn test_shared_address(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    let memory = runtime::memory_create(8192)?;
+    let copy = runtime::handle_duplicate(memory, abi::RIGHT_TRANSFER | abi::RIGHT_MAP | RW)?;
+    let image = runtime::handle_duplicate(abi::initial_handle(0), abi::RIGHT_EXECUTE)?;
+    let other = runtime::spawn(image, &[copy], TAKES_TURNS)?;
+    let _something_else = runtime::memory_map(memory)?;
+    let address = runtime::memory_map(memory)?;
+    check(90, take_turns(address, 0) == Ok(()));
+    check(91, runtime::process_wait(other) == Ok(0));
+    runtime::handle_close(other)?;
+    runtime::handle_close(memory)
+}
+
+const RW: u32 = abi::RIGHT_READ | abi::RIGHT_WRITE;
+
+fn take_turns(memory: u64, own: u32) -> Result<(), i64> {
+    // SAFETY: the number is in the second page of memory that stays mapped.
+    let number = unsafe { AtomicU32::from_ptr((memory + 4096 + 64) as *mut u32) };
+    let limit = runtime::clock_read() + 20_000_000_000;
+    loop {
+        let value = number.load(Ordering::Acquire);
+        if value >= TURNS {
+            return Ok(());
+        }
+        if value % 2 == own {
+            number.store(value + 1, Ordering::Release);
+            runtime::address_wake(number, 1)?;
+        } else {
+            runtime::address_wait(number, value, limit, 0)?;
+        }
+    }
+}
+
+fn takes_turns() -> ! {
+    let result = runtime::memory_map(abi::initial_handle(0)).and_then(|at| take_turns(at, 1));
+    runtime::exit(-result.err().unwrap_or(0))
+}
+
 fn first_leaves() -> ! {
     let event = runtime::event_create();
     let started = event.and_then(|event| {
@@ -343,7 +468,7 @@ fn ends_with_threads(code: i64) -> ! {
 
 /// Does a different thing in each thread, for as long as the program runs.
 extern "C" fn waits_somehow(number: u64) -> ! {
-    match number % 4 {
+    match number % 5 {
         0 => loop {
             COUNTER.fetch_add(1, Ordering::Relaxed);
         },
@@ -352,6 +477,10 @@ extern "C" fn waits_somehow(number: u64) -> ! {
         },
         2 => {
             let _ = runtime::sleep_until(u64::MAX, 0);
+        }
+        3 => {
+            let value = NUMBER.load(Ordering::Relaxed);
+            let _ = runtime::address_wait(&NUMBER, value, u64::MAX - 1, 0);
         }
         _ => {
             if let Ok((_writer, reader)) = runtime::channel_create() {

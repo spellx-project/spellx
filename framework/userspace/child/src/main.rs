@@ -1752,6 +1752,7 @@ fn call_at_random(
         let number = match random.below(33) {
             0 | 3 | 11 | 14 => 1,
             value if value <= abi::SYSCALL_RANDOM_FILL => value,
+            29 => abi::SYSCALL_ADDRESS_WAKE,
             _ => random.next(),
         };
         let mut args = [0u64; 6];

@@ -4,6 +4,7 @@
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::faults;
 use crate::mm::frame::{self, FrameSpan, SharedBytes};
@@ -226,6 +227,27 @@ impl UserSpace {
             Ok(())
         })?;
         Ok(output)
+    }
+
+    /// Loads a number that other CPUs may change at the same time. The address has to be a
+    /// multiple of 4.
+    pub fn load(&self, va: usize) -> Result<u32, UserCopyError> {
+        let mut value = 0;
+        if !va.is_multiple_of(4) {
+            return Err(UserCopyError::BadPointer);
+        }
+        self.pages(va, 4, |physical, mapping, _| {
+            if !mapping.readable() {
+                return Err(UserCopyError::BadPointer);
+            }
+            let pointer = frame::GLOBAL.virtual_address(physical) as *mut u32;
+            // SAFETY: the number lies in a mapped user page, which stays mapped while the
+            // space is borrowed, and the direct map reaches it. It is aligned, and nobody has
+            // a reference to it.
+            value = unsafe { AtomicU32::from_ptr(pointer) }.load(Ordering::SeqCst);
+            Ok(())
+        })?;
+        Ok(value)
     }
 
     /// Copies `data` into the memory of the program. Nothing is written when a part of

@@ -894,6 +894,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: calling programs code={calling_code} handovers={handovers} pass={calling}\n"
     ));
+    let (sealing_code, sealing) = userland::run_sealing_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: sealed memory code={sealing_code} pass={sealing}\n"
+    ));
     let (random_code, random) = userland::run_random_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: random numbers code={random_code} pass={random}\n"
@@ -1091,6 +1095,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && choice
         && watching
         && calling
+        && sealing
         && limited
         && tables
         && shared

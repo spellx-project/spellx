@@ -108,6 +108,12 @@ address space of the program. If another program gets a handle for it, both see 
 mapping is never executable, and the page behind each one stays free, so that running over the end
 is a fault.
 
+This is also the way to send more than fits into a message, without a copy. Fill the memory, unmap it, call
+`memory_seal`, and send the handle. From then on nobody can change the contents, and the receiver asks `memory_info`
+whether this is so and how large the memory is. Memory that is not sealed can change at any moment, even
+between two reads, so copy what you want to check. In the runtime, `memory_with` and `Sealed` do all this. See
+[RFC 0025](rfc/0025-memory-that-nobody-changes.md).
+
 ### Processes and groups
 
 A process has its own address space and its own table of handles. It starts with the handles that

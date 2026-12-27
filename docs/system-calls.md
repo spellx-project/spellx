@@ -107,6 +107,8 @@ The next message counts as the answer, so only one thread at a time should call 
 | 7 | `memory_create` (`size`) | | the handle |
 | 8 | `memory_map` (`memory`) | MAP, READ | the address |
 | 16 | `memory_unmap` (`address`) | | 0 |
+| 44 | `memory_seal` (`memory`) | WRITE | 0 |
+| 45 | `memory_info` (`memory`) | READ | the size in bytes, 1 if it is sealed |
 | 17 | `initramfs_open` (`initramfs`, `path`, `length`) | READ | a handle for the file |
 
 - `memory_create` takes from 1 byte to 16 MiB, otherwise it fails with `ERR_INVALID_ARGUMENT`. The
@@ -117,6 +119,11 @@ The next message counts as the answer, so only one thread at a time should call 
 - `memory_unmap` needs the address that `memory_map` returned and removes the whole mapping. When it
   returns, no CPU can reach the memory through this address any more. Do not unmap a buffer that a
   waiting ring operation still writes to.
+- `memory_seal` makes sure that nobody can change the memory any more. It fails with `ERR_IN_USE` as long as a program
+  has it mapped with WRITE or a disk works with it, and with `ERR_INVALID_ARGUMENT` for memory that was used as a
+  ring. Afterwards every new mapping is read-only, and operations that would write to the memory fail with
+  `ERR_ACCESS_DENIED`. It cannot be undone.
+- `memory_info` tells the size and whether the memory is sealed. Loaded files are sealed from the start.
 - `initramfs_open` finds a file by its path of 1 to 64 bytes. A `/` or `./` at the beginning does not
   matter. It fails with `ERR_NOT_FOUND` if there is no such file, and with `ERR_UNSUPPORTED` if the
   archive is damaged. The handle can be given to `spawn`.
@@ -352,6 +359,7 @@ fails with `ERR_INVALID_ARGUMENT` if the memory object is too small or does not 
 | -14 | `ERR_REVOKED` | the handle was lent, and the loan is over |
 | -15 | `ERR_NOT_READY` | not enough noise for random numbers yet |
 | -16 | `ERR_TIMED_OUT` | the deadline came first |
+| -17 | `ERR_IN_USE` | somebody can still write to the memory |
 | 0 | `EXIT_NORMAL` | the program ended by itself |
 | 253 | `EXIT_KILLED` | another program ended it |
 | 254 | `EXIT_FAULT` | it did something that the CPU refused |

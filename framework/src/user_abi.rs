@@ -48,6 +48,8 @@ pub const SYSCALL_FAULT_ANSWER: u64 = 40;
 pub const SYSCALL_WATCH_READ: u64 = 41;
 pub const SYSCALL_WATCH_WRITE: u64 = 42;
 pub const SYSCALL_CHANNEL_CALL: u64 = 43;
+pub const SYSCALL_MEMORY_SEAL: u64 = 44;
+pub const SYSCALL_MEMORY_INFO: u64 = 45;
 
 /// What `group_limit` and `group_usage` speak of: bytes of memory, programs that run, and the
 /// time that threads have reserved, in thousandths of a CPU. Only `group_usage` knows the time
@@ -87,6 +89,8 @@ pub const ERR_REVOKED: i64 = -14;
 pub const ERR_NOT_READY: i64 = -15;
 /// The deadline came first.
 pub const ERR_TIMED_OUT: i64 = -16;
+/// Somebody can still write to the memory.
+pub const ERR_IN_USE: i64 = -17;
 
 pub const MAX_MESSAGE_BYTES: usize = 256;
 /// Threads that a program can have at once.

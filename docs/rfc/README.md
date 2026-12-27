@@ -34,6 +34,7 @@ in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md)
 | [0022](0022-switching-cpus-off.md) | A program chooses which CPUs are on | in use, not tried on a device |
 | [0023](0023-watching-a-program.md) | A program handles the faults of another one | in use |
 | [0024](0024-calls-through-a-channel.md) | One call asks and waits for the answer, and passes the CPU on | in use |
+| [0025](0025-memory-that-nobody-changes.md) | Memory is sealed before somebody else reads it | in use |
 
 ## Writing one
 

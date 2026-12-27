@@ -199,6 +199,7 @@ for expected in \
     "selftest: cpus in use code=0 pass=true" \
     "selftest: watching programs code=0 pass=true" \
     "selftest: calling programs code=0 " \
+    "selftest: sealed memory code=0 pass=true" \
     "failed=0 one=true pass=true" \
     "selftest: random numbers code=0 pass=true" \
     "selftest: random start pass=true" \

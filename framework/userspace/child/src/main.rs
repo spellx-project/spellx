@@ -6,6 +6,7 @@
 #![no_main]
 
 mod calls;
+mod seals;
 mod threads;
 mod watch;
 
@@ -60,6 +61,7 @@ fn main(arg: u64) -> ! {
         threads::ALL..=threads::LAST => threads::run(arg),
         watch::ALL..=watch::LAST => watch::run(arg),
         calls::ALL..=calls::LAST => calls::run(arg),
+        seals::ALL..=seals::LAST => seals::run(arg),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -1751,7 +1753,7 @@ fn call_at_random(
     for _ in 0..rounds {
         // The calls that end or start something are left out, and so are those that wait: read
         // and the two waits.
-        let number = match random.below(38) {
+        let number = match random.below(40) {
             0 | 3 | 11 | 14 => 1,
             value if value <= abi::SYSCALL_RANDOM_FILL => value,
             29 => abi::SYSCALL_ADDRESS_WAKE,
@@ -1759,6 +1761,8 @@ fn call_at_random(
             31 => abi::SYSCALL_THREAD_RESERVE,
             32 => abi::SYSCALL_THREAD_CPUS,
             value @ 33..=37 => value - 33 + abi::SYSCALL_PROCESS_WATCH,
+            38 => abi::SYSCALL_MEMORY_SEAL,
+            39 => abi::SYSCALL_MEMORY_INFO,
             _ => random.next(),
         };
         let mut args = [0u64; 6];
@@ -3101,6 +3105,11 @@ fn use_everything(failures: &mut i64) -> Result<bool, i64> {
         let _ = ring.push_file_read(0, file, 0, target, 0, 128 * 1024);
         only_result(&mut ring)
     })?;
+    // Nobody can read a file into sealed memory. A disk may only just have let go of it.
+    while runtime::memory_seal(target) == Err(abi::ERR_IN_USE) {}
+    let _ = ring.push_file_read(0, file, 0, target, 0, 128 * 1024);
+    ok &= only_result(&mut ring).err() == Some(abi::ERR_ACCESS_DENIED);
+    let _ = twice(failures, || runtime::memory_with(5000, |bytes| bytes.fill(7)))?;
     let thread = twice(failures, threads::start_one)?;
     thread.wait()?;
     let copy = twice(failures, || runtime::handle_duplicate(abi::initial_handle(2), execute))?;

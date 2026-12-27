@@ -460,6 +460,12 @@ struct MemoryObject {
     refs: AtomicU32,
     /// Processes with results that find no room in the ring here.
     waiters: Waiters,
+    /// Who can write to it. Changes only while `backing` is locked, except that somebody less can.
+    writers: AtomicU32,
+    /// Nobody can write to it any more, see RFC 0025. Changes only while `backing` is locked.
+    sealed: AtomicBool,
+    /// The kernel has written to it as a ring. Changes only while `backing` is locked.
+    is_ring: AtomicBool,
     _charge: Charge,
 }
 
@@ -469,7 +475,48 @@ impl MemoryObject {
             backing: SpinLock::new(backing),
             refs: AtomicU32::new(1),
             waiters: Waiters::new(),
+            writers: AtomicU32::new(0),
+            sealed: AtomicBool::new(false),
+            is_ring: AtomicBool::new(false),
             _charge: charge,
+        }
+    }
+
+    /// For contents that nobody ever has the right to change.
+    fn sealed(backing: MemoryBacking, charge: Charge) -> Self {
+        let memory = Self::new(backing, charge);
+        memory.sealed.store(true, Ordering::Release);
+        memory
+    }
+
+    fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::Acquire)
+    }
+
+    fn seal(&self) -> Result<(), i64> {
+        let backing = self.backing.lock();
+        if self.is_sealed() {
+            return Ok(());
+        }
+        if self.is_ring.load(Ordering::Acquire) {
+            return Err(ERR_INVALID_ARGUMENT);
+        }
+        // Whoever works with the pages in the background keeps them.
+        let free = match &*backing {
+            MemoryBacking::Static(_) => true,
+            MemoryBacking::Frames(span) => Arc::strong_count(span) == 1,
+        };
+        if !free || self.writers.load(Ordering::Acquire) != 0 {
+            return Err(ERR_IN_USE);
+        }
+        self.sealed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn size(&self) -> usize {
+        match &*self.backing.lock() {
+            MemoryBacking::Static(bytes) => bytes.len(),
+            MemoryBacking::Frames(span) => span.len(),
         }
     }
 }
@@ -533,6 +580,26 @@ struct MappedMemory {
     lent: Option<ObjectKey>,
     va: usize,
     len: usize,
+    writable: bool,
+}
+
+/// Memory that is not mapped any more. A CPU may still reach it, and it has to stay until all have
+/// forgotten the mapping.
+struct Unmapped {
+    object: ObjectKey,
+    writable: bool,
+}
+
+impl Unmapped {
+    /// No CPU can reach the memory through the mapping any more.
+    fn release(self) {
+        if self.writable {
+            if let Some(memory) = get_memory(self.object.slot) {
+                decrement(&memory.writers);
+            }
+        }
+        release_ref(self.object);
+    }
 }
 
 struct AddressSpaceInner {
@@ -582,9 +649,7 @@ impl AddressSpaceInner {
         result
     }
 
-    /// Returns the object that was mapped at `va`. It has to stay until all CPUs have
-    /// forgotten the mapping.
-    fn unmap(&mut self, va: usize) -> Result<ObjectKey, i64> {
+    fn unmap(&mut self, va: usize) -> Result<Unmapped, i64> {
         let position = self
             .mapped_memories
             .iter()
@@ -595,7 +660,10 @@ impl AddressSpaceInner {
         self.space
             .unmap_range(mapping.va, mapping.len)
             .map_err(|_| ERR_INVALID_ARGUMENT)?;
-        Ok(mapping.object)
+        Ok(Unmapped {
+            object: mapping.object,
+            writable: mapping.writable,
+        })
     }
 }
 
@@ -605,8 +673,11 @@ struct AddressSpaceObject {
 
 impl Drop for AddressSpaceInner {
     fn drop(&mut self) {
-        for memory in self.mapped_memories.drain(..) {
-            release_ref(memory.object);
+        for MappedMemory {
+            object, writable, ..
+        } in self.mapped_memories.drain(..)
+        {
+            Unmapped { object, writable }.release();
         }
     }
 }
@@ -1193,7 +1264,7 @@ static TLB_SHOOTDOWN_LAST_ACKS: AtomicU64 = AtomicU64::new(0);
 static TLB_SHOOTDOWN_ACK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Unmapped memory that a CPU may still reach, with the shootdown that every CPU
 /// has to answer before the reference can go.
-static TLB_PENDING: SpinLock<Vec<(u64, ObjectKey)>> = SpinLock::new(Vec::new());
+static TLB_PENDING: SpinLock<Vec<(u64, Unmapped)>> = SpinLock::new(Vec::new());
 static DISPLAY: SpinLock<DisplayState> = SpinLock::new(DisplayState {
     framebuffer: None,
     owner_pid: None,
@@ -1723,10 +1794,17 @@ impl RingMemory for SharedRing<'_> {
 fn with_ring<T>(ring: ObjectKey, body: impl FnOnce(&mut SharedRing) -> Option<T>) -> Option<T> {
     let memory = get_memory(ring.slot)?;
     let backing = memory.backing.lock();
-    match &*backing {
-        MemoryBacking::Frames(span) => body(&mut SharedRing(span)),
-        MemoryBacking::Static(_) => None,
+    if memory.is_sealed() {
+        return None;
     }
+    let MemoryBacking::Frames(span) = &*backing else {
+        return None;
+    };
+    let result = body(&mut SharedRing(span));
+    if result.is_some() {
+        memory.is_ring.store(true, Ordering::Release);
+    }
+    result
 }
 
 fn ring_available(ring: ObjectKey) -> Option<u32> {
@@ -2329,7 +2407,7 @@ fn file_completion(
             if !pay(&mut charge, object_cost::<MemoryObject>()) {
                 return Err(ERR_NO_MEMORY);
             }
-            let object = MemoryObject::new(MemoryBacking::Frames(Arc::new(memory)), charge);
+            let object = MemoryObject::sealed(MemoryBacking::Frames(Arc::new(memory)), charge);
             let slot = MEMORIES.lock().insert(Arc::new(object));
             let object = ObjectKey::new(ObjectKind::Memory, slot.ok_or(ERR_NO_MEMORY)?);
             // Without WRITE, nobody can change what the kernel has read.
@@ -2762,7 +2840,7 @@ fn tlb_answered(sequence: u64) -> bool {
 }
 
 /// Gives up memory objects that a program could reach through mappings until now.
-fn release_after_shootdown(objects: Vec<ObjectKey>) {
+fn release_after_shootdown(objects: Vec<Unmapped>) {
     let sequence = shootdown_user_tlb();
     let objects = objects.into_iter().map(|object| (sequence, object));
     TLB_PENDING.lock().extend(objects);
@@ -2779,8 +2857,8 @@ fn release_unmapped() {
         *pending = waiting;
         released
     };
-    for (_, object) in released {
-        release_ref(object);
+    for (_, unmapped) in released {
+        unmapped.release();
     }
 }
 
@@ -3486,6 +3564,13 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
             })
         }
         SYSCALL_CHANNEL_CALL => syscall_channel_call(cpu, &thread, frame, args),
+        SYSCALL_MEMORY_SEAL => DispatchOutcome::Return(match seal_memory(process, args) {
+            Ok(()) => SyscallReturn::ok(0),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_MEMORY_INFO => {
+            DispatchOutcome::Return(memory_info(process, args).unwrap_or_else(SyscallReturn::error))
+        }
         SYSCALL_ADDRESS_WAIT => addresses::syscall_wait(&thread, frame, args),
         SYSCALL_ADDRESS_WAKE => DispatchOutcome::Return(match addresses::wake(process, args) {
             Ok(count) => SyscallReturn::ok(count),
@@ -3788,15 +3873,9 @@ fn map_memory(process: &ProcessObject, entry: &Access) -> Result<usize, i64> {
         return Err(ERR_INVALID_ARGUMENT);
     }
     let lent = entry.lent();
-    let mapping = if entry.rights & RIGHT_READ != 0 {
-        if entry.rights & RIGHT_WRITE != 0 {
-            Mapping::UserReadWrite
-        } else {
-            Mapping::UserReadOnly
-        }
-    } else {
+    if entry.rights & RIGHT_READ == 0 {
         return Err(ERR_ACCESS_DENIED);
-    };
+    }
     let memory = entry.object;
     let Some(memory_object) = get_memory(memory.slot) else {
         return Err(ERR_BAD_HANDLE);
@@ -3804,6 +3883,12 @@ fn map_memory(process: &ProcessObject, entry: &Access) -> Result<usize, i64> {
     let backing = memory_object.backing.lock();
     let MemoryBacking::Frames(span) = &*backing else {
         return Err(ERR_INVALID_ARGUMENT);
+    };
+    let writable = entry.rights & RIGHT_WRITE != 0 && !memory_object.is_sealed();
+    let mapping = if writable {
+        Mapping::UserReadWrite
+    } else {
+        Mapping::UserReadOnly
     };
     let Some(space_key) = *process.space.lock() else {
         return Err(ERR_BAD_HANDLE);
@@ -3838,7 +3923,11 @@ fn map_memory(process: &ProcessObject, entry: &Access) -> Result<usize, i64> {
             lent,
             va,
             len,
+            writable,
         };
+        if writable {
+            memory_object.writers.fetch_add(1, Ordering::AcqRel);
+        }
         inner.mapped_memories.insert(position, record);
         va
     };
@@ -3853,6 +3942,30 @@ fn map_memory(process: &ProcessObject, entry: &Access) -> Result<usize, i64> {
         return Err(ERR_REVOKED);
     }
     Ok(va)
+}
+
+fn find_memory_object(
+    process: &ProcessObject,
+    handle: usize,
+    right: u32,
+) -> Result<Arc<MemoryObject>, i64> {
+    let object = lookup_handle(process, handle as u64, right)?.object;
+    if object.kind != ObjectKind::Memory {
+        return Err(ERR_BAD_HANDLE);
+    }
+    get_memory(object.slot).ok_or(ERR_BAD_HANDLE)
+}
+
+/// `memory_seal`
+fn seal_memory(process: &ProcessObject, args: [usize; 6]) -> Result<(), i64> {
+    find_memory_object(process, args[0], RIGHT_WRITE)?.seal()
+}
+
+/// `memory_info`
+fn memory_info(process: &ProcessObject, args: [usize; 6]) -> Result<SyscallReturn, i64> {
+    let memory = find_memory_object(process, args[0], RIGHT_READ)?;
+    let size = memory.size() as i64;
+    Ok(SyscallReturn::pair(size, memory.is_sealed().into()))
 }
 
 fn syscall_memory_unmap(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
@@ -3910,7 +4023,7 @@ fn syscall_initramfs_open(process: &ProcessObject, args: [usize; 6]) -> Dispatch
         Ok(charge) => charge,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
-    let object = MemoryObject::new(MemoryBacking::Static(file.data), charge);
+    let object = MemoryObject::sealed(MemoryBacking::Static(file.data), charge);
     let Some(slot) = MEMORIES.lock().insert(Arc::new(object)) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
@@ -4294,6 +4407,9 @@ fn find_memory(process: &ProcessObject, handle: u64, right: u32) -> Result<Arc<F
     }
     let memory = get_memory(object.slot).ok_or(ERR_BAD_HANDLE)?;
     let backing = memory.backing.lock();
+    if right & RIGHT_WRITE != 0 && memory.is_sealed() {
+        return Err(ERR_ACCESS_DENIED);
+    }
     match &*backing {
         MemoryBacking::Frames(span) => Ok(span.clone()),
         MemoryBacking::Static(_) => Err(ERR_INVALID_ARGUMENT),
@@ -6372,12 +6488,9 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
     let Some(span) = FrameSpan::allocate(1) else {
         return report;
     };
-    let Some(slot) = MEMORIES.lock().insert(Arc::new(MemoryObject {
-        backing: SpinLock::new(MemoryBacking::Frames(Arc::new(span))),
-        refs: AtomicU32::new(2),
-        waiters: Waiters::new(),
-        _charge: Charge::none(),
-    })) else {
+    let memory = MemoryObject::new(MemoryBacking::Frames(Arc::new(span)), Charge::none());
+    memory.refs.store(2, Ordering::Relaxed);
+    let Some(slot) = MEMORIES.lock().insert(Arc::new(memory)) else {
         return report;
     };
     let object = ObjectKey::new(ObjectKind::Memory, slot);
@@ -6865,6 +6978,12 @@ pub fn run_calling_scenario(child_image: &'static [u8]) -> (i64, u64, bool) {
     let (code, pass) = run_with_image(child_image, 118);
     let handovers = HANDOVER_COUNT.load(Ordering::Relaxed) - before;
     (code, handovers, pass && handovers > 100)
+}
+
+/// Programs that seal memory and try to change it afterwards.
+#[cfg(feature = "selftest")]
+pub fn run_sealing_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 123)
 }
 
 /// A program that handles the faults of others.

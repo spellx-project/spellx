@@ -237,6 +237,70 @@ pub fn memory_unmap(address: u64) -> Result<(), i64> {
     result(first).map(|_| ())
 }
 
+/// Makes sure that nobody changes the memory any more. Fails with `ERR_IN_USE` as long as somebody
+/// has mapped it to write, this program included.
+pub fn memory_seal(handle: u64) -> Result<(), i64> {
+    result(syscall_raw(abi::SYSCALL_MEMORY_SEAL, handle, 0, 0, 0, 0, 0).0).map(|_| ())
+}
+
+/// The size in bytes, and whether the memory is sealed.
+pub fn memory_info(handle: u64) -> Result<(usize, bool), i64> {
+    let (first, second) = syscall_raw(abi::SYSCALL_MEMORY_INFO, handle, 0, 0, 0, 0, 0);
+    result(first).map(|size| (size as usize, second != 0))
+}
+
+/// Creates sealed memory for a large message. `fill` gets it full of zeros, and at least `size`
+/// bytes of it.
+pub fn memory_with(size: usize, fill: impl FnOnce(&mut [u8])) -> Result<u64, i64> {
+    let memory = memory_create(size)?;
+    let filled = (|| {
+        let (size, _) = memory_info(memory)?;
+        let address = memory_map(memory)?;
+        // SAFETY: the memory is new, and nobody else has a handle for it.
+        fill(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, size) });
+        memory_unmap(address)?;
+        memory_seal(memory)
+    })();
+    match filled {
+        Ok(()) => Ok(memory),
+        Err(error) => {
+            let _ = handle_close(memory);
+            Err(error)
+        }
+    }
+}
+
+/// Sealed memory that this program can read.
+pub struct Sealed {
+    address: u64,
+    size: usize,
+}
+
+impl Sealed {
+    /// Fails with `ERR_INVALID_ARGUMENT` if somebody could still change the memory. The handle is
+    /// not needed any more afterwards.
+    pub fn open(handle: u64) -> Result<Self, i64> {
+        let (size, sealed) = memory_info(handle)?;
+        if !sealed {
+            return Err(abi::ERR_INVALID_ARGUMENT);
+        }
+        let address = memory_map(handle)?;
+        Ok(Self { address, size })
+    }
+
+    /// The size is that of whole pages, with zeros behind what the sender has written.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the memory is mapped until this is dropped, and nobody can change it.
+        unsafe { core::slice::from_raw_parts(self.address as *const u8, self.size) }
+    }
+}
+
+impl Drop for Sealed {
+    fn drop(&mut self) {
+        let _ = memory_unmap(self.address);
+    }
+}
+
 pub fn initramfs_open(handle: u64, path: &[u8]) -> Result<u64, i64> {
     let (first, _) = syscall_raw(
         abi::SYSCALL_INITRAMFS_OPEN,

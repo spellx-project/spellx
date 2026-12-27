@@ -19,8 +19,10 @@ const TXFF: u32 = 1 << 5;
 const RXFE: u32 = 1 << 4;
 const RXIM: u32 = 1 << 4;
 const TXIM: u32 = 1 << 5;
+const RTIM: u32 = 1 << 6;
 const RXIC: u32 = 1 << 4;
 const TXIC: u32 = 1 << 5;
+const RTIC: u32 = 1 << 6;
 const UARTEN: u32 = 1 << 0;
 const TXE: u32 = 1 << 8;
 const RXE: u32 = 1 << 9;
@@ -30,7 +32,8 @@ const CR_ENABLE: u32 = UARTEN | TXE | RXE;
 
 pub struct Pl011 {
     mmio: MmioRegion,
-    irq: Irq,
+    /// Until somebody listens.
+    irq: Option<Irq>,
 }
 
 impl Pl011 {
@@ -55,11 +58,10 @@ impl Pl011 {
         UARTICR.write(&mmio, ICR_ALL)?;
         UARTLCR_H.write(&mmio, LCR_H_8N1)?;
         UARTCR.write(&mmio, CR_ENABLE)?;
-        Ok(Self { mmio, irq })
-    }
-
-    pub fn irq(&self) -> &Irq {
-        &self.irq
+        Ok(Self {
+            mmio,
+            irq: Some(irq),
+        })
     }
 }
 
@@ -72,13 +74,13 @@ impl Serial for Pl011 {
         let mut index = 0usize;
         while let Some(&byte) = bytes.get(index) {
             if UARTFR.read(&self.mmio)? & TXFF != 0 {
-                if interrupts_available() {
+                if let Some(irq) = self.irq.as_ref().filter(|_| interrupts_available()) {
                     UARTIMSC.write(&self.mmio, TXIM)?;
-                    let result = self.irq.wait().await;
+                    let result = irq.wait().await;
                     UARTIMSC.write(&self.mmio, 0)?;
                     UARTICR.write(&self.mmio, TXIC)?;
                     result.map_err(|_| SerialError::Device)?;
-                    self.irq.had_reason(UARTFR.read(&self.mmio)? & TXFF == 0);
+                    irq.had_reason(UARTFR.read(&self.mmio)? & TXFF == 0);
                 } else {
                     core::hint::spin_loop();
                 }
@@ -87,44 +89,27 @@ impl Serial for Pl011 {
             UARTDR.write(&self.mmio, u32::from(byte))?;
             index += 1;
         }
-        UARTIMSC.write(&self.mmio, 0)?;
-        UARTICR.write(&self.mmio, TXIC)?;
         Ok(())
     }
 
-    async fn read<'a>(&'a mut self, bytes: &'a mut [u8]) -> Result<usize, SerialError> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        let mut written = 0usize;
-        while written < bytes.len() {
-            while UARTFR.read(&self.mmio)? & RXFE != 0 {
-                if interrupts_available() {
-                    UARTIMSC.write(&self.mmio, RXIM)?;
-                    let result = self.irq.wait().await;
-                    UARTIMSC.write(&self.mmio, 0)?;
-                    UARTICR.write(&self.mmio, RXIC)?;
-                    result.map_err(|_| SerialError::Device)?;
-                    self.irq.had_reason(UARTFR.read(&self.mmio)? & RXFE == 0);
-                } else {
-                    core::hint::spin_loop();
-                }
-            }
-            while written < bytes.len() && UARTFR.read(&self.mmio)? & RXFE == 0 {
-                let data = UARTDR.read(&self.mmio)?;
-                if let Some(slot) = bytes.get_mut(written) {
-                    *slot = (data & 0xff) as u8;
-                    written += 1;
-                } else {
-                    break;
-                }
-            }
-            if written > 0 {
+    fn listen(&mut self) -> Result<Irq, SerialError> {
+        let irq = self.irq.take().ok_or(SerialError::Unsupported)?;
+        // The buffer interrupts when it is half full, or after a pause with something in it.
+        UARTIMSC.write(&self.mmio, RXIM | RTIM)?;
+        Ok(irq)
+    }
+
+    fn read_ready(&mut self, bytes: &mut [u8]) -> Result<usize, SerialError> {
+        // First, so that a byte that arrives during the loop interrupts again.
+        UARTICR.write(&self.mmio, RXIC | RTIC)?;
+        let mut count = 0;
+        for slot in bytes {
+            if UARTFR.read(&self.mmio)? & RXFE != 0 {
                 break;
             }
+            *slot = (UARTDR.read(&self.mmio)? & 0xff) as u8;
+            count += 1;
         }
-        UARTIMSC.write(&self.mmio, 0)?;
-        UARTICR.write(&self.mmio, RXIC)?;
-        Ok(written)
+        Ok(count)
     }
 }

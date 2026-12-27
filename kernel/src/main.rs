@@ -20,7 +20,6 @@ use framework::arch;
 use framework::executor;
 use framework::framebuffer::{Framebuffer, FramebufferInfo, TextConsole};
 use framework::timer::Timer;
-use serial::Serial;
 
 mod alarms;
 #[cfg_attr(any(feature = "selftest-wx", feature = "a30s-probe"), allow(dead_code))]
@@ -32,6 +31,11 @@ mod latency;
 #[cfg_attr(any(feature = "selftest-wx", feature = "a30s-probe"), allow(dead_code))]
 mod stuck;
 mod tasks;
+#[cfg_attr(
+    any(feature = "selftest", feature = "selftest-wx", feature = "a30s-probe"),
+    allow(dead_code)
+)]
+mod terminal;
 mod transfers;
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 mod userland;
@@ -204,8 +208,6 @@ mod a30s_recovery {
     }
 }
 
-static CONSOLE: framework::spin::SpinLock<Option<board::Device>> =
-    framework::spin::SpinLock::new(None);
 static FRAMEBUFFER: framework::spin::SpinLock<Option<TextConsole>> =
     framework::spin::SpinLock::new(None);
 static USER_DISPLAY: AtomicBool = AtomicBool::new(false);
@@ -223,11 +225,7 @@ fn framebuffer_write(bytes: &[u8]) {
 
 fn console_write(bytes: &[u8]) {
     framebuffer_write(bytes);
-    if let Some(mut guard) = CONSOLE.try_lock() {
-        if let Some(device) = guard.as_mut() {
-            let _ = executor::block_on(device.write(bytes));
-        }
-    }
+    terminal::write_log(bytes);
 }
 
 #[cfg(any(
@@ -364,6 +362,7 @@ fn run_console_shell(context: &framework::BootContext) -> bool {
             None
         }
     };
+    terminal::start();
     let init = userland::start_init_from_boot(context, 0);
     // It is not known yet whether the phone's bootloader reports the ramdisk of
     // the boot image, and a boot without a shell would only cost a flash cycle.
@@ -497,6 +496,7 @@ fn run_plain_init(context: &framework::BootContext) -> bool {
         framework::error!("init", "no init found");
         return false;
     }
+    terminal::start();
     let init = match userland::start_init_from_boot(context, 0) {
         Ok(key) => key,
         Err(error) => {
@@ -589,27 +589,25 @@ fn run_probe(context: &framework::BootContext) -> ! {
 
 #[cfg(feature = "selftest")]
 async fn selftest_echo() -> bool {
+    let Ok(irq) = terminal::listen() else {
+        return false;
+    };
     framework::console::write(b"selftest: echo ready\n");
     let mut buffer = [0u8; 1];
-    let result = {
-        let mut guard = CONSOLE.lock();
-        match guard.as_mut() {
-            Some(device) => device.read(&mut buffer).await,
-            None => Err(serial::SerialError::Unsupported),
+    loop {
+        match terminal::read_ready(&mut buffer) {
+            Ok(0) => {}
+            Ok(_) => break,
+            Err(_) => return false,
         }
-    };
-    match result {
-        Ok(1) => {
-            if let Some(&byte) = buffer.first() {
-                framework::console::write(b"selftest: echo ");
-                framework::console::write(&[byte]);
-                framework::console::write(b"\n");
-                return true;
-            }
-            false
+        if irq.wait().await.is_err() {
+            return false;
         }
-        _ => false,
     }
+    framework::console::write(b"selftest: echo ");
+    framework::console::write(&buffer);
+    framework::console::write(b"\n");
+    true
 }
 
 /// Measures 300 timer interrupts, and again up to twice when some came late: a host
@@ -1186,9 +1184,8 @@ fn kmain(context: framework::BootContext) -> ! {
     let has_serial = board.serial.is_some();
     #[cfg(not(feature = "selftest"))]
     let _ = has_serial;
-    if let Some(mut device) = board.serial.take() {
-        let _ = executor::block_on(device.write(framework::console::early_log()));
-        *CONSOLE.lock() = Some(device);
+    if let Some(device) = board.serial.take() {
+        terminal::install(device);
         framework::console::set_writer(console_write);
     }
     if watchdog_bound {

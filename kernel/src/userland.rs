@@ -390,6 +390,7 @@ struct ChannelEndpointObject {
     refs: AtomicU32,
     log_sink: bool,
     display_server: bool,
+    terminal: bool,
     dropped: AtomicU32,
     kernel_owned: bool,
     waiters: Waiters,
@@ -405,6 +406,7 @@ impl ChannelEndpointObject {
             refs: AtomicU32::new(1),
             log_sink: false,
             display_server: false,
+            terminal: false,
             dropped: AtomicU32::new(0),
             kernel_owned: false,
             waiters: Waiters::new(),
@@ -415,6 +417,14 @@ impl ChannelEndpointObject {
     fn log_sink() -> Self {
         Self {
             log_sink: true,
+            kernel_owned: true,
+            ..Self::new(Charge::none())
+        }
+    }
+
+    fn terminal() -> Self {
+        Self {
+            terminal: true,
             kernel_owned: true,
             ..Self::new(Charge::none())
         }
@@ -1080,6 +1090,8 @@ static BLOCKS: SpinLock<Slab<Arc<BlockObject>>> = SpinLock::new(Slab::new());
 static NODES: SpinLock<Slab<Arc<NodeObject>>> = SpinLock::new(Slab::new());
 static LOG_PENDING: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
 static LOG_FLUSH: SpinLock<()> = SpinLock::new(());
+/// The end of a program, which may have closed it.
+static TERMINAL_ENDPOINT: SpinLock<Option<ObjectKey>> = SpinLock::new(None);
 static INPUT_ENDPOINT: SpinLock<Option<ObjectKey>> = SpinLock::new(None);
 static TLB_LOCK: SpinLock<()> = SpinLock::new(());
 static TLB_SHOOTDOWN_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1765,6 +1777,12 @@ fn channel_write_internal(
             pending.extend_from_slice(&bytes);
         }
         return Ok(bytes.len());
+    }
+    if peer.terminal {
+        if !handle_ids.is_empty() {
+            return Err(ERR_UNSUPPORTED);
+        }
+        return Ok(crate::terminal::write(&bytes));
     }
     if peer.display_server {
         if endpoint.queue.lock().len() >= MAX_CHANNEL_QUEUE {
@@ -4492,7 +4510,7 @@ fn create_initramfs_handle(process: &ProcessObject, bytes: &'static [u8]) -> Res
         return Err(ERR_NO_MEMORY);
     };
     let object = ObjectKey::new(ObjectKind::Initramfs, slot);
-    match insert_handle_for(process, object, RIGHT_READ, false) {
+    match insert_handle_for(process, object, INITRAMFS_ALLOWED_RIGHTS, false) {
         Ok(handle) => Ok(handle),
         Err(error) => {
             let removed = INITRAMFS.lock().remove(slot);
@@ -4502,17 +4520,19 @@ fn create_initramfs_handle(process: &ProcessObject, bytes: &'static [u8]) -> Res
     }
 }
 
-fn create_display_channel(process: &ProcessObject) -> Result<u64, i64> {
+/// Makes a channel with `server` at the end of the kernel. Returns the handle and the end of the
+/// program.
+fn create_server_channel(
+    process: &ProcessObject,
+    server: ChannelEndpointObject,
+) -> Result<(u64, ObjectKey), i64> {
     let Some(client_slot) = CHANNELS
         .lock()
         .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
     else {
         return Err(ERR_NO_MEMORY);
     };
-    let Some(server_slot) = CHANNELS
-        .lock()
-        .insert(Arc::new(ChannelEndpointObject::display_server()))
-    else {
+    let Some(server_slot) = CHANNELS.lock().insert(Arc::new(server)) else {
         let removed = CHANNELS.lock().remove(client_slot);
         drop(removed);
         return Err(ERR_NO_MEMORY);
@@ -4527,13 +4547,49 @@ fn create_display_channel(process: &ProcessObject) -> Result<u64, i64> {
     }
     let rights = RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
     match insert_handle_for(process, client_key, rights, false) {
-        Ok(handle) => Ok(handle),
+        Ok(handle) => Ok((handle, client_key)),
         Err(error) => {
             let _ = CHANNELS.lock().remove(client_slot);
             let _ = CHANNELS.lock().remove(server_slot);
             Err(error)
         }
     }
+}
+
+fn create_terminal_channel(process: &ProcessObject) -> Result<(), i64> {
+    let (_, key) = create_server_channel(process, ChannelEndpointObject::terminal())?;
+    *TERMINAL_ENDPOINT.lock() = Some(key);
+    Ok(())
+}
+
+/// Gives the bytes from the serial port to whoever reads the terminal. What finds no room is
+/// lost.
+#[cfg_attr(feature = "selftest", allow(dead_code))]
+pub fn push_typed(mut bytes: &[u8]) {
+    let Some(key) = *TERMINAL_ENDPOINT.lock() else {
+        return;
+    };
+    let Some(endpoint) = get_channel(key.slot) else {
+        return;
+    };
+    let mut queue = endpoint.queue.lock();
+    while !bytes.is_empty() {
+        let last = queue.back_mut();
+        let Some(message) = last.filter(|last| last.bytes.len() < MAX_MESSAGE_BYTES) else {
+            if queue.len() >= MAX_CHANNEL_QUEUE {
+                break;
+            }
+            queue.push_back(Message::from_kernel(Vec::new()));
+            continue;
+        };
+        let room = MAX_MESSAGE_BYTES - message.bytes.len();
+        let (now, later) = bytes.split_at(room.min(bytes.len()));
+        message.bytes.extend_from_slice(now);
+        bytes = later;
+    }
+    drop(queue);
+    drop(endpoint);
+    wake_channel_readers(key);
 }
 
 fn create_input_channel(process: &ProcessObject) -> Result<u64, i64> {
@@ -4560,15 +4616,15 @@ fn create_input_channel(process: &ProcessObject) -> Result<u64, i64> {
     Ok(handle)
 }
 
+/// Ends what comes from people, which ends the programs that wait for it.
 pub fn close_input_channel() {
-    let key = *INPUT_ENDPOINT.lock();
-    let Some(key) = key else {
-        return;
-    };
-    if let Some(endpoint) = get_channel(key.slot) {
-        endpoint.peer_closed.store(true, Ordering::Release);
+    let ends = [*INPUT_ENDPOINT.lock(), *TERMINAL_ENDPOINT.lock()];
+    for key in ends.into_iter().flatten() {
+        if let Some(endpoint) = get_channel(key.slot) {
+            endpoint.peer_closed.store(true, Ordering::Release);
+        }
+        wake_channel_readers(key);
     }
-    wake_channel_readers(key);
 }
 
 fn maybe_queue_loss(endpoint: &ChannelEndpointObject, queue: &mut VecDeque<Message>) {
@@ -5397,9 +5453,12 @@ fn start_init_image(
     let setup = (|| -> Result<(), i64> {
         create_log_channel(&process)?;
         create_initramfs_handle(&process, archive_bytes)?;
-        create_display_channel(&process)?;
+        create_server_channel(&process, ChannelEndpointObject::display_server())?;
         create_input_channel(&process)?;
         insert_handle_for(&process, DISKS, BLOCK_ALLOWED_RIGHTS, false)?;
+        if crate::terminal::is_listening() {
+            create_terminal_channel(&process)?;
+        }
         Ok(())
     })();
     if let Err(error) = setup {

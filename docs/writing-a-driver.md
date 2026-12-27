@@ -4,7 +4,7 @@
 
 A driver is a crate of safe Rust. It gets the registers and the interrupt of one device, and
 memory that the device can access. It implements the trait of its class and cannot reach anything
-else. `drivers/serial/pl011/` is a complete example of 130 lines.
+else. `drivers/serial/pl011/` is a complete example of about 110 lines.
 
 ## 1. Describe the device
 

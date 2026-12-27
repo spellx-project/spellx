@@ -1025,10 +1025,12 @@ fn generate_board(
         out.push_str("    ) -> Result<(), serial::SerialError> {\n");
         out.push_str("        match *self {}\n");
         out.push_str("    }\n");
-        out.push_str("    async fn read<'a>(\n");
-        out.push_str("        &'a mut self,\n");
-        out.push_str("        _bytes: &'a mut [u8],\n");
-        out.push_str("    ) -> Result<usize, serial::SerialError> {\n");
+        out.push_str("    fn listen(&mut self) -> Result<framework::Irq, serial::SerialError> {\n");
+        out.push_str("        match *self {}\n");
+        out.push_str("    }\n");
+        out.push_str(
+            "    fn read_ready(&mut self, _bytes: &mut [u8]) -> Result<usize, serial::SerialError> {\n",
+        );
         out.push_str("        match *self {}\n");
         out.push_str("    }\n");
         out.push_str("}\n\n");
@@ -1064,26 +1066,34 @@ fn generate_board(
         }
         out.push_str("        }\n");
         out.push_str("    }\n");
-        out.push_str("    async fn read<'a>(\n");
-        out.push_str("        &'a mut self,\n");
-        out.push_str("        _bytes: &'a mut [u8],\n");
-        out.push_str("    ) -> Result<usize, serial::SerialError> {\n");
-        out.push_str("        match self {\n");
-        for driver in &drivers {
-            let variant = to_camel_case(driver);
-            let class = classes.get(driver).map(String::as_str).unwrap_or("");
-            if class == "serial" {
-                out.push_str(&format!(
-                    "            Device::{variant}(driver) => serial::Serial::read(driver, _bytes).await,\n"
-                ));
-            } else {
-                out.push_str(&format!(
-                    "            Device::{variant}(_driver) => Err(serial::SerialError::Unsupported),\n"
-                ));
+        for (head, call) in [
+            (
+                "listen(&mut self) -> Result<framework::Irq",
+                "listen(driver)",
+            ),
+            (
+                "read_ready(&mut self, _bytes: &mut [u8]) -> Result<usize",
+                "read_ready(driver, _bytes)",
+            ),
+        ] {
+            out.push_str(&format!("    fn {head}, serial::SerialError> {{\n"));
+            out.push_str("        match self {\n");
+            for driver in &drivers {
+                let variant = to_camel_case(driver);
+                let class = classes.get(driver).map(String::as_str).unwrap_or("");
+                if class == "serial" {
+                    out.push_str(&format!(
+                        "            Device::{variant}(driver) => serial::Serial::{call},\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "            Device::{variant}(_driver) => Err(serial::SerialError::Unsupported),\n"
+                    ));
+                }
             }
+            out.push_str("        }\n");
+            out.push_str("    }\n");
         }
-        out.push_str("        }\n");
-        out.push_str("    }\n");
         out.push_str("}\n\n");
 
         for driver in drivers

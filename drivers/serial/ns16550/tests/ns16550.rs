@@ -4,7 +4,7 @@ use framework::executor::block_on;
 use framework::testing::{fake_irq, fake_mmio};
 use framework::{DriverError, MmioError, Resources};
 use ns16550::Ns16550;
-use serial::Serial;
+use serial::{Serial, SerialError};
 
 #[test]
 fn probe_without_mmio_reports_missing_mmio() {
@@ -44,8 +44,8 @@ fn probe_keeps_irq_number() -> Result<(), DriverError> {
         irq: Some(fake_irq(10)),
         dma: None,
     };
-    let uart = Ns16550::probe(resources)?;
-    assert_eq!(uart.irq().number(), 10);
+    let mut uart = Ns16550::probe(resources)?;
+    assert_eq!(uart.listen().map(|irq| irq.number()), Ok(10));
     Ok(())
 }
 
@@ -124,7 +124,7 @@ fn read_returns_available_bytes() -> Result<(), DriverError> {
     };
     let mut uart = Ns16550::probe(resources)?;
     let mut buffer = [0u8; 1];
-    assert_eq!(block_on(uart.read(&mut buffer)), Ok(1));
+    assert_eq!(uart.read_ready(&mut buffer), Ok(1));
     assert_eq!(buffer, *b"Q");
     assert_eq!(fake.read_u8(0x1), Some(0));
     Ok(())
@@ -141,6 +141,23 @@ fn read_empty_buffer_returns_zero() -> Result<(), DriverError> {
     };
     let mut uart = Ns16550::probe(resources)?;
     let mut buffer = [0u8; 0];
-    assert_eq!(block_on(uart.read(&mut buffer)), Ok(0));
+    assert_eq!(uart.read_ready(&mut buffer), Ok(0));
+    Ok(())
+}
+
+#[test]
+fn listening_leaves_the_interrupt_on_and_works_once() -> Result<(), DriverError> {
+    let (mmio, fake) = fake_mmio(0x100);
+    assert!(fake.write_u8(0x5, 0x20));
+    let mut uart = Ns16550::probe(Resources {
+        mmio: Some(mmio),
+        mmio2: None,
+        irq: Some(fake_irq(10)),
+        dma: None,
+    })?;
+    assert!(uart.listen().is_ok());
+    assert!(block_on(uart.write(b"Hi")).is_ok());
+    assert_eq!(fake.read_u8(0x1), Some(1));
+    assert_eq!(uart.listen(), Err(SerialError::Unsupported));
     Ok(())
 }

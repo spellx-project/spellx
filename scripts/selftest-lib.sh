@@ -129,6 +129,8 @@ run_until_verdict() {
     wait "$qemu_pid" || status=$?
     exec 3>&-
 
+    # Lines end like on a terminal.
+    sed -i 's/\r$//' "$log"
     cat "$log"
     if [[ "$status" -ne 0 && "$status" -ne 124 && "$status" -ne 143 ]]; then
         echo "error: qemu exited with unexpected status $status" >&2

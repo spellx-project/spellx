@@ -24,7 +24,8 @@ const MCR_INIT: u8 = 0x0b;
 
 pub struct Ns16550 {
     mmio: MmioRegion,
-    irq: Irq,
+    /// Until somebody listens.
+    irq: Option<Irq>,
 }
 
 impl Ns16550 {
@@ -48,11 +49,10 @@ impl Ns16550 {
         LCR.write(&mmio, LCR_8N1)?;
         FCR.write(&mmio, FCR_FIFO)?;
         MCR.write(&mmio, MCR_INIT)?;
-        Ok(Self { mmio, irq })
-    }
-
-    pub fn irq(&self) -> &Irq {
-        &self.irq
+        Ok(Self {
+            mmio,
+            irq: Some(irq),
+        })
     }
 }
 
@@ -65,12 +65,12 @@ impl Serial for Ns16550 {
         let mut index = 0usize;
         while let Some(&byte) = bytes.get(index) {
             if LSR.read(&self.mmio)? & THRE == 0 {
-                if interrupts_available() {
+                if let Some(irq) = self.irq.as_ref().filter(|_| interrupts_available()) {
                     IER.write(&self.mmio, THREIE)?;
-                    let result = self.irq.wait().await;
+                    let result = irq.wait().await;
                     IER.write(&self.mmio, 0)?;
                     result.map_err(|_| SerialError::Device)?;
-                    self.irq.had_reason(LSR.read(&self.mmio)? & THRE != 0);
+                    irq.had_reason(LSR.read(&self.mmio)? & THRE != 0);
                 } else {
                     core::hint::spin_loop();
                 }
@@ -79,41 +79,24 @@ impl Serial for Ns16550 {
             THR.write(&self.mmio, byte)?;
             index += 1;
         }
-        IER.write(&self.mmio, 0)?;
         Ok(())
     }
 
-    async fn read<'a>(&'a mut self, bytes: &'a mut [u8]) -> Result<usize, SerialError> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        let mut written = 0usize;
-        while written < bytes.len() {
-            while LSR.read(&self.mmio)? & DR == 0 {
-                if interrupts_available() {
-                    IER.write(&self.mmio, RDAIE)?;
-                    let result = self.irq.wait().await;
-                    IER.write(&self.mmio, 0)?;
-                    result.map_err(|_| SerialError::Device)?;
-                    self.irq.had_reason(LSR.read(&self.mmio)? & DR != 0);
-                } else {
-                    core::hint::spin_loop();
-                }
-            }
-            while written < bytes.len() && LSR.read(&self.mmio)? & DR != 0 {
-                let data = RBR.read(&self.mmio)?;
-                if let Some(slot) = bytes.get_mut(written) {
-                    *slot = data;
-                    written += 1;
-                } else {
-                    break;
-                }
-            }
-            if written > 0 {
+    fn listen(&mut self) -> Result<Irq, SerialError> {
+        let irq = self.irq.take().ok_or(SerialError::Unsupported)?;
+        IER.write(&self.mmio, RDAIE)?;
+        Ok(irq)
+    }
+
+    fn read_ready(&mut self, bytes: &mut [u8]) -> Result<usize, SerialError> {
+        let mut count = 0;
+        for slot in bytes {
+            if LSR.read(&self.mmio)? & DR == 0 {
                 break;
             }
+            *slot = RBR.read(&self.mmio)?;
+            count += 1;
         }
-        IER.write(&self.mmio, 0)?;
-        Ok(written)
+        Ok(count)
     }
 }

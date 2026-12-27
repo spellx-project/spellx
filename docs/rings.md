@@ -32,7 +32,7 @@ while let Some(result) = ring.pop_completion() {
 ```
 
 Whichever of the two ends second is still in the ring. Cancel it with `push_cancel`, or let it go on
-and use its result later.
+and use its result later. If the limit is for all operations together, `enter_until` is simpler and leaves nothing behind.
 
 The numbers in `id` belong to the program. The kernel copies them into the results, so that the
 program knows which operation has ended. Results come in the order in which things happen and not in
@@ -162,7 +162,8 @@ not read yet. The same goes for the other sizes.
 
 `enter(n)` sleeps until at least `n` results are ready, and `n` is never counted as more than the ring
 has room for. It
-returns at once if nothing in this ring is still going on.
+returns at once if nothing in this ring is still going on. `enter_until` fails with `ERR_TIMED_OUT` if fewer results are
+ready at its deadline. Those that are there can be read all the same.
 
 ## Layout
 

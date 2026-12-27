@@ -200,6 +200,7 @@ for expected in \
     "selftest: watching programs code=0 pass=true" \
     "selftest: calling programs code=0 " \
     "selftest: sealed memory code=0 pass=true" \
+    "selftest: waits that end code=0 pass=true" \
     "failed=0 one=true pass=true" \
     "selftest: random numbers code=0 pass=true" \
     "selftest: random start pass=true" \

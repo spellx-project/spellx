@@ -306,7 +306,11 @@ fn test_handles(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
     let rights = runtime::handle_rights(thread.handle());
     check(
         40,
-        rights == Ok(abi::RIGHT_WAIT | abi::RIGHT_DUPLICATE | abi::RIGHT_TRANSFER),
+        rights
+            == Ok(abi::RIGHT_WAIT
+                | abi::RIGHT_SIGNAL
+                | abi::RIGHT_DUPLICATE
+                | abi::RIGHT_TRANSFER),
     );
     check(41, runtime::kill(thread.handle()) == Err(abi::ERR_ACCESS_DENIED));
     check(42, thread.wait() == Ok(-abi::ERR_INVALID_ARGUMENT));

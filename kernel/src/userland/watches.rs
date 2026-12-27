@@ -143,7 +143,9 @@ pub fn stop(thread: &ThreadObject, frame: &TrapFrame, fault: UserFault) -> bool 
         if stopped.try_reserve(1).is_err() {
             return false;
         }
-        thread.block(frame, PendingOp::Fault, None);
+        if thread.block(frame, PendingOp::Fault, None, None).is_err() {
+            return false;
+        }
         stopped.push(Stopped {
             thread: thread.key(),
             number: thread.number,

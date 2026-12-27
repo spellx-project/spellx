@@ -49,7 +49,7 @@ const PROCESS_DEFAULT_RIGHTS: u32 =
     RIGHT_READ | RIGHT_WRITE | RIGHT_WAIT | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const GROUP_ALLOWED_RIGHTS: u32 =
     RIGHT_READ | RIGHT_WRITE | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
-const THREAD_ALLOWED_RIGHTS: u32 = RIGHT_WAIT | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+const THREAD_ALLOWED_RIGHTS: u32 = RIGHT_WAIT | RIGHT_SIGNAL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const SPACE_ALLOWED_RIGHTS: u32 = RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const CHANNEL_DEFAULT_RIGHTS: u32 = RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const MEMORY_DEFAULT_RIGHTS: u32 =
@@ -710,12 +710,9 @@ enum PendingOp {
     EventWait {
         event: ObjectKey,
     },
-    Sleep {
-        alarm: AlarmId,
-    },
+    Sleep,
     Address {
         key: addresses::Key,
-        alarm: Option<AlarmId>,
         /// Number of the thread that it waits for, or 0.
         owner: u32,
     },
@@ -731,7 +728,7 @@ impl PendingOp {
             Self::ProcessWait { target } => Some(*target),
             Self::EventWait { event } => Some(*event),
             Self::RingWait { ring, .. } => Some(*ring),
-            Self::Sleep { .. } | Self::Address { .. } | Self::Fault => None,
+            Self::Sleep | Self::Address { .. } | Self::Fault => None,
         }
     }
 
@@ -740,13 +737,9 @@ impl PendingOp {
         matches!(self, Self::ChannelRead { sent: true, .. }).into()
     }
 
-    /// The deadline that ends it.
-    fn alarm(&self) -> Option<AlarmId> {
-        match self {
-            Self::Sleep { alarm } => Some(*alarm),
-            Self::Address { alarm, .. } => *alarm,
-            _ => None,
-        }
+    /// Whether `thread_cancel` ends it.
+    fn can_be_canceled(&self) -> bool {
+        !matches!(self, Self::Address { .. } | Self::Fault)
     }
 }
 
@@ -1065,6 +1058,12 @@ struct ThreadStateData {
     since: u64,
     /// The lent handle that `pending` waits with.
     lent: Option<ObjectKey>,
+    /// The deadline of the wait.
+    limit: Option<AlarmId>,
+    /// It has come while somebody tried to finish the wait.
+    timed_out: bool,
+    /// The next wait ends before it has begun.
+    canceled: bool,
     queued_on: Option<usize>,
     last_cpu: usize,
     /// What it has chosen. That of the clock can be higher while somebody waits for it.
@@ -1151,6 +1150,9 @@ impl ThreadObject {
                 pending: None,
                 since: 0,
                 lent: None,
+                limit: None,
+                timed_out: false,
+                canceled: false,
                 queued_on: None,
                 last_cpu: 0,
                 priority,
@@ -1171,13 +1173,43 @@ impl ThreadObject {
 
     /// Puts the thread to sleep. Afterwards the caller adds its process to the list of the
     /// object and then looks at the object once more.
-    fn block(&self, frame: &TrapFrame, pending: PendingOp, lent: Option<ObjectKey>) {
+    ///
+    /// Fails if the wait is over already. Otherwise `keep_limit` has to follow.
+    fn block(
+        &self,
+        frame: &TrapFrame,
+        pending: PendingOp,
+        lent: Option<ObjectKey>,
+        limit: Option<Alarm>,
+    ) -> Result<(), i64> {
+        if limit.is_some_and(|limit| limit.reached()) {
+            return Err(ERR_TIMED_OUT);
+        }
         let mut state = self.state.lock();
+        if pending.can_be_canceled() && core::mem::take(&mut state.canceled) {
+            return Err(ERR_CANCELED);
+        }
+        state.limit = limit.map(|limit| limit.id);
+        state.timed_out = false;
         state.pending = Some(pending);
         state.since = framework::arch::timer_counter();
         state.lent = lent;
         state.saved_frame = Some(*frame);
         state.state = ThreadState::Blocked;
+        Ok(())
+    }
+
+    /// Has the wait that has just begun end at its deadline.
+    fn keep_limit(&self, limit: Option<Alarm>) {
+        let Some(limit) = limit else {
+            return;
+        };
+        alarms::set(limit, self.process.key());
+        // If the wait is over by now, nobody else forgets the deadline.
+        let current = self.state.lock().limit;
+        if current != Some(limit.id) {
+            alarms::cancel(limit.id);
+        }
     }
 
     /// The exit code of a thread that has ended.
@@ -2478,21 +2510,41 @@ pub fn alarm_reached(key: SlabKey, id: AlarmId) {
     };
     let mut sleeper = false;
     process.each_thread(|thread| {
-        let pending = thread.state.lock().pending;
-        let reached = |pending: &PendingOp| pending.alarm() == Some(id);
-        let result = match pending.filter(reached) {
-            Some(PendingOp::Address { key, .. }) if addresses::leave(thread, key) => ERR_TIMED_OUT,
-            Some(PendingOp::Sleep { .. }) => 0,
-            _ => return,
+        let (limit, pending) = {
+            let state = thread.state.lock();
+            (state.limit, state.pending)
         };
-        let mut state = thread.state.lock();
-        if state.state == ThreadState::Blocked && state.pending.as_ref().is_some_and(reached) {
-            let cpu = make_runnable(&mut state, result as usize);
-            drop(state);
-            lending::settle(&thread.process);
-            enqueue_woken(cpu, thread);
-            sleeper = true;
+        if limit != Some(id) {
+            return;
         }
+        sleeper = true;
+        let address = match pending {
+            Some(PendingOp::Address { key, .. }) => Some(key),
+            _ => None,
+        };
+        if address.is_some_and(|key| !addresses::leave(thread, key)) {
+            // Somebody else wakes it.
+            return;
+        }
+        let mut state = thread.state.lock();
+        if state.state != ThreadState::Blocked || state.limit != Some(id) {
+            return;
+        }
+        let result = match state.pending {
+            // Whoever tries to finish the wait right now looks at this afterwards.
+            None => {
+                state.timed_out = true;
+                return;
+            }
+            Some(PendingOp::Sleep) => 0,
+            Some(_) => ERR_TIMED_OUT,
+        };
+        let cpu = make_runnable(&mut state, result as usize);
+        drop(state);
+        if address.is_some() {
+            lending::settle(&thread.process);
+        }
+        enqueue_woken(cpu, thread);
     });
     if !sleeper {
         complete_ring_operations(
@@ -2609,6 +2661,17 @@ fn finish_channel_reads(process: &ProcessObject, channel: ObjectKey) {
                     return;
                 }
                 state.pending = Some(operation);
+                let early = if core::mem::take(&mut state.timed_out) {
+                    Some(ERR_TIMED_OUT)
+                } else {
+                    core::mem::take(&mut state.canceled).then_some(ERR_CANCELED)
+                };
+                if let Some(error) = early {
+                    let cpu = make_runnable(&mut state, error as usize);
+                    drop(state);
+                    enqueue_woken(cpu, &thread);
+                    continue;
+                }
                 drop(state);
                 // A message that arrived while the read was claimed found
                 // no waiter, so look again before leaving it asleep.
@@ -2626,9 +2689,7 @@ fn finish_channel_reads(process: &ProcessObject, channel: ObjectKey) {
             if let Some(frame) = state.saved_frame.as_mut() {
                 frame.set_result(result.value as usize, result.extra as usize);
             }
-            state.lent = None;
-            state.state = ThreadState::Runnable;
-            state.last_cpu
+            go_on(&mut state)
         };
         enqueue_woken(cpu, &thread);
     }
@@ -2702,8 +2763,37 @@ fn make_runnable(state: &mut ThreadStateData, result: usize) -> usize {
 fn go_on(state: &mut ThreadStateData) -> usize {
     state.pending = None;
     state.lent = None;
+    state.timed_out = false;
+    if let Some(limit) = state.limit.take() {
+        alarms::cancel(limit);
+    }
     state.state = ThreadState::Runnable;
     state.last_cpu
+}
+
+/// What the last two arguments of a call that waits mean.
+fn limit(deadline: usize, slack: usize) -> Option<Alarm> {
+    let (deadline, slack) = (deadline as u64, slack as u64);
+    (deadline != NO_DEADLINE).then(|| Alarm::new(deadline, slack))
+}
+
+/// `thread_cancel`
+fn cancel_wait(process: &ProcessObject, args: [usize; 6]) -> Result<(), i64> {
+    let object = lookup_handle(process, args[0] as u64, RIGHT_SIGNAL)?.object;
+    if object.kind != ObjectKind::Thread {
+        return Err(ERR_BAD_HANDLE);
+    }
+    let thread = get_thread(object.slot).ok_or(ERR_BAD_HANDLE)?;
+    let mut state = thread.state.lock();
+    let pending = state.pending.filter(PendingOp::can_be_canceled);
+    if state.state != ThreadState::Blocked || pending.is_none() {
+        state.canceled = true;
+        return Ok(());
+    }
+    let cpu = make_runnable(&mut state, ERR_CANCELED as usize);
+    drop(state);
+    enqueue_woken(cpu, &thread);
+    Ok(())
 }
 
 /// The exit code of a process that has ended.
@@ -3012,13 +3102,7 @@ fn end_process(process: &ProcessObject, end: End) {
         }
         state.ending = Some(end);
     }
-    process.each_thread(|thread| {
-        let pending = thread.state.lock().pending;
-        if let Some(alarm) = pending.and_then(|pending| pending.alarm()) {
-            alarms::cancel(alarm);
-        }
-        wake_ending(thread);
-    });
+    process.each_thread(wake_ending);
     // The others run, or are about to: `run_thread` first names a thread here and then looks at
     // the mark. A CPU that has left its thread meanwhile only takes one interrupt too many.
     for cpu in 0..cpu::count().min(MAX_CPUS) {
@@ -3571,6 +3655,10 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         SYSCALL_MEMORY_INFO => {
             DispatchOutcome::Return(memory_info(process, args).unwrap_or_else(SyscallReturn::error))
         }
+        SYSCALL_THREAD_CANCEL => DispatchOutcome::Return(match cancel_wait(process, args) {
+            Ok(()) => SyscallReturn::ok(0),
+            Err(error) => SyscallReturn::error(error),
+        }),
         SYSCALL_ADDRESS_WAIT => addresses::syscall_wait(&thread, frame, args),
         SYSCALL_ADDRESS_WAKE => DispatchOutcome::Return(match addresses::wake(process, args) {
             Ok(count) => SyscallReturn::ok(count),
@@ -3679,7 +3767,7 @@ fn syscall_channel_call(
     args: [usize; 6],
 ) -> DispatchOutcome {
     let process = &*thread.process;
-    let [handle, call, ..] = args;
+    let [handle, call, deadline, slack, ..] = args;
     let sent = || {
         let call = copy_from_process(process, call, CHANNEL_CALL_SIZE)?;
         let call = ChannelCall::from_bytes(&call).ok_or(ERR_BAD_POINTER)?;
@@ -3712,7 +3800,10 @@ fn syscall_channel_call(
         sent.map(|_| (channel, answer))
     };
     match sent() {
-        Ok((channel, answer)) => read_or_wait(thread, frame, &channel, answer, true),
+        Ok((channel, answer)) => {
+            let limit = limit(deadline, slack);
+            read_or_wait(thread, frame, &channel, answer, limit, true)
+        }
         Err(error) => DispatchOutcome::Return(SyscallReturn::error(error)),
     }
 }
@@ -3722,13 +3813,13 @@ fn syscall_channel_read(
     frame: &TrapFrame,
     args: [usize; 6],
 ) -> DispatchOutcome {
-    let [handle, buffer @ .., _] = args;
+    let [handle, buffer @ .., deadline] = args;
     let channel = match lookup_handle(&thread.process, handle as u64, RIGHT_READ) {
         Ok(channel) if channel.object.kind == ObjectKind::Channel => channel,
         Ok(_) => return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE)),
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
-    read_or_wait(thread, frame, &channel, buffer, false)
+    read_or_wait(thread, frame, &channel, buffer, limit(deadline, 0), false)
 }
 
 /// `buffer` are the arguments of `channel_read` after the channel. After an error, the second
@@ -3738,6 +3829,7 @@ fn read_or_wait(
     frame: &TrapFrame,
     channel: &Access,
     buffer: [usize; 4],
+    limit: Option<Alarm>,
     sent: bool,
 ) -> DispatchOutcome {
     let process = &*thread.process;
@@ -3757,7 +3849,9 @@ fn read_or_wait(
                 handle_capacity,
                 sent,
             };
-            thread.block(frame, pending, lent);
+            if let Err(error) = thread.block(frame, pending, lent, limit) {
+                return DispatchOutcome::Return(SyscallReturn::pair(error, sent.into()));
+            }
             wait_for_object(process, channel);
             // A writer on another CPU may have run between the empty read and
             // the state change, when there was nobody to wake yet.
@@ -3766,6 +3860,7 @@ fn read_or_wait(
                 // looks while a read is claimed would find nobody who waits.
                 wake_channel_readers(channel);
             }
+            thread.keep_limit(limit);
             wait_with(process, lent);
             DispatchOutcome::Block
         }
@@ -4168,11 +4263,15 @@ fn syscall_event_wait(
     if take_signal(&event_object) {
         return DispatchOutcome::Return(SyscallReturn::ok(0));
     }
-    thread.block(frame, PendingOp::EventWait { event }, lent);
+    let limit = limit(args[1], args[2]);
+    if let Err(error) = thread.block(frame, PendingOp::EventWait { event }, lent, limit) {
+        return DispatchOutcome::Return(SyscallReturn::error(error));
+    }
     event_object.waiters.add(process.key());
     if event_object.signaled.load(Ordering::Acquire) > 0 || get_event(event.slot).is_none() {
         wake_waiters_of(&event_object, event);
     }
+    thread.keep_limit(limit);
     wait_with(process, lent);
     DispatchOutcome::Block
 }
@@ -4196,17 +4295,16 @@ fn syscall_sleep_until(
     frame: &TrapFrame,
     args: [usize; 6],
 ) -> DispatchOutcome {
-    let process = &*thread.process;
-    let alarm = Alarm::new(args[0] as u64, args[1] as u64);
-    if alarm.reached() {
-        return DispatchOutcome::Return(SyscallReturn::ok(0));
+    let limit = Some(Alarm::new(args[0] as u64, args[1] as u64));
+    match thread.block(frame, PendingOp::Sleep, None, limit) {
+        Ok(()) => {
+            thread.keep_limit(limit);
+            DispatchOutcome::Block
+        }
+        // This is what it was waiting for.
+        Err(ERR_TIMED_OUT) => DispatchOutcome::Return(SyscallReturn::ok(0)),
+        Err(error) => DispatchOutcome::Return(SyscallReturn::error(error)),
     }
-    thread.block(frame, PendingOp::Sleep { alarm: alarm.id }, None);
-    alarms::set(alarm, process.key());
-    if process.is_ending() {
-        alarms::cancel(alarm.id);
-    }
-    DispatchOutcome::Block
 }
 
 fn syscall_ring_enter(
@@ -4256,9 +4354,14 @@ fn syscall_ring_enter(
         .values()
         .any(|pending| pending.ring == ring);
     if min_complete > u64::from(available) && has_pending {
-        thread.block(frame, PendingOp::RingWait { ring, min_complete }, None);
+        let limit = limit(args[2], args[3]);
+        let pending = PendingOp::RingWait { ring, min_complete };
+        if let Err(error) = thread.block(frame, pending, None, limit) {
+            return DispatchOutcome::Return(SyscallReturn::error(error));
+        }
         wait_for_object(process, ring);
         wake_ring_waiters(process);
+        thread.keep_limit(limit);
         return DispatchOutcome::Block;
     }
     DispatchOutcome::Return(SyscallReturn::ok(i64::from(available)))
@@ -4717,13 +4820,17 @@ fn syscall_process_wait(
     if own {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
     }
-    thread.block(frame, PendingOp::ProcessWait { target }, lent);
+    let limit = limit(args[1], args[2]);
+    if let Err(error) = thread.block(frame, PendingOp::ProcessWait { target }, lent, limit) {
+        return DispatchOutcome::Return(SyscallReturn::error(error));
+    }
     wait_for_object(process, target);
     match end_of(target) {
         Ok(None) => {}
         Ok(Some(code)) => wake_threads(process, target, code, || true),
         Err(error) => wake_threads(process, target, error, || true),
     }
+    thread.keep_limit(limit);
     wait_with(process, lent);
     DispatchOutcome::Block
 }
@@ -6984,6 +7091,12 @@ pub fn run_calling_scenario(child_image: &'static [u8]) -> (i64, u64, bool) {
 #[cfg(feature = "selftest")]
 pub fn run_sealing_scenario(child_image: &'static [u8]) -> (i64, bool) {
     run_with_image(child_image, 123)
+}
+
+/// A program with waits that end at a deadline or are cancelled.
+#[cfg(feature = "selftest")]
+pub fn run_waiting_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 127)
 }
 
 /// A program that handles the faults of others.

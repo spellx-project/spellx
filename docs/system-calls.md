@@ -35,6 +35,16 @@ wherever they make sense and are not repeated for each call:
 For handles of the wrong type, `memory_map`, `ring_enter`, `process_wait`, `initramfs_open`,
 `partition_open` and `spawn` return `ERR_INVALID_ARGUMENT` instead.
 
+### Waiting
+
+`channel_read`, `channel_call`, `event_wait`, `process_wait`, `ring_enter` and `address_wait` can sleep. They all take
+a `deadline`, in nanoseconds on the [clock](#time) of the system, and fail with `ERR_TIMED_OUT` when it comes
+first. `slack` allows the kernel to be late by this many nanoseconds. With a deadline of 0, the call takes what is there and
+does not sleep, and with `NO_DEADLINE`, the largest number, it waits for as long as it takes.
+
+Another thread can end the wait with `thread_cancel`, and then the call fails with `ERR_CANCELED`. This is also possible
+for `sleep_until`, but not for `address_wait`. Either way, whatever comes later is there for the next call.
+
 ## Handles
 
 | No. | Call | Needs | Result |
@@ -58,8 +68,8 @@ fails with `ERR_NO_SPACE`.
 |---|---|---|---|
 | 1 | `channel_create` () | | the handles of both ends |
 | 2 | `channel_write` (`channel`, `bytes`, `length`, `handles`, `count`) | WRITE | the number of bytes |
-| 3 | `channel_read` (`channel`, `bytes`, `length`, `handles`, `count`) | READ | the number of bytes, the number of handles |
-| 43 | `channel_call` (`channel`, `call`) | READ, WRITE | like `channel_read` |
+| 3 | `channel_read` (`channel`, `bytes`, `length`, `handles`, `count`, `deadline`) | READ | the number of bytes, the number of handles |
+| 43 | `channel_call` (`channel`, `call`, `deadline`, `slack`) | READ, WRITE | like `channel_read` |
 
 `channel_write` sends one message and never waits. `handles` points to `count` handles of 64 bits
 each, which need TRANSFER and move into the message. If the call fails, the program still has them.
@@ -95,7 +105,7 @@ The next message counts as the answer, so only one thread at a time should call 
 | No. | Call | Needs | Result |
 |---|---|---|---|
 | 10 | `event_create` () | | the handle |
-| 11 | `event_wait` (`event`) | WAIT | 0 |
+| 11 | `event_wait` (`event`, `deadline`, `slack`) | WAIT | 0 |
 | 12 | `event_signal` (`event`) | SIGNAL | 0 |
 
 `event_wait` takes one signal and sleeps until there is one.
@@ -134,7 +144,7 @@ The next message counts as the answer, so only one thread at a time should call 
 |---|---|---|---|
 | 13 | `spawn` (`image`, `handles`, `count`, `argument`, `group`) | EXECUTE | the handle of the process, its number |
 | 0 | `exit` (`code`) | | never returns |
-| 14 | `process_wait` (`process`) | WAIT | the exit code |
+| 14 | `process_wait` (`process`, `deadline`, `slack`) | WAIT | the exit code |
 | 22 | `kill` (`target`) | KILL | 0 |
 | 15 | `yield` () | | 0 |
 | 29 | `thread_create` (`entry`, `stack`, `argument`, `thread_pointer`) | | the handle of the thread |
@@ -144,6 +154,7 @@ The next message counts as the answer, so only one thread at a time should call 
 | 35 | `thread_cpus` (`cpus`) | | what was allowed before, the CPUs in use |
 | 36 | `cpu_info` (`cpu`) | | how fast it is, its cluster |
 | 37 | `cpus_use` (`cpus`, `set`) | WRITE | the CPUs in use before, and now |
+| 46 | `thread_cancel` (`thread`) | SIGNAL | 0 |
 
 - `spawn` starts the program in the memory object `image`. The listed handles need TRANSFER and move
   into the new program, in this order. The handle for the image is closed. If the call fails because
@@ -171,6 +182,8 @@ The next message counts as the answer, so only one thread at a time should call 
   the CPUs that stay.
 - `process_wait` sleeps until the process or the thread has ended. A process cannot wait for itself:
   `ERR_INVALID_ARGUMENT`.
+- `thread_cancel` ends the [wait](#waiting) of a thread with `ERR_CANCELED`. If the thread does not wait, this happens
+  to its next wait.
 - `kill` ends a process, a loan, or every process in a group and in the groups inside it. It does not wait
   for the end, but none of them runs its own code again. Ending something that has already ended
   succeeds.
@@ -331,7 +344,7 @@ and writing happen through a [ring](rings.md).
 
 | No. | Call | Needs | Result |
 |---|---|---|---|
-| 9 | `ring_enter` (`ring`, `min_complete`) | WRITE | the number of results that are ready |
+| 9 | `ring_enter` (`ring`, `min_complete`, `deadline`, `slack`) | WRITE | the number of results that are ready |
 
 The call takes the operations that the program has put into the ring and starts them. If fewer than
 `min_complete` results are ready and an operation still runs, it sleeps until there are enough. It
@@ -353,7 +366,7 @@ fails with `ERR_INVALID_ARGUMENT` if the memory object is too small or does not 
 | -8 | `ERR_NO_SPACE` | a table or a queue is full |
 | -9 | `ERR_UNSUPPORTED` | not possible with this object |
 | -10 | `ERR_NOT_FOUND` | nothing has this name or number |
-| -11 | `ERR_CANCELED` | the operation or the group has been ended |
+| -11 | `ERR_CANCELED` | the operation, the wait, the program or the group has been ended |
 | -12 | `ERR_DEVICE` | the disk has failed, or something on it is damaged |
 | -13 | `ERR_NOT_DIRECTORY` | a name in the middle of a path is no directory |
 | -14 | `ERR_REVOKED` | the handle was lent, and the loan is over |

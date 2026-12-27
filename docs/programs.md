@@ -52,7 +52,7 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 | TRANSFER | pass the handle on |
 | MAP | map memory |
 | WAIT | wait for an event or for the end of a process or a thread |
-| SIGNAL | signal an event |
+| SIGNAL | signal an event, or end the wait of a thread |
 | EXECUTE | start a program from this memory, this file or something in this directory or partition |
 | KILL | end a process, a group or a loan, and limit a group |
 
@@ -61,7 +61,7 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 | Object | Purpose | Comes from | Possible rights |
 |---|---|---|---|
 | Process | a running program | `spawn` | READ, WRITE, DUPLICATE, TRANSFER, WAIT, KILL |
-| Thread | one [thread](#threads) of a program | `thread_create` | DUPLICATE, TRANSFER, WAIT |
+| Thread | one [thread](#threads) of a program | `thread_create` | DUPLICATE, TRANSFER, WAIT, SIGNAL |
 | Group | several programs that are limited or ended together | `group_create` | READ, WRITE, DUPLICATE, TRANSFER, KILL |
 | Channel | one end of a connection for messages | `channel_create` | READ, WRITE, DUPLICATE, TRANSFER |
 | Event | a counter to wake somebody up | `event_create` | WAIT, SIGNAL, DUPLICATE, TRANSFER |
@@ -141,8 +141,8 @@ handles, and different CPUs can run them at the same time. A thread needs a stac
 mapped, and it can have a number for data of its own, the thread pointer. `Thread` in the runtime takes care
 of the stack.
 
-The handle of a thread only tells when it has ended, with `process_wait` or in a ring. Nobody can end a single
-thread from outside. `exit` and a crash end the whole program with all its threads, `thread_exit` ends one of
+The handle of a thread tells when it has ended, with `process_wait` or in a ring, and can end its waits. Nobody can end
+a single thread from outside. `exit` and a crash end the whole program with all its threads, `thread_exit` ends one of
 them, and the program ends with the last. [RFC 0015](rfc/0015-several-threads.md) has the reasons.
 
 Threads share data with atomic numbers and locks. `sync::Mutex` in the runtime calls the kernel only if a thread
@@ -221,9 +221,13 @@ instead of using the old for something else. RFC [0013](rfc/0013-lending-handles
 
 ## Waiting
 
-`channel_read`, `event_wait`, `process_wait` and `sleep_until` each wait for one thing. A program
-that has to wait for several uses a ring: it writes down everything that it is interested in, and one
-call sleeps until something has happened. A time limit is just one more entry in the ring.
+`channel_read`, `event_wait`, `process_wait` and `sleep_until` each wait for one thing, and all of them can have a
+deadline. A program that has to wait for several uses a ring: it writes down everything that it is interested in,
+and one call sleeps until something has happened.
+
+A program that wants to end its threads in good order cancels their waits with `thread_cancel`. The thread gets
+`ERR_CANCELED`, now or as soon as it wants to sleep, and can then clean up. [RFC 0026](rfc/0026-waits-that-end.md) has the
+details.
 
 Time is counted in nanoseconds from about the start of the machine. A deadline is a point in time
 and not a duration, so that something that repeats does not drift. RFC

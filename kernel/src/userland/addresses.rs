@@ -76,7 +76,7 @@ fn wait(thread: &ThreadObject, frame: &TrapFrame, args: [usize; 6]) -> Result<bo
     let [address, expected, deadline, slack, owner, _] = args;
     let process = &*thread.process;
     let key = Key::new(process, address)?;
-    let alarm = (deadline as u64 != NO_DEADLINE).then(|| Alarm::new(deadline as u64, slack as u64));
+    let limit = limit(deadline, slack);
     {
         // Whoever changes the value does so before it looks into the list. So this thread
         // either sees the change or is found.
@@ -85,26 +85,17 @@ fn wait(thread: &ThreadObject, frame: &TrapFrame, args: [usize; 6]) -> Result<bo
         if value != expected as u32 {
             return Ok(false);
         }
-        if alarm.as_ref().is_some_and(Alarm::reached) {
-            return Err(ERR_TIMED_OUT);
-        }
         let pending = PendingOp::Address {
             key,
-            alarm: alarm.map(|alarm| alarm.id),
             owner: owner as u32,
         };
-        thread.block(frame, pending, None);
+        thread.block(frame, pending, None, limit)?;
         waiting.push(Waiting {
             key,
             thread: thread.key(),
         });
     }
-    if let Some(alarm) = alarm {
-        alarms::set(alarm, process.key());
-        if process.is_ending() {
-            alarms::cancel(alarm.id);
-        }
-    }
+    thread.keep_limit(limit);
     if owner != 0 {
         lending::settle(process);
     }
@@ -146,12 +137,7 @@ pub fn wake(process: &ProcessObject, args: [usize; 6]) -> Result<i64, i64> {
             cpus.push(None);
             continue;
         }
-        let alarm = state.pending.and_then(|pending| pending.alarm());
         cpus.push(Some(make_runnable(&mut state, 0)));
-        drop(state);
-        if let Some(alarm) = alarm {
-            alarms::cancel(alarm);
-        }
     }
     // Before they can run, because a thread that is not lent a priority any more has to give way
     // to them.

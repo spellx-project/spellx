@@ -898,6 +898,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: sealed memory code={sealing_code} pass={sealing}\n"
     ));
+    let (waiting_code, waiting) = userland::run_waiting_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: waits that end code={waiting_code} pass={waiting}\n"
+    ));
     let (random_code, random) = userland::run_random_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: random numbers code={random_code} pass={random}\n"
@@ -1096,6 +1100,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && watching
         && calling
         && sealing
+        && waiting
         && limited
         && tables
         && shared

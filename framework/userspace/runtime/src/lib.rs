@@ -132,6 +132,17 @@ pub fn channel_read(
     buffer: &mut [u8],
     handles_out: &mut [u64],
 ) -> Result<(usize, usize), i64> {
+    channel_read_until(channel, buffer, handles_out, abi::NO_DEADLINE)
+}
+
+/// Fails with `ERR_TIMED_OUT` if no message has come before the deadline. With 0, it does not
+/// wait.
+pub fn channel_read_until(
+    channel: u64,
+    buffer: &mut [u8],
+    handles_out: &mut [u64],
+    deadline: u64,
+) -> Result<(usize, usize), i64> {
     let (first, second) = syscall_raw(
         abi::SYSCALL_CHANNEL_READ,
         channel,
@@ -139,10 +150,9 @@ pub fn channel_read(
         buffer.len() as u64,
         handles_out.as_mut_ptr() as u64,
         handles_out.len() as u64,
-        0,
+        deadline,
     );
-    let bytes = result(first)? as usize;
-    Ok((bytes, second as usize))
+    Ok((result(first)? as usize, second as usize))
 }
 
 pub fn handle_duplicate(handle: u64, rights: u32) -> Result<u64, i64> {
@@ -200,6 +210,20 @@ pub fn channel_call(
     answer: &mut [u8],
     answer_handles: &mut [u64],
 ) -> Result<(usize, usize), CallFailed> {
+    let deadline = abi::NO_DEADLINE;
+    channel_call_until(channel, message, handles, answer, answer_handles, deadline)
+}
+
+/// Fails with `ERR_TIMED_OUT` if there is no answer at the deadline. It can still come, so read it
+/// before the next question.
+pub fn channel_call_until(
+    channel: u64,
+    message: &[u8],
+    handles: &[u64],
+    answer: &mut [u8],
+    answer_handles: &mut [u64],
+    deadline: u64,
+) -> Result<(usize, usize), CallFailed> {
     let call = abi::ChannelCall {
         bytes: message.as_ptr() as u64,
         length: message.len() as u64,
@@ -212,7 +236,7 @@ pub fn channel_call(
     }
     .to_bytes();
     let number = abi::SYSCALL_CHANNEL_CALL;
-    let (first, second) = syscall_raw(number, channel, call.as_ptr() as u64, 0, 0, 0, 0);
+    let (first, second) = syscall_raw(number, channel, call.as_ptr() as u64, deadline, 0, 0, 0);
     match result(first) {
         Ok(length) => Ok((length as usize, second as usize)),
         Err(error) => Err(CallFailed {
@@ -315,7 +339,18 @@ pub fn initramfs_open(handle: u64, path: &[u8]) -> Result<u64, i64> {
 }
 
 pub fn ring_enter(handle: u64, min_complete: u64) -> Result<u64, i64> {
-    let (first, _) = syscall_raw(abi::SYSCALL_RING_ENTER, handle, min_complete, 0, 0, 0, 0);
+    ring_enter_until(handle, min_complete, abi::NO_DEADLINE, 0)
+}
+
+/// Fails with `ERR_TIMED_OUT` if there are fewer results at the deadline.
+pub fn ring_enter_until(
+    handle: u64,
+    min_complete: u64,
+    deadline: u64,
+    slack: u64,
+) -> Result<u64, i64> {
+    let number = abi::SYSCALL_RING_ENTER;
+    let (first, _) = syscall_raw(number, handle, min_complete, deadline, slack, 0, 0);
     result(first)
 }
 
@@ -325,7 +360,12 @@ pub fn event_create() -> Result<u64, i64> {
 }
 
 pub fn event_wait(handle: u64) -> Result<(), i64> {
-    let (first, _) = syscall_raw(abi::SYSCALL_EVENT_WAIT, handle, 0, 0, 0, 0, 0);
+    event_wait_until(handle, abi::NO_DEADLINE, 0)
+}
+
+/// Fails with `ERR_TIMED_OUT` if no signal has come before the deadline.
+pub fn event_wait_until(handle: u64, deadline: u64, slack: u64) -> Result<(), i64> {
+    let (first, _) = syscall_raw(abi::SYSCALL_EVENT_WAIT, handle, deadline, slack, 0, 0, 0);
     result(first).map(|_| ())
 }
 
@@ -381,7 +421,12 @@ pub fn kill(target: u64) -> Result<(), i64> {
 }
 
 pub fn process_wait(handle: u64) -> Result<i64, i64> {
-    let (first, _) = syscall_raw(abi::SYSCALL_PROCESS_WAIT, handle, 0, 0, 0, 0, 0);
+    process_wait_until(handle, abi::NO_DEADLINE, 0)
+}
+
+/// Fails with `ERR_TIMED_OUT` if the process or thread still runs at the deadline.
+pub fn process_wait_until(handle: u64, deadline: u64, slack: u64) -> Result<i64, i64> {
+    let (first, _) = syscall_raw(abi::SYSCALL_PROCESS_WAIT, handle, deadline, slack, 0, 0, 0);
     Ok(result(first)? as i64)
 }
 
@@ -654,6 +699,12 @@ impl Thread {
 
     pub fn handle(&self) -> u64 {
         self.handle
+    }
+
+    /// Ends its wait with `ERR_CANCELED`, or the next one if it does not wait now. This does not
+    /// affect `address_wait` and locks.
+    pub fn cancel(&self) -> Result<(), i64> {
+        result(syscall_raw(abi::SYSCALL_THREAD_CANCEL, self.handle, 0, 0, 0, 0, 0).0).map(|_| ())
     }
 
     /// Waits until the thread has ended and returns its exit code.
@@ -1035,6 +1086,11 @@ impl Ring {
 
     pub fn enter(&mut self, min_complete: u64) -> Result<u64, i64> {
         ring_enter(self.handle, min_complete)
+    }
+
+    /// Fails with `ERR_TIMED_OUT` if there are fewer results at the deadline.
+    pub fn enter_until(&mut self, min_complete: u64, deadline: u64) -> Result<u64, i64> {
+        ring_enter_until(self.handle, min_complete, deadline, 0)
     }
 
     pub fn pop_completion(&mut self) -> Option<abi::Completion> {

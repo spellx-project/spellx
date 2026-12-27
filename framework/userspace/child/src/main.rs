@@ -8,6 +8,7 @@
 mod calls;
 mod seals;
 mod threads;
+mod waits;
 mod watch;
 
 use runtime::abi;
@@ -62,6 +63,7 @@ fn main(arg: u64) -> ! {
         watch::ALL..=watch::LAST => watch::run(arg),
         calls::ALL..=calls::LAST => calls::run(arg),
         seals::ALL..=seals::LAST => seals::run(arg),
+        waits::ALL => waits::run(),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -1753,7 +1755,7 @@ fn call_at_random(
     for _ in 0..rounds {
         // The calls that end or start something are left out, and so are those that wait: read
         // and the two waits.
-        let number = match random.below(40) {
+        let number = match random.below(41) {
             0 | 3 | 11 | 14 => 1,
             value if value <= abi::SYSCALL_RANDOM_FILL => value,
             29 => abi::SYSCALL_ADDRESS_WAKE,
@@ -1763,6 +1765,7 @@ fn call_at_random(
             value @ 33..=37 => value - 33 + abi::SYSCALL_PROCESS_WATCH,
             38 => abi::SYSCALL_MEMORY_SEAL,
             39 => abi::SYSCALL_MEMORY_INFO,
+            40 => abi::SYSCALL_THREAD_CANCEL,
             _ => random.next(),
         };
         let mut args = [0u64; 6];
@@ -3065,6 +3068,8 @@ fn use_everything(failures: &mut i64) -> Result<bool, i64> {
     for _ in 0..70 {
         twice(failures, || runtime::handle_duplicate(handles[0], abi::RIGHT_WAIT))?;
     }
+    let soon = runtime::clock_read() + 100_000;
+    ok &= runtime::channel_read_until(second, &mut bytes, &mut [], soon) == Err(abi::ERR_TIMED_OUT);
     let (lent, _loan) = twice(failures, || runtime::handle_lend(second, CHANNEL_RIGHTS))?;
     twice(failures, || runtime::channel_write(lent, b"message", &[]))?;
     let memory = twice(failures, || runtime::memory_create(3 * 4096))?;

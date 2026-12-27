@@ -4620,17 +4620,7 @@ fn push_input_message(endpoint_key: ObjectKey, bytes: Vec<u8>) -> bool {
     pushed
 }
 
-fn log_input_key(key: &InputKey) {
-    let state = if key.pressed { "pressed" } else { "released" };
-    let text = format!(
-        "input: key code={} state={state} timestamp={}\n",
-        key.code, key.timestamp
-    );
-    framework::console::write(text.as_bytes());
-}
-
 pub fn inject_key_event(key: &InputKey) -> bool {
-    log_input_key(key);
     let Some(endpoint) = *INPUT_ENDPOINT.lock() else {
         return false;
     };

@@ -6007,7 +6007,7 @@ pub fn run_failure_scenario(child_image: &'static [u8], root: Root) -> FailureRe
             return report;
         }
     }
-    let before = memory();
+    let mut before = memory();
     for after in 0..MOST {
         let result = run(Some(after));
         let failed = framework::faults::disarm();
@@ -6019,7 +6019,13 @@ pub fn run_failure_scenario(child_image: &'static [u8], root: Root) -> FailureRe
             Some(Ok(Some(1)) | Err(ERR_NO_MEMORY)) => failed,
             _ => false,
         };
-        if !good || !settle(&|| memory() == before) {
+        // Another CPU may only now have freed what was left from an earlier test. A leak makes it
+        // less memory, never more.
+        let kept = || {
+            let now = memory();
+            now.0 <= before.0 && now.1 >= before.1
+        };
+        if !good || !settle(&kept) {
             crate::print_args(format_args!(
                 "selftest: failure {after} ended with {result:?}, memory {before:?} {:?}\n",
                 memory()
@@ -6030,6 +6036,7 @@ pub fn run_failure_scenario(child_image: &'static [u8], root: Root) -> FailureRe
             report.pass = true;
             return report;
         }
+        before = memory();
         report.failures += 1;
     }
     report

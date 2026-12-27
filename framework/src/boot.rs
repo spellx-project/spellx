@@ -837,6 +837,122 @@ mod tests {
         bytes
     }
 
+    /// Has a part for every reader of the devicetree.
+    fn full_dtb() -> Vec<u8> {
+        let mut builder = DtbBuilder::new();
+        builder.begin_node("");
+        builder.prop("#address-cells", &cells(&[2]));
+        builder.prop("#size-cells", &cells(&[2]));
+        builder.prop("interrupt-parent", &cells(&[1]));
+
+        builder.begin_node("chosen");
+        builder.prop("bootargs", &cstr("console=ttyS0"));
+        builder.prop("stdout-path", &cstr("screen:115200"));
+        builder.prop("linux,initrd-start", &cells(&[0x8400_0000]));
+        builder.prop("linux,initrd-end", &cells(&[0x8500_0000]));
+        builder.end_node();
+        builder.begin_node("aliases");
+        builder.prop("screen", &cstr("/framebuffer@90000000"));
+        builder.end_node();
+        builder.begin_node("framebuffer@90000000");
+        builder.prop("compatible", &cstr("simple-framebuffer"));
+        builder.prop("reg", &cells(&[0, 0x9000_0000, 0, 0x10_0000]));
+        builder.prop("width", &cells(&[64]));
+        builder.prop("height", &cells(&[64]));
+        builder.prop("stride", &cells(&[256]));
+        builder.prop("format", &cstr("a8r8g8b8"));
+        builder.end_node();
+
+        builder.begin_node("memory@80000000");
+        builder.prop("device_type", &cstr("memory"));
+        builder.prop("reg", &cells(&[0, 0x8000_0000, 0, 0x1000_0000]));
+        builder.end_node();
+        builder.begin_node("reserved-memory");
+        builder.prop("#address-cells", &cells(&[2]));
+        builder.prop("#size-cells", &cells(&[2]));
+        builder.begin_node("ramoops@8f000000");
+        builder.prop("compatible", &cstr("ramoops"));
+        builder.prop("reg", &cells(&[0, 0x8f00_0000, 0, 0x10_0000]));
+        builder.prop("record-size", &cells(&[0x4_0000]));
+        builder.prop("console-size", &cells(&[0x4_0000]));
+        builder.end_node();
+        builder.end_node();
+
+        builder.begin_node("psci");
+        builder.prop("compatible", &cstr("arm,psci-1.0"));
+        builder.prop("method", &cstr("hvc"));
+        builder.end_node();
+        builder.begin_node("interrupt-controller@8000000");
+        builder.prop("phandle", &cells(&[1]));
+        builder.prop("#interrupt-cells", &cells(&[3]));
+        builder.end_node();
+        builder.begin_node("soc");
+        builder.prop("#address-cells", &cells(&[1]));
+        builder.prop("#size-cells", &cells(&[1]));
+        builder.begin_node("serial@9000000");
+        builder.prop("compatible", &cstr("arm,pl011"));
+        builder.prop("reg", &cells(&[0x900_0000, 0x1000]));
+        builder.prop("interrupts", &cells(&[0, 1, 4]));
+        builder.end_node();
+        builder.end_node();
+
+        builder.end_node();
+        builder.end();
+        builder.finish()
+    }
+
+    /// Calls everything that reads the tree on this computer too.
+    fn read_everything(dtb: &'static [u8]) -> usize {
+        let Ok(fdt) = crate::fdt::Fdt::parse(dtb) else {
+            return 0;
+        };
+        // The tree was checked, so a walk must reach its end.
+        let count = fdt.nodes().count();
+        assert!((1..=dtb.len() / 4).contains(&count));
+        for node in fdt.nodes() {
+            assert!(node.depth() < crate::fdt::MAX_DEPTH);
+            assert!(node.parent_index().is_none_or(|index| index < node.index()));
+            assert!(node.regions().count() <= dtb.len());
+            assert!(node.compatibles().count() <= dtb.len());
+            let _ = (node.irq(), node.phandle());
+            assert!(fdt.subtree(node).count() <= count);
+        }
+
+        let context = crate::boot::BootContext::from_dtb_slice(crate::DtbSource::Embedded, dtb);
+        for region in context.memory_map.regions() {
+            assert!(region.len > 0 && region.base.checked_add(region.len).is_some());
+        }
+        if let Some(initramfs) = context.initramfs {
+            assert!(context.memory_map.regions().iter().any(|region| {
+                initramfs.base >= region.base
+                    && initramfs.base + initramfs.len <= region.base + region.len
+            }));
+        }
+        let screen = crate::framebuffer::FramebufferInfo::from_dtb(dtb);
+        if let Ok(screen) = screen {
+            assert!(screen.stride as usize * screen.height as usize <= screen.len);
+        }
+        let conduit = crate::psci::parse_conduit(dtb);
+        1 + usize::from(context.initramfs.is_some())
+            + usize::from(context.ramoops.is_some())
+            + usize::from(screen.is_ok())
+            + usize::from(conduit.is_ok())
+    }
+
+    #[test]
+    fn a_damaged_devicetree_is_refused_or_read_safely() {
+        let dtb = full_dtb();
+        assert_eq!(read_everything(leaked(dtb.clone())), 5);
+        let mut random = crate::testing::Random::new(2);
+        let mut accepted = 0;
+        for _ in 0..20_000 {
+            let mut damaged = dtb.clone();
+            random.damage(&mut damaged);
+            accepted += usize::from(read_everything(leaked(damaged)) > 0);
+        }
+        assert!(accepted > 1000);
+    }
+
     #[test]
     fn boot_context_parses_memory_command_line_and_source() {
         let dtb = leaked(test_dtb());

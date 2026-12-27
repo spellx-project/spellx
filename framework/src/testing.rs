@@ -13,6 +13,71 @@ use crate::mmio::MmioRegion;
 use crate::spin::SpinLock;
 use crate::MemoryRegion;
 
+/// Numbers that look random and are the same in every run, so that a failure repeats.
+pub struct Random(u64);
+
+impl Random {
+    pub fn new(seed: u64) -> Self {
+        // The generator would stay at zero for ever.
+        Self(seed | 1)
+    }
+
+    pub fn number(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A number from 0 to `limit` - 1, or 0.
+    pub fn below(&mut self, limit: usize) -> usize {
+        usize::try_from(self.number() % limit.max(1) as u64).unwrap_or(0)
+    }
+
+    /// Changes a few bytes and fields, moves parts of the input around and sometimes
+    /// cuts it off. Fields often get values that lie on a border.
+    pub fn damage(&mut self, bytes: &mut Vec<u8>) {
+        for _ in 0..=self.below(4) {
+            let at = self.below(bytes.len());
+            match self.below(8) {
+                0..=2 => {
+                    let value = self.number().to_le_bytes()[0];
+                    if let Some(byte) = bytes.get_mut(at) {
+                        *byte = value;
+                    }
+                }
+                3..=5 => {
+                    let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                    let near = u32::try_from(self.below(9)).unwrap_or(0);
+                    let value = match self.below(4) {
+                        0 => near,
+                        1 => u32::MAX - near,
+                        2 => length.saturating_add(4).saturating_sub(near),
+                        _ => 0x8000_0000 - near,
+                    };
+                    let at = at & !3;
+                    if let Some(field) = bytes.get_mut(at..at + 4) {
+                        field.copy_from_slice(&value.to_be_bytes());
+                    }
+                }
+                6 => {
+                    let from = self.below(bytes.len());
+                    let count = 1 + self.below(32);
+                    let end = (from + count).min(bytes.len());
+                    if at + (end - from) <= bytes.len() {
+                        bytes.copy_within(from..end, at);
+                    }
+                }
+                _ => {
+                    if self.below(4) == 0 {
+                        bytes.truncate(at);
+                    }
+                }
+            }
+        }
+    }
+}
+
 type WriteHook = Box<dyn FnMut(usize, u32) + Send>;
 
 /// The registers behind a fake region.

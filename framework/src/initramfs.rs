@@ -314,6 +314,27 @@ mod tests {
     }
 
     #[test]
+    fn random_damage_never_leads_outside_the_archive() {
+        let bytes = archive();
+        let mut random = crate::testing::Random::new(1);
+        let mut accepted = 0;
+        for _ in 0..50_000 {
+            let mut damaged = bytes.clone();
+            random.damage(&mut damaged);
+            if let Ok(parsed) = parse(&damaged) {
+                accepted += 1;
+                assert!(parsed.archive_len() <= damaged.len());
+                for entry in parsed.entries() {
+                    assert!(damaged.as_ptr_range().contains(&entry.name.as_ptr()));
+                    assert!(entry.data.len() < damaged.len());
+                    assert!(parsed.lookup(entry.name).is_some());
+                }
+            }
+        }
+        assert!(accepted > 0);
+    }
+
+    #[test]
     fn truncated_inputs_never_panic() {
         let bytes = archive();
         for length in 0..bytes.len() {

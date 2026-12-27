@@ -34,6 +34,11 @@ calls](system-calls.md) and [Rings](rings.md) must be those of the code, and not
 there. Links and the names of files must lead somewhere, and the code in [Writing a
 program](writing-a-program.md) must exist.
 
+The readers of foreign data get many inputs with random damage: devicetrees, cpio archives,
+partition tables, compressed data and file system images. They may refuse an input, but must not panic or
+hand out anything that lies outside of it. The numbers are the same in every run, so a failure repeats. The
+selftest does the same with ELF files, because their reader needs the memory of the kernel.
+
 Without `mkfs.erofs`, the tests of the file system pass without checking anything.
 
 ## In QEMU

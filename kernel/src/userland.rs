@@ -6079,8 +6079,8 @@ pub fn protection_checks() -> (u32, u32) {
     ((missing | active).count_ones(), missing.count_ones())
 }
 
-/// Loads a program whose headers were damaged one byte at a time. Every load has
-/// to fail or succeed cleanly and give its memory back.
+/// Loads a program whose headers were damaged, first one byte at a time and then several
+/// fields at random. Every load has to fail or succeed cleanly and give its memory back.
 ///
 /// Another CPU can still be freeing what an earlier test used, which changes the amount
 /// of free memory once. A leak changes it in every attempt.
@@ -6105,6 +6105,55 @@ fn load_damaged_programs(image: &'static [u8]) -> bool {
             if let Some(byte) = damaged.get_mut(index) {
                 *byte = original;
             }
+        }
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..3000 {
+        let Some(headers) = image.get(..HEADERS) else {
+            return false;
+        };
+        for _ in 0..=random() % 3 {
+            // Whole fields, with numbers near the limits and near the size of the file.
+            let unit = if random() % 2 == 0 {
+                1
+            } else {
+                PAGE_SIZE as u64
+            };
+            let near = random() % 9 * unit;
+            let value = match random() % 5 {
+                0 => near,
+                1 => u64::MAX - near,
+                2 => (image.len() as u64).saturating_sub(near),
+                3 => framework::user_abi::USER_STACK_TOP as u64 - near,
+                _ => random(),
+            };
+            let size = 1usize << (random() % 4);
+            let at = (random() % HEADERS as u64) as usize & !(size - 1);
+            for (byte, new) in damaged
+                .iter_mut()
+                .skip(at)
+                .zip(value.to_le_bytes())
+                .take(size)
+            {
+                *byte = new;
+            }
+        }
+        // A budget as a group has it, so that a large number does not take all memory.
+        let mut left = 4 << 20;
+        let loaded = elf::load_image(&damaged, |bytes| {
+            left = usize::saturating_sub(left, bytes);
+            left > 0
+        });
+        rejected += usize::from(loaded.is_err());
+        drop(loaded);
+        if let Some(start) = damaged.get_mut(..HEADERS) {
+            start.copy_from_slice(headers);
         }
     }
     let short_rejected = [0, 15, 63, 64, 100, HEADERS].iter().all(|len| {

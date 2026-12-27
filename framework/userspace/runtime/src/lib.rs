@@ -288,6 +288,23 @@ pub fn clock_read() -> u64 {
     syscall_raw(abi::SYSCALL_CLOCK_READ, 0, 0, 0, 0, 0, 0).0 as u64
 }
 
+/// Fills the buffer with random bytes that nobody can predict.
+pub fn random_fill(buffer: &mut [u8]) -> Result<(), i64> {
+    for chunk in buffer.chunks_mut(abi::MAX_RANDOM_BYTES) {
+        let (first, _) = syscall_raw(
+            abi::SYSCALL_RANDOM_FILL,
+            chunk.as_mut_ptr() as u64,
+            chunk.len() as u64,
+            0,
+            0,
+            0,
+            0,
+        );
+        result(first)?;
+    }
+    Ok(())
+}
+
 /// Waits until the clock has reached `deadline`, and up to `slack` nanoseconds longer if
 /// that saves the CPU a wakeup.
 pub fn sleep_until(deadline: u64, slack: u64) -> Result<(), i64> {

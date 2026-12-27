@@ -63,7 +63,7 @@ These variables change a run:
 | `QEMU_TIMEOUT` | seconds until a run counts as stuck |
 | `SELFTEST_LIGHT_LOAD=1` | keeps only one CPU busy during the timer test. Use it on a busy computer, as CI does |
 | `SELFTEST_PROFILE=release` | an optimised kernel |
-| `SELFTEST_CPU=cortex-a76` | another CPU of QEMU |
+| `SELFTEST_CPU=cortex-a76` | another CPU of QEMU. `max` has every feature, also the random instruction |
 | `SELFTEST_GIC=2` | the interrupt controller of the Galaxy A30s in place of a GICv3 |
 | `SELFTEST_MEMORY=6G` | more memory than the usual 256 MiB |
 
@@ -149,6 +149,7 @@ phone.
 | `disk_read_us` | reading 4 KiB from a disk, the median |
 | `disk_mb_per_s` | reading a partition in requests of 1 MiB |
 | `sha256_mb_per_s` | hashing blocks of 4 KiB. `in_hardware` says whether the CPU has instructions for it |
+| `random_ns` | making 32 random bytes, without the system call |
 | `file_mb_per_s` | reading a file: from an image without compression, from one with it, and from that one with a hash tree |
 
 `wake_ns`, `wake_busy_ns` and `timer_late_ns` show the median and the worst of 101 samples.

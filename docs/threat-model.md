@@ -31,6 +31,7 @@ handles that it was given, and other programs may help it.
 | keep something that was only lent | The [loan](programs.md#lending) ends for all copies, and memory disappears from the program |
 | run code that it has written or received | No page is writable and executable, and mapped memory is never executable. New code comes only from an object with the right EXECUTE |
 | change the kernel after finding a mistake in it | Code, constants and most page tables of the kernel are [read-only](ARCHITECTURE.md#protection), and all other memory is not executable |
+| guess a key of another program | [Random numbers](ARCHITECTURE.md#random-numbers) come from several sources of noise, and the kernel forgets the key after every request |
 | take all memory | Groups have limits, objects of the kernel count too, and the last 4 MiB are for the kernel alone |
 | take all CPU time | The scheduler takes the CPU away after a time slice, and groups have shares |
 | go on after it was ended | `kill` for a group ends every program in it, also those that they have started |
@@ -56,8 +57,7 @@ Know these gaps before you rely on it:
 
 - **Secure start:** neither the kernel nor the initramfs is checked. Whoever can write the boot partition
   has everything.
-- **Random addresses:** the kernel and all programs lie at the same addresses each time. The kernel has
-  no source of random numbers for programs.
+- **Random addresses:** the kernel and all programs lie at the same addresses each time.
 - **Speculation:** nothing defends against attacks like Spectre. The Cortex-A73 of the Galaxy A30s
   is one of the CPUs that they work on.
 - **Hidden channels:** programs can learn something about each other from the caches of the CPUs and of

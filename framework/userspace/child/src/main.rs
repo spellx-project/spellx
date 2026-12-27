@@ -51,6 +51,8 @@ fn main(arg: u64) -> ! {
         65 => run_with_failures(),
         66 => run_lender(),
         BORROW_CHANNEL..=BORROW_AND_LEND => run_borrower(arg),
+        72 => run_random_user(),
+        RANDOM_SENDER => run_random_sender(),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -3094,6 +3096,90 @@ fn run_borrower(kind: u64) -> ! {
 
 const EVENT_RIGHTS: u32 =
     abi::RIGHT_WAIT | abi::RIGHT_SIGNAL | abi::RIGHT_DUPLICATE | abi::RIGHT_TRANSFER;
+
+/// Asks for random numbers and sends them to its parent.
+const RANDOM_SENDER: u64 = 73;
+const RANDOM_SENDERS: usize = 8;
+
+fn run_random_user() -> ! {
+    let result = check_random_numbers().unwrap_or(100);
+    runtime::exit(result)
+}
+
+/// Returns the number of the first check that has failed, or 0.
+fn check_random_numbers() -> Result<i64, i64> {
+    let fill = |pointer: u64, length: u64| {
+        let (first, _) =
+            runtime::syscall_raw(abi::SYSCALL_RANDOM_FILL, pointer, length, 0, 0, 0, 0);
+        first
+    };
+    let mut bytes = [0u8; abi::MAX_RANDOM_BYTES];
+    let pointer = bytes.as_mut_ptr() as u64;
+    let too_much = abi::MAX_RANDOM_BYTES as u64 + 1;
+    if fill(pointer, too_much) != abi::ERR_INVALID_ARGUMENT
+        || fill(pointer, u64::MAX) != abi::ERR_INVALID_ARGUMENT
+    {
+        return Ok(1);
+    }
+    let code = check_random_numbers as *const () as u64;
+    for wrong in [0, 0xffff_8000_0000_0000, u64::MAX - 7, code] {
+        if fill(wrong, 8) != abi::ERR_BAD_POINTER {
+            return Ok(2);
+        }
+    }
+    if fill(pointer, 0) != 0 || bytes.iter().any(|byte| *byte != 0) {
+        return Ok(3);
+    }
+    // Only what was asked for changes.
+    runtime::random_fill(&mut bytes[..100])?;
+    if bytes[..100].iter().all(|byte| *byte == 0) || bytes[100..].iter().any(|byte| *byte != 0) {
+        return Ok(4);
+    }
+
+    // Every bit is set half of the time. The standard deviation is 91 here, and chance alone never
+    // leads to seven times that.
+    let mut ones = [0u32; 8];
+    for _ in 0..128 {
+        runtime::random_fill(&mut bytes)?;
+        for (bit, ones) in ones.iter_mut().enumerate() {
+            *ones += bytes.iter().map(|byte| u32::from(byte >> bit) & 1).sum::<u32>();
+        }
+    }
+    let half = 128 * 256 / 2;
+    if ones.iter().any(|ones| ones.abs_diff(half) > 7 * 91) {
+        return Ok(5);
+    }
+
+    let (receiver, sender) = runtime::channel_create()?;
+    for _ in 0..RANDOM_SENDERS {
+        let image = runtime::handle_duplicate(abi::initial_handle(0), abi::RIGHT_EXECUTE)?;
+        let lent = runtime::handle_duplicate(sender, abi::RIGHT_WRITE | abi::RIGHT_TRANSFER)?;
+        let process = runtime::spawn(image, &[lent], RANDOM_SENDER)?;
+        runtime::handle_close(process)?;
+    }
+    runtime::handle_close(sender)?;
+    let mut messages = [[0u8; 64]; RANDOM_SENDERS];
+    for at in 0..RANDOM_SENDERS {
+        let (before, rest) = messages.split_at_mut(at);
+        let message = &mut rest[0];
+        if runtime::channel_read(receiver, message, &mut [])?.0 != message.len() {
+            return Ok(6);
+        }
+        let known = |part: &[u8; 16]| before.iter().any(|old| old.as_chunks().0.contains(part));
+        if message.as_chunks().0.iter().any(known) {
+            return Ok(7);
+        }
+    }
+    runtime::handle_close(receiver)?;
+    Ok(0)
+}
+
+fn run_random_sender() -> ! {
+    let mut numbers = [0; 64];
+    let sent = runtime::random_fill(&mut numbers)
+        .and_then(|()| runtime::channel_write(abi::initial_handle(0), &numbers, &[]));
+    runtime::exit(if sent.is_ok() { 0 } else { 1 })
+}
 
 fn run_lender() -> ! {
     let mut failed = 0;

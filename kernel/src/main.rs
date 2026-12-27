@@ -14,23 +14,11 @@ mod ipc;
 use alloc::boxed::Box;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(
-    feature = "selftest",
-    feature = "a30s-probe",
-    feature = "auto-reboot",
-    feature = "console-shell"
-))]
 use core::time::Duration;
 
 use framework::arch;
 use framework::executor;
 use framework::framebuffer::{Framebuffer, FramebufferInfo, TextConsole};
-#[cfg(any(
-    feature = "selftest",
-    feature = "a30s-probe",
-    feature = "auto-reboot",
-    feature = "console-shell"
-))]
 use framework::timer::Timer;
 use serial::Serial;
 
@@ -298,6 +286,24 @@ fn auto_reboot(prefix: &str) -> ! {
         print_args(format_args!("{prefix}: PSCI reset returned: {error}\n"));
     }
     arch::halt()
+}
+
+/// Waits until there is enough noise for random numbers, so that no program has to. Returns whether
+/// the kernel refused to give any before that.
+#[cfg_attr(any(feature = "selftest-wx", feature = "a30s-probe"), allow(dead_code))]
+fn collect_noise() -> bool {
+    const LIMIT: Duration = Duration::from_secs(2);
+    let start = Timer::now();
+    let ready_at_once = framework::random::is_ready();
+    let refused = framework::random::fill(&mut [0; 8]).is_err();
+    let ready = executor::block_on(framework::random::collect(LIMIT));
+    let elapsed = Timer::now().saturating_sub(start);
+    print_args(format_args!(
+        "random: ready={ready} bits={} after_ms={}\n",
+        framework::random::collected(),
+        elapsed.as_millis()
+    ));
+    ready && refused != ready_at_once
 }
 
 #[cfg(all(
@@ -835,6 +841,10 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
     print_args(format_args!(
         "selftest: lent handles code={lending_code} pass={lending}\n"
     ));
+    let (random_code, random) = userland::run_random_scenario(user_images::CHILD_IMAGE);
+    print_args(format_args!(
+        "selftest: random numbers code={random_code} pass={random}\n"
+    ));
     let (limits_code, limited) = userland::run_limits_scenario(user_images::CHILD_IMAGE);
     print_args(format_args!(
         "selftest: limits for groups code={limits_code} pass={limited}\n"
@@ -1018,6 +1028,7 @@ async fn run_selftest(has_serial: bool, timer_ready: bool) -> bool {
         && killed
         && nested
         && lending
+        && random
         && limited
         && tables
         && shared
@@ -1242,6 +1253,7 @@ fn kmain(context: framework::BootContext) -> ! {
             framework::mm::frame::set_reclaim_hook(storage::cache::release);
             framework::smp::set_secondary_hook(userland::secondary_loop);
             userland::start_tasks();
+            framework::random::start(context.devicetree());
             // The last moment for it: the next CPUs come with TLBs of their own.
             if !framework::mm::seal() {
                 print_args(format_args!("memory: some constants stay writable\n"));
@@ -1267,6 +1279,9 @@ fn kmain(context: framework::BootContext) -> ! {
             }
 
             disks::start(core::mem::take(&mut board.disks));
+            let noise_ok = collect_noise();
+            #[cfg(not(feature = "selftest"))]
+            let _ = noise_ok;
 
             #[cfg(feature = "selftest")]
             {
@@ -1367,6 +1382,8 @@ fn kmain(context: framework::BootContext) -> ! {
                     "selftest: boot initramfs pass={boot_initramfs_ok}\n"
                 ));
                 let mut passed = executor::block_on(run_selftest(has_serial, timer_ready));
+                print_args(format_args!("selftest: random start pass={noise_ok}\n"));
+                passed &= noise_ok;
                 match disks::selftest(framework::boot::initramfs_bytes(&context)) {
                     Some(report) => {
                         print_args(format_args!(
@@ -1387,6 +1404,7 @@ fn kmain(context: framework::BootContext) -> ! {
                             disks::hash_speed(),
                             framework::sha256::in_hardware()
                         ));
+                        print_args(format_args!("latency: random_ns={}\n", disks::random_ns()));
                         let cache =
                             disks::selftest_cache(framework::boot::initramfs_bytes(&context));
                         let [first, again] = cache.speeds;

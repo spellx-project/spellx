@@ -174,6 +174,16 @@ The clock is the same for all programs and never goes back. It does not know the
 `sleep_until` never ends early, and a deadline in the past ends it at once. `slack` allows the kernel
 to be late by this many nanoseconds, so that deadlines close together share one interrupt.
 
+## Random numbers
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 28 | `random_fill` (`buffer`, `length`) | | 0 |
+
+It fills up to 256 bytes that nobody can predict, good enough for keys. The kernel waits before it starts
+the first program until it has collected enough noise, but not longer than two seconds. If that was not
+enough, the call fails with `ERR_NOT_READY` until it is.
+
 ## Disks
 
 | No. | Call | Needs | Result |
@@ -230,6 +240,7 @@ fails with `ERR_INVALID_ARGUMENT` if the memory object is too small or does not 
 | -12 | `ERR_DEVICE` | the disk has failed, or something on it is damaged |
 | -13 | `ERR_NOT_DIRECTORY` | a name in the middle of a path is no directory |
 | -14 | `ERR_REVOKED` | the handle was lent, and the loan is over |
+| -15 | `ERR_NOT_READY` | not enough noise for random numbers yet |
 | 0 | `EXIT_NORMAL` | the program ended by itself |
 | 253 | `EXIT_KILLED` | another program ended it |
 | 254 | `EXIT_FAULT` | it did something that the CPU refused |
@@ -257,6 +268,7 @@ A handle is `(generation << 32) | place`. The first handles of a program have th
 | `MAX_HANDLE_TABLE` | 4096 handles of a program |
 | `MAX_INITIAL_HANDLES` | 8 handles for a new program |
 | `MAX_MESSAGE_BYTES` | 256 bytes in a message |
+| `MAX_RANDOM_BYTES` | 256 random bytes for one call |
 | `MAX_MESSAGE_HANDLES` | 4 handles in a message |
 | `MAX_CHANNEL_QUEUE` | 8 messages that wait at each end of a channel |
 | `MAX_CHANNEL_NESTING` | 64 channels in a message, with those that wait in their queues |

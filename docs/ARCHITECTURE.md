@@ -175,6 +175,17 @@ happens. AArch64 uses the physical timer of EL1, and RISC-V uses `stimecmp` or S
 memory of its own. The deadlines of programs are in a second list, which one urgent task serves with a
 single sleep (RFC 0007).
 
+### Random numbers
+
+The kernel collects noise: the seed of the firmware, the random instruction of the CPU, the times at which
+interrupts arrive, how late short sleeps end, and whatever drivers add. No source is enough alone. The
+noise goes into 32 pools in turn, and at most once in a second a new key is made from some of them. If
+somebody finds out the key, the numbers become secret again after a while.
+
+Every CPU makes numbers with ChaCha20 and a key of its own, and replaces the key before it returns them.
+So nobody who reads the memory of the kernel can find out earlier ones. The line `random:` in the boot log
+says how long it took to collect enough. [RFC 0014](rfc/0014-random-numbers.md) has the reasons.
+
 ## Kernel tasks
 
 The methods of drivers are asynchronous. `executor::block_on` runs such a future on the spot and lets

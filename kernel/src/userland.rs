@@ -1385,6 +1385,16 @@ fn copy_to_process(process: &ProcessObject, pointer: usize, bytes: &[u8]) -> Res
     with_space(process, |space| space.write(pointer, bytes))
 }
 
+fn fill_random(process: &ProcessObject, args: [usize; 6]) -> Result<(), i64> {
+    let [pointer, length, ..] = args;
+    let mut bytes = [0; MAX_RANDOM_BYTES];
+    let bytes = bytes.get_mut(..length).ok_or(ERR_INVALID_ARGUMENT)?;
+    framework::random::fill(bytes).map_err(|_| ERR_NOT_READY)?;
+    let result = copy_to_process(process, pointer, bytes);
+    framework::random::wipe(bytes);
+    result
+}
+
 fn process_can_write(process: &ProcessObject, pointer: usize, length: usize) -> bool {
     with_space(process, |space| space.check(pointer, length, true)).is_ok()
 }
@@ -2894,6 +2904,10 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         SYSCALL_CLOCK_READ => {
             DispatchOutcome::Return(SyscallReturn::ok(alarms::now_ns().cast_signed()))
         }
+        SYSCALL_RANDOM_FILL => DispatchOutcome::Return(match fill_random(&process, args) {
+            Ok(()) => SyscallReturn::ok(0),
+            Err(error) => SyscallReturn::error(error),
+        }),
         SYSCALL_SLEEP_UNTIL => syscall_sleep_until(process_key, &process, frame, args),
         SYSCALL_PARTITION_OPEN => syscall_partition_open(&process, args),
         SYSCALL_KILL => syscall_kill(&process, args),
@@ -5887,6 +5901,12 @@ pub fn run_shares_scenario(child_image: &'static [u8]) -> (i64, bool) {
 #[cfg(feature = "selftest")]
 pub fn run_lending_scenario(child_image: &'static [u8]) -> (i64, bool) {
     run_with_image(child_image, 66)
+}
+
+/// Programs that ask for random numbers at the same time.
+#[cfg(feature = "selftest")]
+pub fn run_random_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 72)
 }
 
 /// A program that has as many handles and waiting operations as it can.

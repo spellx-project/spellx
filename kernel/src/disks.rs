@@ -18,7 +18,7 @@ use crate::{files, print_args, transfers, userland};
 
 #[cfg(feature = "selftest")]
 pub use selftest::{
-    hash_speed, root as selftest_root, run as selftest, run_cache as selftest_cache,
+    hash_speed, random_ns, root as selftest_root, run as selftest, run_cache as selftest_cache,
     run_files as selftest_files,
 };
 
@@ -510,6 +510,16 @@ mod selftest {
         }
         let time = duration(timer_counter().wrapping_sub(start)).as_micros();
         (block.len() * ROUNDS) as u128 / time.max(1)
+    }
+
+    /// How many nanoseconds the kernel needs for 32 random bytes.
+    pub fn random_ns() -> u128 {
+        const ROUNDS: u32 = 1000;
+        let start = timer_counter();
+        for _ in 0..ROUNDS {
+            let _ = framework::random::fill(core::hint::black_box(&mut [0; 32]));
+        }
+        duration(timer_counter().wrapping_sub(start)).as_nanos() / u128::from(ROUNDS)
     }
 
     fn duration(ticks: u64) -> Duration {

@@ -6,14 +6,14 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::{abi, address_wait, address_wake};
+use crate::{address_wait_for, address_wake, thread_number};
 
 const FREE: u32 = 0;
-const TAKEN: u32 = 1;
-/// Taken, and others may be waiting.
-const WANTED: u32 = 2;
+/// Others may be waiting. The other bits are the number of the thread that has the lock.
+const WANTED: u32 = 1 << 31;
 
-/// A lock around some data. It only calls the kernel if a thread has to wait.
+/// A lock around some data. It only calls the kernel if a thread has to wait. That one lends its
+/// priority to the one that has the lock.
 pub struct Mutex<T> {
     state: AtomicU32,
     data: UnsafeCell<T>,
@@ -30,16 +30,32 @@ impl<T> Mutex<T> {
         }
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, T> {
-        let taken = self
-            .state
-            .compare_exchange(FREE, TAKEN, Ordering::Acquire, Ordering::Relaxed);
-        if taken.is_err() {
+    fn replace(&self, state: u32, new: u32) -> Result<u32, u32> {
+        self.state
+            .compare_exchange(state, new, Ordering::Acquire, Ordering::Relaxed)
+    }
+
+    #[cold]
+    fn wait(&self, own: u32, mut state: u32) {
+        loop {
             // From here on, the state says that somebody waits, even if this is the last one.
             // Then the kernel is called once too often.
-            while self.state.swap(WANTED, Ordering::Acquire) != FREE {
-                let _ = address_wait(&self.state, WANTED, abi::NO_DEADLINE, 0);
+            let new = if state == FREE { own } else { state } | WANTED;
+            match self.replace(state, new) {
+                Err(now) => state = now,
+                Ok(FREE) => return,
+                Ok(_) => {
+                    let _ = address_wait_for(&self.state, new, new & !WANTED);
+                    state = self.state.load(Ordering::Relaxed);
+                }
             }
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        let own = thread_number();
+        if let Err(state) = self.replace(FREE, own) {
+            self.wait(own, state);
         }
         MutexGuard { mutex: self }
     }
@@ -67,7 +83,7 @@ impl<T> DerefMut for MutexGuard<'_, T> {
 
 impl<T> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
-        if self.mutex.state.swap(FREE, Ordering::Release) == WANTED {
+        if self.mutex.state.swap(FREE, Ordering::Release) & WANTED != 0 {
             let _ = address_wake(&self.mutex.state, 1);
         }
     }

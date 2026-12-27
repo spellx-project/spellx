@@ -142,6 +142,9 @@ gets little while others compute, but never nothing. This needs no right, becaus
 divides what the group gets. A program that you do not trust belongs into a group of its own. See
 [RFC 0018](rfc/0018-priorities-of-threads.md).
 
+If an urgent thread waits for a `Mutex` that a slow one has, the slow one is as urgent until it opens the lock.
+See [RFC 0019](rfc/0019-lending-a-priority.md).
+
 ### Partitions
 
 A handle for all disks opens single partitions with `partition_open`. A service that keeps files

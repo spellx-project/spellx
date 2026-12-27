@@ -240,6 +240,10 @@ and with low priority eight times faster, so everybody gets something. If a thre
 urgent than the running one and has not had more time, it takes the CPU at once. Other groups lose
 nothing, because the clock of the group does not know priorities. RFC 0018 has the reasons.
 
+A thread that waits for a lock names the owner, and the owner has its priority until the wait ends. The
+kernel works out the priorities of all threads in the program again when such a wait begins or ends
+(`kernel/src/userland/lending.rs`, RFC 0019).
+
 A share counts on each CPU by itself. A group that has a CPU for itself gets all of it, whatever its
 share is.
 

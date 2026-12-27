@@ -35,6 +35,7 @@ use crate::transfers::{self, Action, Place, Transfer};
 use crate::{disks, stuck, tasks};
 
 mod addresses;
+mod lending;
 mod loans;
 pub use loans::Through;
 
@@ -627,6 +628,8 @@ enum PendingOp {
     Address {
         key: addresses::Key,
         alarm: Option<AlarmId>,
+        /// Number of the thread that it waits for, or 0.
+        owner: u32,
     },
 }
 
@@ -853,9 +856,11 @@ struct ProcessObject {
     /// Processes that wait for the end of this one.
     waiters: Waiters,
     space: SpinLock<Option<ObjectKey>>,
-    /// Those that have not ended, oldest first. A thread that a CPU has not left yet is here
+    /// Those that have not ended, sorted by their numbers. A thread that a CPU has not left yet is here
     /// too, so the memory of the process stays until the list is empty.
     threads: SpinLock<Vec<Arc<ThreadObject>>>,
+    /// Whether a thread has ever chosen a priority. Otherwise there is nothing to lend.
+    has_priorities: AtomicBool,
     handles: SpinLock<Handles>,
     state: SpinLock<ProcessStateData>,
     refs: AtomicU32,
@@ -879,6 +884,7 @@ impl ProcessObject {
             waiters: Waiters::new(),
             space: SpinLock::new(None),
             threads: SpinLock::new(Vec::new()),
+            has_priorities: AtomicBool::new(false),
             handles: SpinLock::new(handles),
             state: SpinLock::new(ProcessStateData {
                 ending: None,
@@ -964,6 +970,8 @@ struct ThreadStateData {
     lent: Option<ObjectKey>,
     queued_on: Option<usize>,
     last_cpu: usize,
+    /// What it has chosen. That of the clock can be higher while somebody waits for it.
+    priority: share::Priority,
     clock: Clock,
     full_slices: u32,
     promoted: bool,
@@ -976,9 +984,20 @@ impl ThreadStateData {
     }
 }
 
+/// Where a new thread begins.
+#[derive(Clone, Copy, Default)]
+struct ThreadStart {
+    entry: usize,
+    stack: usize,
+    argument: usize,
+    thread_pointer: usize,
+}
+
 /// What the scheduler runs. See RFC 0015.
 struct ThreadObject {
     process: Arc<ProcessObject>,
+    /// What programs call it. No other one has the same, and it is never 0.
+    number: u32,
     /// Where `THREADS` holds this object, as `encode_handle` would write it.
     key: AtomicU64,
     /// Processes that wait for the end of this thread.
@@ -994,12 +1013,18 @@ impl ThreadObject {
 
     fn new(
         process: Arc<ProcessObject>,
-        frame: TrapFrame,
+        start: ThreadStart,
         priority: share::Priority,
         charge: Charge,
     ) -> Self {
+        // The highest bit is left for programs, see `Mutex` in the runtime.
+        let number = NEXT_THREAD.fetch_add(1, Ordering::Relaxed) % 0x7fff_ffff + 1;
+        let ThreadStart { entry, stack, .. } = start;
+        let mut frame = TrapFrame::user(entry, stack, start.argument, number as usize);
+        frame.set_thread_pointer(start.thread_pointer);
         Self {
             process,
+            number,
             key: AtomicU64::new(0),
             waiters: Waiters::new(),
             state: SpinLock::new(ThreadStateData {
@@ -1012,6 +1037,7 @@ impl ThreadObject {
                 lent: None,
                 queued_on: None,
                 last_cpu: 0,
+                priority,
                 clock: Clock::new(priority),
                 full_slices: 0,
                 promoted: false,
@@ -1127,6 +1153,7 @@ pub struct InputKey {
     pub timestamp: u64,
 }
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+static NEXT_THREAD: AtomicU32 = AtomicU32::new(0);
 static FAULT_COUNT: AtomicU32 = AtomicU32::new(0);
 static PLACE_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static BACKGROUND_BUSY: AtomicBool = AtomicBool::new(false);
@@ -2318,6 +2345,7 @@ pub fn alarm_reached(key: SlabKey, id: AlarmId) {
         if state.state == ThreadState::Blocked && state.pending.as_ref().is_some_and(reached) {
             let cpu = make_runnable(&mut state, result as usize);
             drop(state);
+            lending::settle(&thread.process);
             enqueue_woken(cpu, thread);
             sleeper = true;
         }
@@ -4315,11 +4343,15 @@ fn syscall_process_wait(
 /// Starts another thread in a program. It gets registers of its own and nothing else.
 fn create_thread(creator: &ThreadObject, args: [usize; 6]) -> Result<u64, i64> {
     let [entry, stack, argument, thread_pointer, ..] = args;
+    let start = ThreadStart {
+        entry,
+        stack,
+        argument,
+        thread_pointer,
+    };
     let process = Arc::clone(&creator.process);
-    let priority = creator.state.lock().clock.priority;
-    let mut frame = TrapFrame::user(entry, stack, argument, 0);
-    frame.set_thread_pointer(thread_pointer);
-    let thread = add_thread(&process, frame, priority)?;
+    let priority = creator.state.lock().priority;
+    let thread = add_thread(&process, start, priority)?;
     let object = ObjectKey::new(ObjectKind::Thread, thread.key());
     let handle = insert_handle_for(&process, object, THREAD_ALLOWED_RIGHTS, true);
     if handle.is_err() {
@@ -4333,24 +4365,27 @@ fn create_thread(creator: &ThreadObject, args: [usize; 6]) -> Result<u64, i64> {
 /// Sets how urgent the calling thread is and returns what it was before.
 fn set_priority(thread: &ThreadObject, args: [usize; 6]) -> Result<i64, i64> {
     let priority = share::Priority::from_number(args[0] as u64).ok_or(ERR_INVALID_ARGUMENT)?;
+    thread.process.has_priorities.store(true, Ordering::Release);
     let mut state = thread.state.lock();
-    let former = core::mem::replace(&mut state.clock.priority, priority);
+    let former = core::mem::replace(&mut state.priority, priority);
     if priority == share::Priority::Low {
         // It does not need a fast CPU any more.
         state.promoted = false;
         state.full_slices = 0;
     }
+    drop(state);
+    lending::settle(&thread.process);
     Ok(former.number().cast_signed())
 }
 
 /// Adds a thread that does not run yet.
 fn add_thread(
     process: &Arc<ProcessObject>,
-    frame: TrapFrame,
+    start: ThreadStart,
     priority: share::Priority,
 ) -> Result<Arc<ThreadObject>, i64> {
     let charge = process.charge(ThreadObject::COST)?;
-    let thread = ThreadObject::new(Arc::clone(process), frame, priority, charge);
+    let thread = ThreadObject::new(Arc::clone(process), start, priority, charge);
     let thread = Arc::new(thread);
     let slot = THREADS.lock().insert(Arc::clone(&thread));
     let slot = slot.ok_or(ERR_NO_MEMORY)?;
@@ -4360,7 +4395,8 @@ fn add_thread(
         let mut threads = process.threads.lock();
         let room = threads.len() < MAX_THREADS;
         if room {
-            threads.push(Arc::clone(&thread));
+            let place = threads.partition_point(|other| other.number < thread.number);
+            threads.insert(place, Arc::clone(&thread));
         }
         room
     };
@@ -4435,8 +4471,13 @@ fn create_process_suspended(
     };
     let key = encode_handle(slot.index, slot.generation);
     process.key.store(key, Ordering::Relaxed);
-    let frame = TrapFrame::user(entry, stack, arg as usize, 0);
-    if let Err(error) = add_thread(&process, frame, share::Priority::Normal) {
+    let start = ThreadStart {
+        entry,
+        stack,
+        argument: arg as usize,
+        thread_pointer: 0,
+    };
+    if let Err(error) = add_thread(&process, start, share::Priority::Normal) {
         cleanup_process_resources(slot);
         let removed = PROCESSES.lock().remove(slot);
         drop(removed);
@@ -5379,10 +5420,9 @@ pub fn warm_up() {
     let nobody = Arc::new(ProcessObject::new(0, None, false, Charge::none()));
     let thread_keys = (0..THREADS_IN_USE)
         .filter_map(|_| {
-            let frame = TrapFrame::user(0, 0, 0, 0);
             let thread = ThreadObject::new(
                 Arc::clone(&nobody),
-                frame,
+                ThreadStart::default(),
                 share::Priority::Normal,
                 Charge::none(),
             );

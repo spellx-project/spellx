@@ -120,12 +120,51 @@ impl Priority {
     }
 }
 
+/// What a program wants and what it gets because others wait for it, see RFC 0019.
+pub struct Need {
+    /// Number of the thread.
+    pub thread: u32,
+    pub own: Priority,
+    /// Number of the thread that has the lock which this one waits for, or 0.
+    pub waits_for: u32,
+    /// `own`, or that of a more urgent one that waits for this one. `inherit` sets it.
+    pub priority: Priority,
+}
+
+/// Lets everyone lend their priority to those that they wait for, directly or through others.
+/// `needs` has to be sorted by `thread`.
+pub fn inherit(needs: &mut [Need]) {
+    for need in needs.iter_mut() {
+        need.priority = need.own;
+    }
+    for priority in [Priority::High, Priority::Normal] {
+        for index in 0..needs.len() {
+            let mut next = needs
+                .get(index)
+                .filter(|need| need.own == priority)
+                .map_or(0, |need| need.waits_for);
+            // Ends in a circle too, because nobody gets the same priority twice.
+            while let Ok(place) = needs.binary_search_by_key(&next, |need| need.thread) {
+                match needs.get_mut(place) {
+                    Some(need) if need.priority < priority => {
+                        need.priority = priority;
+                        next = need.waits_for;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
 /// The clock of a program. It only means something on the CPU where it ran last.
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     cpu: usize,
     time: u64,
     pub priority: Priority,
+    /// How far the clock has been turned back while another program lends its priority.
+    lead: u64,
 }
 
 impl Clock {
@@ -134,7 +173,13 @@ impl Clock {
             cpu: usize::MAX,
             time: 0,
             priority,
+            lead: 0,
         }
+    }
+
+    /// The CPU that it belongs to, if the program has ever waited for one.
+    pub fn cpu(&self) -> Option<usize> {
+        (self.cpu != usize::MAX).then_some(self.cpu)
     }
 
     /// Counts the time that `cpu` has worked for a program in `share`.
@@ -258,11 +303,14 @@ impl<K: Copy + PartialEq> RunQueue<K> {
     pub fn push(&mut self, cpu: usize, key: K, share: Option<&Arc<Share>>, clock: &mut Clock) {
         let now = self.inside(cpu, share);
         // A clock from another CPU says nothing here.
-        clock.time = if clock.cpu == cpu {
-            clock.time.max(now.saturating_sub(HEAD_START))
+        if clock.cpu == cpu {
+            let time = clock.time.max(now.saturating_sub(HEAD_START));
+            clock.lead = clock.lead.saturating_sub(time - clock.time);
+            clock.time = time;
         } else {
-            now
-        };
+            clock.time = now;
+            clock.lead = 0;
+        }
         clock.cpu = cpu;
         for share in chain(share) {
             let now = self.inside(cpu, share.parent.as_ref());
@@ -279,6 +327,29 @@ impl<K: Copy + PartialEq> RunQueue<K> {
             share: share.cloned(),
             time: clock.time,
         });
+    }
+
+    /// Changes the priority of a program that runs, sleeps or waits on this CPU. If `lent`, it is
+    /// its turn too. The time that it gets this way is taken back when it is not lent any more.
+    pub fn set_priority(
+        &mut self,
+        key: K,
+        share: Option<&Arc<Share>>,
+        clock: &mut Clock,
+        (priority, lent): (Priority, bool),
+    ) {
+        clock.priority = priority;
+        if lent {
+            let first = self.inside(clock.cpu, share).saturating_sub(HEAD_START);
+            clock.lead += clock.time.saturating_sub(first);
+            clock.time = clock.time.min(first);
+        } else {
+            clock.time = clock.time.saturating_add(clock.lead);
+            clock.lead = 0;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
+            entry.time = clock.time;
+        }
     }
 
     /// Takes out the program whose turn it is. Among equals, that is the one that has waited
@@ -514,6 +585,71 @@ mod tests {
         running.cpu = 1;
         woken.time = 0;
         assert!(!takes_over(0, (None, &woken), (None, &running)));
+    }
+
+    #[test]
+    fn a_lent_priority_goes_through_everyone_who_waits() {
+        let need = |thread, own, waits_for| Need {
+            thread,
+            own,
+            waits_for,
+            priority: own,
+        };
+        use Priority::{High, Low, Normal};
+        let lent = |needs: &mut [Need]| {
+            inherit(needs);
+            needs.iter().map(|need| need.priority).collect::<Vec<_>>()
+        };
+        // 9 waits for 5, that for 2. 7 waits for 5 too, and 8 for nobody.
+        let mut needs = [
+            need(2, Low, 0),
+            need(5, Low, 2),
+            need(7, Normal, 5),
+            need(8, Low, 0),
+            need(9, High, 5),
+        ];
+        assert_eq!(lent(&mut needs), [High, High, Normal, Low, High]);
+        needs[4].waits_for = 0;
+        assert_eq!(lent(&mut needs), [Normal, Normal, Normal, Low, High]);
+        needs[2].waits_for = 0;
+        assert_eq!(lent(&mut needs), [Low, Low, Normal, Low, High]);
+        // A circle, and one that has ended.
+        needs[0].waits_for = 9;
+        needs[4].waits_for = 2;
+        needs[2].waits_for = 6;
+        assert_eq!(lent(&mut needs), [High, Low, Normal, Low, High]);
+        assert_eq!(lent(&mut []), []);
+    }
+
+    #[test]
+    fn a_program_goes_first_while_somebody_lends_and_pays_afterwards() {
+        let mut queue = RunQueue::new();
+        let mut slow = Clock::new(Priority::Low);
+        let mut busy = Clock::new(Priority::Normal);
+        // Far from the beginning, so that a clock can go back.
+        queue.push(0, 1, None, &mut busy);
+        queue.pop(0);
+        busy.advance(None, 0, SLICE * 10);
+        queue.push(0, 1, None, &mut busy);
+        queue.pop(0);
+        queue.push(0, 0, None, &mut slow);
+        queue.push(0, 1, None, &mut busy);
+        assert_eq!(queue.pop(0).unwrap().0, 0);
+        slow.advance(None, 0, SLICE);
+        queue.push(0, 0, None, &mut slow);
+        // It would have to wait for eight time slices now.
+        let before = slow.time;
+        queue.set_priority(0, None, &mut slow, (Priority::High, true));
+        assert_eq!(queue.pop(0).unwrap().0, 0);
+        slow.advance(None, 0, SLICE);
+        queue.set_priority(0, None, &mut slow, (Priority::Low, false));
+        assert_eq!(slow.time, before + 500_000);
+        queue.push(0, 0, None, &mut slow);
+        for _ in 0..8 {
+            assert_eq!(queue.pop(0).unwrap().0, 1);
+            busy.advance(None, 0, SLICE);
+            queue.push(0, 1, None, &mut busy);
+        }
     }
 
     #[test]

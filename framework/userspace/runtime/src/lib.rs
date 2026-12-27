@@ -4,7 +4,7 @@
 
 #![no_std]
 
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub mod sync;
 
@@ -293,14 +293,15 @@ pub fn clock_read() -> u64 {
 }
 
 /// Starts another thread in this program and returns a handle for it. It begins at `entry` with
-/// `argument`, and `stack_top` is the end of memory that nothing else uses. See `thread_pointer`
-/// for the last one.
+/// `argument` and its number, and `stack_top` is the end of memory that nothing else uses. See
+/// `thread_pointer` for the last one.
 ///
 /// # Safety
 ///
-/// The stack is large enough and stays mapped until the thread has ended.
-pub unsafe fn thread_create(
-    entry: extern "C" fn(u64) -> !,
+/// The stack is large enough and stays mapped until the thread has ended. If the thread uses the
+/// rest of the runtime, `thread_pointer` is 0 or points to a `Local`.
+unsafe fn thread_create(
+    entry: extern "C" fn(u64, u64) -> !,
     stack_top: u64,
     argument: u64,
     thread_pointer: u64,
@@ -367,7 +368,55 @@ pub fn address_wake(number: &AtomicU32, count: usize) -> Result<u64, i64> {
     result(first)
 }
 
-/// What the thread was started with, for data of its own. It is 0 in the first one.
+/// Like `address_wait` for a lock that the thread with the number `owner` has. Until the wait
+/// ends, that one is at least as urgent as this one.
+pub fn address_wait_for(number: &AtomicU32, expected: u32, owner: u32) -> Result<(), i64> {
+    let (first, _) = syscall_raw(
+        abi::SYSCALL_ADDRESS_WAIT,
+        number.as_ptr() as u64,
+        u64::from(expected),
+        abi::NO_DEADLINE,
+        0,
+        u64::from(owner),
+        0,
+    );
+    result(first).map(|_| ())
+}
+
+/// What the runtime keeps for each thread but the first one, at the top of its stack.
+#[repr(C, align(16))]
+struct Local {
+    number: u32,
+    entry: extern "C" fn(u64) -> !,
+    argument: u64,
+}
+
+/// The number of the first thread.
+static FIRST: AtomicU32 = AtomicU32::new(0);
+
+#[doc(hidden)]
+pub fn begin(number: u64) {
+    FIRST.store(number as u32, Ordering::Relaxed);
+}
+
+extern "C" fn begin_thread(local: u64, number: u64) -> ! {
+    // SAFETY: `Thread::start` has put it there, and only this thread uses it.
+    let local = unsafe { &mut *(local as *mut Local) };
+    local.number = number as u32;
+    (local.entry)(local.argument)
+}
+
+/// The number of this thread. No other one has the same, also in other programs. The highest
+/// bit is never set.
+pub fn thread_number() -> u32 {
+    match thread_pointer() {
+        0 => FIRST.load(Ordering::Relaxed),
+        // SAFETY: see `thread_create`.
+        local => unsafe { (*(local as *const Local)).number },
+    }
+}
+
+/// Where the data of this thread is that belongs to nobody else. It is 0 in the first one.
 pub fn thread_pointer() -> u64 {
     let value: u64;
     // SAFETY: reads a register that belongs to the program.
@@ -391,7 +440,7 @@ pub struct Thread {
 }
 
 impl Thread {
-    /// Starts a thread with a stack of this size. Its thread pointer is `argument` too.
+    /// Starts a thread with a stack of this size.
     pub fn start(
         entry: extern "C" fn(u64) -> !,
         argument: u64,
@@ -403,8 +452,17 @@ impl Thread {
         handle_close(memory)?;
         let stack = mapped?;
         let top = stack + stack_size.next_multiple_of(4096) as u64;
+        let local = top - size_of::<Local>() as u64;
+        // SAFETY: the memory is new and large enough.
+        unsafe {
+            (local as *mut Local).write(Local {
+                number: 0,
+                entry,
+                argument,
+            });
+        }
         // SAFETY: only `wait` unmaps the stack, after the end of the thread.
-        let handle = unsafe { thread_create(entry, top, argument, argument) }
+        let handle = unsafe { thread_create(begin_thread, local, local, local) }
             .inspect_err(|_| {
                 let _ = memory_unmap(stack);
             })?;
@@ -966,7 +1024,8 @@ macro_rules! entry {
     ($main:path) => {
         #[unsafe(no_mangle)]
         #[unsafe(link_section = ".text.entry")]
-        pub extern "C" fn _start(arg: u64) -> ! {
+        pub extern "C" fn _start(arg: u64, thread: u64) -> ! {
+            $crate::begin(thread);
             $main(arg)
         }
 

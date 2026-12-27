@@ -80,8 +80,8 @@ A thread with low priority does not move to a faster CPU.
 ## Drawbacks
 
 - An urgent thread can wait for a lock that a thread with low priority holds, while others with normal
-  priority get most of the time. It goes on in the end, but late. For this the kernel has to learn who owns a
-  lock.
+  priority get most of the time. It goes on in the end, but late. [RFC 0019](0019-lending-a-priority.md) solves
+  this.
 - High is no promise. Sound needs the CPU by a certain time, and that takes a class with deadlines.
 - A program that wakes an urgent thread very often causes as many changes between threads.
 - Kernel tasks with normal priority still get their time slice before an urgent program.
@@ -101,4 +101,4 @@ None.
 
 ## Open questions
 
-- Owners of locks, so that an urgent thread lends its priority to the one it waits for.
+None.

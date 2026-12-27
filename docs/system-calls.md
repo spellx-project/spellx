@@ -131,9 +131,9 @@ much room the program has. The received handles are new ones, and their numbers 
   `group` is a Group handle with WRITE, or 0 for the group of the caller.
 - `exit` ends the program with all its threads. It keeps only the low 8 bits of `code`, and so does
   `thread_exit`.
-- `thread_create` starts a thread at `entry` with `argument` in the first register. `stack` is the end of
-  memory that the program has mapped for it, a multiple of 16. `thread_pointer` goes into `TPIDR_EL0` or
-  `tp`. The call fails with `ERR_NO_SPACE` if the program has 256 threads.
+- `thread_create` starts a thread at `entry` with `argument` in the first register and its number in the
+  second. No other thread has the same number. `stack` is the end of memory that the program has mapped for
+  it, a multiple of 16. `thread_pointer` goes into `TPIDR_EL0` or `tp`. The call fails with `ERR_NO_SPACE` if the program has 256 threads.
 - `thread_exit` ends only the thread that calls it. With the last one, the program ends too, with this code.
 - `thread_priority` says how urgent the calling thread is: 0 for low, 1 for normal, 2 for high. A program
   starts with normal, and a new thread with the priority of the one that starts it.
@@ -189,13 +189,16 @@ to be late by this many nanoseconds, so that deadlines close together share one 
 
 | No. | Call | Needs | Result |
 |---|---|---|---|
-| 31 | `address_wait` (`address`, `expected`, `deadline`, `slack`) | | 0 |
+| 31 | `address_wait` (`address`, `expected`, `deadline`, `slack`, `owner`) | | 0 |
 | 32 | `address_wake` (`address`, `count`) | | how many threads it has woken |
 
 `address_wait` sleeps if the 32-bit number at `address` equals `expected`, until somebody calls `address_wake`
 for it. `address` has to be a multiple of 4. Look at the number again afterwards, since the wait can also end
 without a reason. `deadline` and `slack` are those of `sleep_until`. The wait fails with `ERR_TIMED_OUT` if the
 deadline comes first, and with `NO_DEADLINE`, the largest number, there is none.
+
+`owner` is the number of the thread that has the lock which the caller waits for, or 0. Until the wait ends,
+that thread is at least as urgent as the caller. It has to belong to the same program, otherwise nothing happens.
 
 `address_wake` wakes up to `count` threads, those first that have waited longest. If the memory is shared, they
 can belong to other programs.

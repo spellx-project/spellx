@@ -73,7 +73,7 @@ pub fn syscall_wait(thread: &ThreadObject, frame: &TrapFrame, args: [usize; 6]) 
 
 /// Returns whether the thread sleeps now.
 fn wait(thread: &ThreadObject, frame: &TrapFrame, args: [usize; 6]) -> Result<bool, i64> {
-    let [address, expected, deadline, slack, ..] = args;
+    let [address, expected, deadline, slack, owner, _] = args;
     let process = &*thread.process;
     let key = Key::new(process, address)?;
     let alarm = (deadline as u64 != NO_DEADLINE).then(|| Alarm::new(deadline as u64, slack as u64));
@@ -91,6 +91,7 @@ fn wait(thread: &ThreadObject, frame: &TrapFrame, args: [usize; 6]) -> Result<bo
         let pending = PendingOp::Address {
             key,
             alarm: alarm.map(|alarm| alarm.id),
+            owner: owner as u32,
         };
         thread.block(frame, pending, None);
         waiting.push(Waiting {
@@ -104,6 +105,9 @@ fn wait(thread: &ThreadObject, frame: &TrapFrame, args: [usize; 6]) -> Result<bo
             alarms::cancel(alarm.id);
         }
     }
+    if owner != 0 {
+        lending::settle(process);
+    }
     Ok(true)
 }
 
@@ -114,30 +118,66 @@ pub fn wake(process: &ProcessObject, args: [usize; 6]) -> Result<i64, i64> {
     let woken: Vec<_> = {
         let mut waiting = key.bucket().lock();
         let mut left = count;
-        waiting
+        let woken: Vec<_> = waiting
             .extract_if(.., |entry| {
                 let take = left != 0 && entry.key == key;
                 left -= usize::from(take);
                 take
             })
             .filter_map(|entry| get_thread(entry.thread))
-            .collect()
+            .collect();
+        // If a single thread goes on, it is the next that takes the lock.
+        let owner = match woken.as_slice() {
+            [next] => next.number,
+            _ => 0,
+        };
+        if !woken.is_empty() && process.has_priorities.load(Ordering::Acquire) {
+            for entry in waiting.iter().filter(|entry| entry.key == key) {
+                wait_for(entry.thread, owner);
+            }
+        }
+        woken
     };
+    let mut cpus = Vec::with_capacity(woken.len());
     for thread in &woken {
         let mut state = thread.state.lock();
         if state.state != ThreadState::Blocked {
             // The program is about to end.
+            cpus.push(None);
             continue;
         }
         let alarm = state.pending.and_then(|pending| pending.alarm());
-        let cpu = make_runnable(&mut state, 0);
+        cpus.push(Some(make_runnable(&mut state, 0)));
         drop(state);
         if let Some(alarm) = alarm {
             alarms::cancel(alarm);
         }
-        enqueue_woken(cpu, thread);
+    }
+    // Before they can run, because a thread that is not lent a priority any more has to give way
+    // to them.
+    lending::settle(process);
+    for (thread, cpu) in woken.iter().zip(cpus) {
+        if !core::ptr::eq(&*thread.process, process) {
+            lending::settle(&thread.process);
+        }
+        if let Some(cpu) = cpu {
+            enqueue_woken(cpu, thread);
+        }
     }
     Ok(woken.len() as i64)
+}
+
+/// Names another owner for a waiting thread, if it has named one.
+fn wait_for(thread: SlabKey, next: u32) {
+    let Some(thread) = get_thread(thread) else {
+        return;
+    };
+    let mut state = thread.state.lock();
+    if let Some(PendingOp::Address { owner, .. }) = &mut state.pending {
+        if *owner != 0 {
+            *owner = next;
+        }
+    }
 }
 
 /// Takes a thread out of the list. If it is not there, somebody else is about to wake it.

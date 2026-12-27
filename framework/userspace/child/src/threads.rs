@@ -149,12 +149,16 @@ fn test_all() -> Result<i64, i64> {
 const ADDITIONS: u32 = 5_000;
 
 extern "C" fn counts(number: u64) -> ! {
+    // The data of the thread is at the top of its stack.
+    let here = &raw const number as u64;
+    let numbered = runtime::thread_number();
     for round in 0..ADDITIONS {
         COUNTER.fetch_add(1, Ordering::Relaxed);
         if round % 100 == number as u32 {
             let _ = runtime::yield_now();
         }
-        if runtime::thread_pointer() != number {
+        let own = runtime::thread_pointer();
+        if !(here..here + STACK as u64).contains(&own) || runtime::thread_number() != numbered {
             FAILED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -471,6 +475,7 @@ fn ends_with_threads(code: i64) -> ! {
 
 /// Does a different thing in each thread, for as long as the program runs.
 extern "C" fn waits_somehow(number: u64) -> ! {
+    let _ = runtime::thread_priority(number % 3);
     match number % 5 {
         0 => loop {
             COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -483,7 +488,7 @@ extern "C" fn waits_somehow(number: u64) -> ! {
         }
         3 => {
             let value = NUMBER.load(Ordering::Relaxed);
-            let _ = runtime::address_wait(&NUMBER, value, u64::MAX - 1, 0);
+            let _ = runtime::address_wait_for(&NUMBER, value, runtime::thread_number() - 1);
         }
         _ => {
             if let Ok((_writer, reader)) = runtime::channel_create() {
@@ -496,8 +501,7 @@ extern "C" fn waits_somehow(number: u64) -> ! {
 
 fn thread_faults() -> ! {
     let _ = start_all(waits_somehow);
-    // SAFETY: the thread faults before it uses its stack.
-    let _ = unsafe { runtime::thread_create(faults, 0, 0, 0) };
+    let _ = Thread::start(faults, 0, STACK);
     waits_somehow(2)
 }
 
@@ -556,6 +560,9 @@ fn priorities() -> ! {
     };
     if check_priorities(&mut check).is_err() {
         check(100, false);
+    }
+    if check_lending(&mut check).is_err() {
+        check(200, false);
     }
     runtime::exit(failed)
 }
@@ -631,5 +638,79 @@ extern "C" fn is_urgent(_: u64) -> ! {
         let time = runtime::clock_read() - CHANGED.load(Ordering::Relaxed);
         delay.store(time.max(1), Ordering::Relaxed);
     }
+    runtime::thread_exit(0)
+}
+
+static LOCKS: [Mutex<()>; 2] = [const { Mutex::new(()) }; 2];
+/// How many of the locks are taken.
+static HELD: AtomicU32 = AtomicU32::new(0);
+/// How much `holds_first` does before it opens its lock, once somebody has set this.
+static WORK: AtomicU64 = AtomicU64::new(0);
+
+fn work(rounds: u64) {
+    for _ in 0..rounds {
+        COUNTER.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Waits for a lock whose owner waits for one that a third thread has. Both have low priority,
+/// and the threads from before still compete for the CPU.
+fn check_lending(check: &mut impl FnMut(i64, bool)) -> Result<(), i64> {
+    let now = runtime::clock_read;
+    runtime::thread_priority(abi::PRIORITY_HIGH)?;
+    let mut rounds = 1000;
+    let usual = loop {
+        let start = now();
+        work(rounds);
+        let time = now() - start;
+        if time > 1_000_000 {
+            break time;
+        }
+        rounds *= 2;
+    };
+    let mut delays = [0; 5];
+    for delay in &mut delays {
+        HELD.store(0, Ordering::Relaxed);
+        WORK.store(0, Ordering::Relaxed);
+        let mut owners = [const { None }; 2];
+        for (index, slot) in owners.iter_mut().enumerate() {
+            runtime::thread_priority(abi::PRIORITY_LOW)?;
+            *slot = Some(Thread::start(holds_lock, index as u64, STACK)?);
+            runtime::thread_priority(abi::PRIORITY_HIGH)?;
+            while HELD.load(Ordering::Acquire) != index as u32 + 1 {
+                runtime::sleep_until(now() + 1_000_000, 0)?;
+            }
+        }
+        // The second one goes on to wait for the first.
+        runtime::sleep_until(now() + 40_000_000, 0)?;
+        let start = now();
+        WORK.store(rounds, Ordering::Release);
+        drop(LOCKS[1].lock());
+        *delay = now() - start;
+        for owner in owners.into_iter().flatten() {
+            check(7, owner.wait() == Ok(0));
+        }
+    }
+    delays.sort_unstable();
+    // Without help, the first one gets a tenth of the CPU.
+    check(8, delays[2] < 3 * usual + 4_000_000);
+    Ok(())
+}
+
+extern "C" fn holds_lock(index: u64) -> ! {
+    let own = LOCKS[index as usize].lock();
+    HELD.store(index as u32 + 1, Ordering::Release);
+    if index == 0 {
+        let rounds = loop {
+            match WORK.load(Ordering::Acquire) {
+                0 => core::hint::spin_loop(),
+                rounds => break rounds,
+            }
+        };
+        work(rounds);
+    } else {
+        drop(LOCKS[0].lock());
+    }
+    drop(own);
     runtime::thread_exit(0)
 }

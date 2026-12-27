@@ -28,6 +28,7 @@ in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md)
 | [0016](0016-waiting-for-a-value.md) | A thread waits until a number in memory changes | in use |
 | [0017](0017-a-terminal-on-the-serial-port.md) | Programs reach the serial port through a channel | in use |
 | [0018](0018-priorities-of-threads.md) | Threads of a group can be more or less urgent | in use |
+| [0019](0019-lending-a-priority.md) | Whoever waits for a lock lends its priority to the owner | in use |
 
 ## Writing one
 

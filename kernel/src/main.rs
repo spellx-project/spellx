@@ -1486,6 +1486,11 @@ fn kmain(context: framework::BootContext) -> ! {
                         let journals = userland::run_journal_scenario(user_images::CHILD_IMAGE);
                         print_args(format_args!("selftest: journals pass={journals}\n"));
                         passed &= journals;
+                        let follow = disks::interrupts_follow_the_work();
+                        print_args(format_args!(
+                            "selftest: interrupts of disks pass={follow}\n"
+                        ));
+                        passed &= follow;
                     }
                     None => print_args(format_args!("selftest: disks count=0\n")),
                 }

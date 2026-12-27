@@ -32,6 +32,8 @@ const GROUP_WORD_BASE: usize = 0x0080;
 const PRIORITY_BYTE_BASE: usize = 0x0400;
 const SGI_FRAME_BASE: usize = 0x10000;
 const ROUTER_WORD_BASE: usize = 0x6000;
+const LOWER_AFFINITY: u32 = 0x00ff_ffff;
+const UPPER_AFFINITY: u32 = 0xff;
 
 /// IDs 1020 and above are reserved for spurious and special signalling.
 const MAX_INTID: u32 = 1019;
@@ -178,6 +180,28 @@ impl IrqController for GicV3 {
         }
     }
 
+    fn set_target(&mut self, number: u32, cpu: usize) -> Result<(), IrqError> {
+        let number = Self::valid_intid(number)?;
+        if number < FIRST_SPI {
+            // Every CPU has its own.
+            return Ok(());
+        }
+        // The register holds the affinity as MPIDR_EL1 does, with the highest level in the upper
+        // half. Bit 31 stays 0: the interrupt goes to this CPU and not to any.
+        let affinity = match framework::cpu::hardware_id(cpu) {
+            usize::MAX => 0,
+            id => id as u64,
+        };
+        let router = Self::router_offset(number)?;
+        self.distributor
+            .write32(router, affinity as u32 & LOWER_AFFINITY)
+            .map_err(mmio_error)?;
+        let upper = router.checked_add(4).ok_or(IrqError::InvalidNumber)?;
+        self.distributor
+            .write32(upper, (affinity >> 32) as u32 & UPPER_AFFINITY)
+            .map_err(mmio_error)
+    }
+
     fn enable(&mut self, number: u32) -> Result<(), IrqError> {
         let number = Self::valid_intid(number)?;
         if number >= FIRST_SPI {
@@ -190,13 +214,6 @@ impl IrqController for GicV3 {
                 .map_err(mmio_error)?;
             self.distributor
                 .write32(offset, current | mask)
-                .map_err(mmio_error)?;
-            let router = Self::router_offset(number)?;
-            // Affinity 0, CPU interface 0, no 1-of-N routing.
-            self.distributor.write32(router, 0).map_err(mmio_error)?;
-            let router_upper = router.checked_add(4).ok_or(IrqError::InvalidNumber)?;
-            self.distributor
-                .write32(router_upper, 0)
                 .map_err(mmio_error)?;
         } else {
             let rd_base = Self::current_rd_base();

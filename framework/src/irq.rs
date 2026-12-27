@@ -5,14 +5,14 @@
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 pub use class_irq::ControllerInfo;
 use class_irq::{InterruptSpecifier, IrqController, IrqError};
 
-use crate::cpu;
+use crate::cpu::{self, MAX_CPUS};
 use crate::fdt::Fdt;
 use crate::mmio::MmioRegion;
 use crate::spin::{IrqSpinLock, SpinLock};
@@ -24,12 +24,12 @@ const MAX_CLAIMS_PER_TRAP: usize = 64;
 const USELESS_LIMIT: u32 = 100;
 const LONGEST_PAUSE: Duration = Duration::from_millis(100);
 
-/// The place of the boot CPU among the outputs of a RISC-V interrupt controller, for interrupts
+/// The place of a CPU among the outputs of a RISC-V interrupt controller, for interrupts
 /// that the kernel takes. The controller is found by its registers.
-pub fn output_to_boot_cpu(controller: &MmioRegion) -> Option<usize> {
+pub fn output_to_cpu(controller: &MmioRegion, cpu: usize) -> Option<usize> {
     let mut fdt = Fdt::empty();
     fdt.parse_into(crate::boot::current_dtb()?).ok()?;
-    output_to_hart(&fdt, controller.base(), cpu::hardware_id(cpu::boot()))
+    output_to_hart(&fdt, controller.base(), cpu::hardware_id(cpu))
 }
 
 pub(crate) fn output_to_hart(fdt: &Fdt<'_>, controller: usize, hart: usize) -> Option<usize> {
@@ -83,6 +83,15 @@ impl IrqSlot {
 
 static SLOTS: [IrqSlot; MAX_IRQ_SLOTS] = [const { IrqSlot::new() }; MAX_IRQ_SLOTS];
 
+/// How many interrupts of devices each CPU has taken.
+static TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+pub fn taken_from_devices(cpu: usize) -> u64 {
+    TAKEN
+        .get(cpu)
+        .map_or(0, |taken| taken.load(Ordering::Relaxed))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Irq {
     number: u32,
@@ -97,7 +106,7 @@ impl Irq {
         self.number
     }
 
-    /// Waits for the next interrupt on this line.
+    /// Waits for the next interrupt on this line. It arrives at the CPU that waits.
     pub fn wait(&self) -> IrqWait<'_> {
         IrqWait {
             irq: self,
@@ -130,7 +139,10 @@ impl Irq {
     }
 
     pub fn enable(&self) -> Result<(), IrqError> {
-        with_controller(|controller| controller.enable(self.number))?
+        with_controller(|controller| {
+            controller.set_target(self.number, cpu::current_id())?;
+            controller.enable(self.number)
+        })?
     }
 
     pub fn disable(&self) -> Result<(), IrqError> {
@@ -209,6 +221,7 @@ impl Drop for IrqWait<'_> {
 
 fn activate(number: u32) -> Result<(), IrqError> {
     with_controller(|controller| {
+        controller.set_target(number, cpu::current_id())?;
         controller.set_priority(number, 1)?;
         controller.enable(number)
     })?
@@ -313,6 +326,9 @@ pub(crate) fn dispatch() {
                     let _ = holder.0.as_mut().disable(number);
                 }
             });
+            if let Some(taken) = TAKEN.get(cpu::current_id()) {
+                taken.fetch_add(1, Ordering::Relaxed);
+            }
             wake_irq(number);
         }
         crate::arch::without_interrupts(|| {

@@ -188,11 +188,26 @@ fn enable_spi_sets_bank_bit_and_writes_router() -> Result<(), TestError> {
     let (mut gic, fake_distributor, _redistributor) = resources(0x10000, 0x20000)?;
     assert!(fake_distributor.write_u32(0x6128, 0xdead_beef));
     assert!(fake_distributor.write_u32(0x612c, 0x1234_5678));
+    gic.set_target(37, 0)?;
     gic.enable(37)?;
     assert_eq!(fake_distributor.read_u32(0x84), Some(1 << 5));
     assert_eq!(fake_distributor.read_u32(0x104), Some(1 << 5));
     assert_eq!(fake_distributor.read_u32(0x6128), Some(0));
     assert_eq!(fake_distributor.read_u32(0x612c), Some(0));
+    Ok(())
+}
+
+#[test]
+fn an_interrupt_goes_to_the_affinity_of_its_cpu() -> Result<(), TestError> {
+    let (mut gic, fake_distributor, _redistributor) = resources(0x10000, 0x20000)?;
+    framework::testing::fake_cpu(5, 0x01_0203);
+    gic.set_target(37, 5)?;
+    assert_eq!(fake_distributor.read_u32(0x6128), Some(0x01_0203));
+    assert_eq!(fake_distributor.read_u32(0x612c), Some(0));
+    // Interrupts of a single CPU have a fixed target.
+    gic.set_target(19, 5)?;
+    assert_eq!(fake_distributor.read_u32(0x6098), Some(0));
+    assert_eq!(gic.set_target(1020, 0), Err(IrqError::InvalidNumber));
     Ok(())
 }
 

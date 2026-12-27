@@ -224,3 +224,40 @@ fn enabling_a_source_ends_with_a_write_to_its_priority() -> Result<(), TestError
     assert_eq!(*writes, [(CONTEXT1_ENABLE, 1 << 5), (4 * 5, 3)]);
     Ok(())
 }
+
+#[test]
+fn a_source_moves_to_the_context_of_another_cpu() -> Result<(), TestError> {
+    const CONTEXT5_ENABLE: usize = 0x2280;
+    framework::testing::fake_cpu(3, 2);
+    // Without room for its context, everything stays with the first one.
+    let (mut small, fake) = probe()?;
+    small.set_target(5, 3)?;
+    small.enable(5)?;
+    assert_eq!(fake.read_u32(CONTEXT1_ENABLE), Some(1 << 5));
+
+    let (mmio, fake) = fake_mmio(0x206000);
+    let mut plic = Plic::probe(Resources {
+        mmio: Some(mmio),
+        mmio2: None,
+        irq: None,
+        dma: None,
+    })?;
+    plic.set_target(5, 0)?;
+    plic.enable(5)?;
+    plic.enable(6)?;
+    assert_eq!(fake.read_u32(CONTEXT1_ENABLE), Some(3 << 5));
+    plic.set_target(5, 3)?;
+    assert_eq!(fake.read_u32(CONTEXT1_ENABLE), Some(1 << 6));
+    assert_eq!(fake.read_u32(CONTEXT5_ENABLE), Some(0));
+    plic.enable(5)?;
+    assert_eq!(fake.read_u32(CONTEXT5_ENABLE), Some(1 << 5));
+    // This CPU, which is not the target, completes a claim from before.
+    plic.eoi(5)?;
+    assert_eq!(fake.read_u32(CLAIM), Some(5));
+    assert_eq!(fake.read_u32(CONTEXT1_ENABLE), Some(1 << 6));
+    assert_eq!(fake.read_u32(CONTEXT5_ENABLE), Some(1 << 5));
+    plic.disable(5)?;
+    assert_eq!(fake.read_u32(CONTEXT5_ENABLE), Some(0));
+    assert_eq!(plic.set_target(0, 0), Err(IrqError::InvalidNumber));
+    Ok(())
+}

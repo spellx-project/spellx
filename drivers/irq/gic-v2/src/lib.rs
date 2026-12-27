@@ -43,8 +43,8 @@ pub struct GicV2 {
     /// The bit of each CPU in the registers that name CPUs, 0 until it is known. The SoC
     /// decides which one it is, and the devicetree does not say it.
     interfaces: [u8; MAX_INTERFACES],
-    /// The one of the CPU that has probed the controller. It gets the interrupts of devices.
-    device_target: u8,
+    /// The one of the CPU that has probed the controller, for a CPU whose bit is not known.
+    first: u8,
     /// What each CPU has read last from GICC_IAR. The end of a software interrupt has to
     /// name the CPU that sent it, as this value does.
     claimed: [u32; MAX_INTERFACES],
@@ -80,7 +80,7 @@ impl GicV2 {
             cpu: interface,
             interfaces,
             // With a single CPU the registers read as 0 and are ignored.
-            device_target: if own == 0 { 1 } else { own },
+            first: if own == 0 { 1 } else { own },
             claimed: [0; MAX_INTERFACES],
         })
     }
@@ -164,14 +164,25 @@ impl IrqController for GicV2 {
         }
     }
 
+    fn set_target(&mut self, number: u32, cpu: usize) -> Result<(), IrqError> {
+        let number = Self::valid_intid(number)?;
+        if number < FIRST_SPI {
+            // Every CPU has its own.
+            return Ok(());
+        }
+        let known = self
+            .interfaces
+            .get(cpu)
+            .filter(|interface| **interface != 0);
+        let interface = known.copied().unwrap_or(self.first);
+        let target = Self::byte_offset(TARGET_BYTE_BASE, number)?;
+        self.distributor
+            .write8(target, interface)
+            .map_err(mmio_error)
+    }
+
     fn enable(&mut self, number: u32) -> Result<(), IrqError> {
         let number = Self::valid_intid(number)?;
-        if number >= FIRST_SPI {
-            let target = Self::byte_offset(TARGET_BYTE_BASE, number)?;
-            self.distributor
-                .write8(target, self.device_target)
-                .map_err(mmio_error)?;
-        }
         let (offset, mask) = Self::bank_word(ENABLE_WORD_BASE, number)?;
         let current = self.distributor.read32(offset).map_err(mmio_error)?;
         self.distributor

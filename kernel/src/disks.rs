@@ -45,9 +45,8 @@ pub fn partition(index: usize) -> Option<(usize, Partition)> {
 pub fn start(disks: Vec<Disk>) {
     let count = disks.len();
     let scanned = Arc::new(AtomicUsize::new(0));
-    // The interrupts of all devices arrive at this CPU, so their work stays here.
-    let cpu = cpu::current_id();
-    for (number, disk) in disks.into_iter().enumerate() {
+    // Each disk has a CPU that does its work and takes its interrupts.
+    for ((number, disk), cpu) in disks.into_iter().enumerate().zip(cpus()) {
         let disk = Arc::new(disk);
         let whole = Range::whole(disk.clone());
         let scanned = scanned.clone();
@@ -67,6 +66,23 @@ pub fn start(disks: Vec<Disk>) {
         }
         userland::run_until(SCAN_LIMIT, || scanned.load(Ordering::Acquire) == count);
     }
+}
+
+/// The CPUs in turn, beginning with this one.
+fn cpus() -> impl Iterator<Item = usize> {
+    let first = cpu::current_id();
+    (0..cpu::count())
+        .map(move |offset| (first + offset) % cpu::count())
+        .filter(|id| cpu::is_online(*id))
+        .cycle()
+}
+
+/// Whether every CPU that works for a disk gets the interrupts of that disk.
+#[cfg(feature = "selftest")]
+pub fn interrupts_follow_the_work() -> bool {
+    let count = DISKS.lock().len();
+    let mut cpus = cpus().take(count);
+    count != 0 && cpus.all(|id| framework::irq::taken_from_devices(id) != 0)
 }
 
 async fn scan(number: usize, disk: Range) {

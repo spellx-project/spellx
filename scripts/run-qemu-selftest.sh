@@ -186,6 +186,7 @@ for expected in \
     "selftest: files image=selftest-lz4 checked=true " \
     "started=true pass=true" \
     "selftest: programs on disks pass=true" \
+    "selftest: interrupts of disks pass=true" \
     "selftest: programs on files pass=true" \
     "selftest: no memory failures=" \
     "selftest: journals pass=true" \

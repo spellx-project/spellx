@@ -190,9 +190,14 @@ fn map_interrupt_rejects_invalid_specifiers() -> Result<(), TestError> {
 #[test]
 fn enable_spi_sets_bank_bit_and_routes_to_a_single_cpu() -> Result<(), TestError> {
     let (mut gic, fake_distributor, _cpu) = resources(0x10000, 0x1000)?;
+    gic.set_target(37, 0)?;
     gic.enable(37)?;
     assert_eq!(fake_distributor.read_u32(0x104), Some(1 << 5));
     assert_eq!(fake_distributor.read_u8(0x825), Some(0x01));
+    // Interrupts of a single CPU have a fixed target.
+    gic.set_target(19, 0)?;
+    assert_eq!(fake_distributor.read_u8(0x813), Some(0));
+    assert_eq!(gic.set_target(1020, 0), Err(IrqError::InvalidNumber));
     Ok(())
 }
 
@@ -221,10 +226,14 @@ fn resources_of_third_interface() -> Result<
 }
 
 #[test]
-fn devices_interrupt_the_cpu_that_probed() -> Result<(), TestError> {
+fn an_interrupt_goes_to_the_bit_of_its_cpu() -> Result<(), TestError> {
     let (mut gic, fake_distributor, _cpu) = resources_of_third_interface()?;
-    gic.enable(37)?;
+    let own = framework::cpu::current_id();
+    gic.set_target(37, own)?;
     assert_eq!(fake_distributor.read_u8(0x825), Some(1 << 2));
+    // The bit of the next CPU is not known yet.
+    gic.set_target(38, own + 1)?;
+    assert_eq!(fake_distributor.read_u8(0x826), Some(1 << 2));
     Ok(())
 }
 

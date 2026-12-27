@@ -208,6 +208,11 @@ pub fn device_write(address: u64, input: &[u8]) -> bool {
     true
 }
 
+/// Gives a CPU the number by which the hardware knows it.
+pub fn fake_cpu(id: usize, hardware_id: usize) {
+    crate::cpu::set_hardware_id(id, hardware_id);
+}
+
 pub fn fake_irq(number: u32) -> Irq {
     Irq::new(number)
 }

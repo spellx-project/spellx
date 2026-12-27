@@ -366,6 +366,13 @@ pub fn hardware_id(id: usize) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn set_hardware_id(id: usize, hardware_id: usize) {
+    if let Some(cpu) = PER_CPU.get(id) {
+        cpu.hardware_id.store(hardware_id, Ordering::Release);
+    }
+}
+
 pub fn cluster(id: usize) -> u32 {
     entry(id)
         .map(|cpu| cpu.cluster.load(Ordering::Acquire))

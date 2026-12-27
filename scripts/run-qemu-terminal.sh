@@ -69,11 +69,11 @@ pid="$qemu_PID"
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 : >"$log"
 
-# expect <text>
+# wait_for <text>
 #
-# Waits until the text comes and forgets everything up to it.
+# Waits until the text comes.
 seen=""
-expect() {
+wait_for() {
     local more
     while [[ "$seen" != *"$1"* ]]; do
         # The last line has no end, so this also takes what there is after a moment.
@@ -87,6 +87,13 @@ expect() {
         printf '%s' "$more" >>"$log"
         seen+="${more//$'\r'/}"
     done
+}
+
+# expect <text>
+#
+# Waits until the text comes and forgets everything up to it.
+expect() {
+    wait_for "$1"
     seen="${seen#*"$1"}"
 }
 
@@ -94,9 +101,12 @@ type_keys() {
     printf '%b' "$1" >&4
 }
 
-# The prompt, and an echo after a correction with the backspace key and an arrow.
+# The menu starts at the same time, and its lines must not come between the answers.
+wait_for $' height=240\n'
 expect "SpellX. Type help for a list of commands."
 expect "> "
+
+# An echo after a correction with the backspace key and an arrow.
 type_keys 'ecgi\x7f\x7fho\x1b[A two  words\r'
 expect $'two  words\ntwo  words\n> '
 type_keys 'help\r'

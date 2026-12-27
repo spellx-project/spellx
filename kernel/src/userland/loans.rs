@@ -93,8 +93,8 @@ pub fn release(object: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
     }
 }
 
-/// The loan through which a file, a directory or a partition was opened. It is over for them
-/// too when it ends.
+/// The loan through which a file, a directory or a partition was opened, or a program is watched.
+/// It is over for them too when it ends.
 pub struct Through(ObjectKey);
 
 impl Drop for Through {
@@ -113,12 +113,17 @@ impl Through {
         add_ref(lent);
         Some(Self(lent))
     }
+
+    pub(super) fn object(&self) -> ObjectKey {
+        self.0
+    }
 }
 
 fn opened_through(object: ObjectKey) -> Option<ObjectKey> {
     match object.kind {
         ObjectKind::Block => get_block(object.slot)?.through.as_ref().map(|lent| lent.0),
         ObjectKind::Node => get_node(object.slot)?.through.as_ref().map(|lent| lent.0),
+        ObjectKind::Watch => watches::through(object.slot),
         _ => None,
     }
 }
@@ -209,6 +214,7 @@ fn end(loan: &Loan) -> Option<ObjectKey> {
     if loan.mapped.load(Ordering::Relaxed) {
         unmap_ended();
     }
+    watches::end_revoked();
     Some(target)
 }
 

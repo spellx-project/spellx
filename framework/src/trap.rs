@@ -7,11 +7,23 @@
 use core::fmt::{self, Write};
 
 use crate::log::Text;
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+use crate::user_abi::Registers;
+
+mod user_fault;
+pub use user_fault::UserFault;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 use crate::arch::aarch64;
 #[cfg(all(target_os = "none", target_arch = "riscv64"))]
 use crate::arch::riscv64;
+
+/// N, Z, C and V.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+const AARCH64_FLAGS: u64 = 0xf000_0000;
 
 /// The registers a trap saves. The entry and return code in `trap/aarch64.S` and
 /// `user/aarch64.S` use these offsets.
@@ -218,6 +230,70 @@ impl TrapFrame {
         }
     }
 
+    /// All that the program can see.
+    pub fn registers(&self) -> Registers {
+        let mut general = [0; 32];
+        for (slot, value) in general.iter_mut().zip(&self.regs) {
+            *slot = *value as u64;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let [.., last] = &mut general;
+            *last = self.sp as u64;
+            Registers {
+                general,
+                program_counter: self.pc as u64,
+                flags: self.pstate as u64 & AARCH64_FLAGS,
+                thread_pointer: self.thread_pointer as u64,
+                float_control: self.fpcr as u32,
+                float_status: self.fpsr as u32,
+                float: self.simd,
+            }
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let [_, _, stack, ..] = &mut general;
+            *stack = self.sp as u64;
+            Registers {
+                general,
+                program_counter: self.pc as u64,
+                flags: 0,
+                thread_pointer: 0,
+                float_control: self.fcsr as u32,
+                float_status: 0,
+                float: self.float.map(|value| [value, 0]),
+            }
+        }
+    }
+
+    /// Takes over what a program may set itself. The rest of the state stays as it is, so that
+    /// nobody gets into the kernel this way.
+    pub fn set_registers(&mut self, registers: &Registers) {
+        for (slot, value) in self.regs.iter_mut().zip(&registers.general) {
+            *slot = *value as usize;
+        }
+        self.pc = registers.program_counter as usize;
+        #[cfg(target_arch = "aarch64")]
+        {
+            let [.., stack] = registers.general;
+            self.sp = stack as usize;
+            let flags = registers.flags & AARCH64_FLAGS;
+            self.pstate = self.pstate & !(AARCH64_FLAGS as usize) | flags as usize;
+            self.thread_pointer = registers.thread_pointer as usize;
+            self.fpcr = registers.float_control as usize;
+            self.fpsr = registers.float_status as usize;
+            self.simd = registers.float;
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let [_, _, stack, ..] = registers.general;
+            self.sp = stack as usize;
+            // The rounding mode and the flags of exceptions.
+            self.fcsr = registers.float_control as usize & 0xff;
+            self.float = registers.float.map(|[value, _]| value);
+        }
+    }
+
     pub fn is_user(&self) -> bool {
         #[cfg(target_arch = "aarch64")]
         {
@@ -255,7 +331,7 @@ pub(crate) fn kernel_state() -> usize {
 pub enum UserEvent {
     Syscall,
     Interrupt,
-    Fault,
+    Fault(UserFault),
 }
 
 #[cfg(all(
@@ -299,21 +375,12 @@ fn dispatch_user_trap(frame: &mut TrapFrame, event: UserEvent) {
         Some(handler) => handler(frame, event),
         None => UserAction::Leave,
     };
-    if event == UserEvent::Fault || action == UserAction::Leave {
+    if action == UserAction::Leave {
         crate::user::leave_user();
     }
 }
 
 type FaultBuffer = Text<4096>;
-
-#[cfg(all(
-    target_os = "none",
-    any(target_arch = "aarch64", target_arch = "riscv64")
-))]
-fn warn_about_program(report: &FaultBuffer) {
-    let text = core::str::from_utf8(report.as_bytes()).unwrap_or("fault");
-    crate::warning!("program", "{text}");
-}
 
 /// Installs the trap vectors on the current CPU, which must be bound to its
 /// per-CPU record.
@@ -357,22 +424,14 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame, kind: usize) {
         }
         return;
     }
-    if kind == 3 {
-        handle_aarch64_lower_sync(frame);
+    if kind == 3 && (aarch64::read_esr_el1() >> 26) & 0x3f == 0x15 {
+        dispatch_user_trap(frame, UserEvent::Syscall);
         return;
     }
-    if kind == 5 {
-        let mut report = FaultBuffer::new();
-        let far = aarch64::read_far_el1();
-        report_line(
-            &mut report,
-            &format_args!(
-                "user fault: sError at 0x{far:016x} pc=0x{:016x} mode=EL0",
-                frame.pc
-            ),
-        );
-        warn_about_program(&report);
-        dispatch_user_trap(frame, UserEvent::Fault);
+    if kind == 3 || kind == 5 {
+        let cause = aarch64::read_esr_el1();
+        let fault = UserFault::new(cause, aarch64::read_far_el1(), frame.pc);
+        dispatch_user_trap(frame, UserEvent::Fault(fault));
         return;
     }
     let mut report = FaultBuffer::new();
@@ -420,109 +479,13 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
             dispatch_user_trap(frame, UserEvent::Syscall);
             return;
         }
-        let mut report = FaultBuffer::new();
-        write_riscv_user_fault(&mut report, code, riscv64::read_stval(), frame.pc);
-        warn_about_program(&report);
-        dispatch_user_trap(frame, UserEvent::Fault);
+        let fault = UserFault::new(code, riscv64::read_stval(), frame.pc);
+        dispatch_user_trap(frame, UserEvent::Fault(fault));
         return;
     }
     let mut report = FaultBuffer::new();
     report_riscv(&mut report, frame, scause, riscv64::read_stval());
     crate::panic::stop(report, |report| crate::backtrace::write_trap(report, frame));
-}
-
-#[cfg(all(target_os = "none", target_arch = "aarch64"))]
-fn handle_aarch64_lower_sync(frame: &mut TrapFrame) {
-    let esr = aarch64::read_esr_el1();
-    let far = aarch64::read_far_el1();
-    let ec = (esr >> 26) & 0x3f;
-    let iss = esr & 0x01ff_ffff;
-    if ec == 0x15 {
-        dispatch_user_trap(frame, UserEvent::Syscall);
-        return;
-    }
-    let mut report = FaultBuffer::new();
-    match ec {
-        0x24 | 0x25 => {
-            let reason = abort_reason(iss & 0x3f);
-            report_line(
-                &mut report,
-                &format_args!(
-                    "user fault: data abort ({reason}) at 0x{far:016x} pc=0x{:016x} mode=EL0",
-                    frame.pc
-                ),
-            );
-        }
-        0x20 | 0x21 => {
-            let reason = abort_reason(iss & 0x3f);
-            report_line(
-                &mut report,
-                &format_args!(
-                    "user fault: instruction abort ({reason}) at 0x{far:016x} pc=0x{:016x} mode=EL0",
-                    frame.pc
-                ),
-            );
-        }
-        0x22 => report_line(
-            &mut report,
-            &format_args!(
-                "user fault: instruction alignment at 0x{:016x} pc=0x{:016x} mode=EL0",
-                frame.pc, frame.pc
-            ),
-        ),
-        0x26 => report_line(
-            &mut report,
-            &format_args!(
-                "user fault: data alignment at 0x{far:016x} pc=0x{:016x} mode=EL0",
-                frame.pc
-            ),
-        ),
-        0x2f => report_line(
-            &mut report,
-            &format_args!(
-                "user fault: sError at 0x{far:016x} pc=0x{:016x} mode=EL0",
-                frame.pc
-            ),
-        ),
-        0x00 | 0x07 | 0x18 => report_line(
-            &mut report,
-            &format_args!(
-                "user fault: undefined instruction at 0x0 pc=0x{:016x} mode=EL0",
-                frame.pc
-            ),
-        ),
-        _ => report_line(
-            &mut report,
-            &format_args!(
-                "user fault: unexpected exception (ec=0x{ec:02x}) at 0x{far:016x} pc=0x{:016x} mode=EL0",
-                frame.pc
-            ),
-        ),
-    }
-    warn_about_program(&report);
-    dispatch_user_trap(frame, UserEvent::Fault);
-}
-
-#[cfg(all(target_os = "none", target_arch = "riscv64"))]
-fn write_riscv_user_fault(report: &mut FaultBuffer, code: u64, stval: u64, pc: usize) {
-    let name = match code {
-        0 => "instruction address misaligned",
-        1 => "instruction access fault",
-        2 => "illegal instruction",
-        3 => "breakpoint",
-        4 => "load address misaligned",
-        5 => "load access fault",
-        6 => "store address misaligned",
-        7 => "store access fault",
-        12 => "instruction page fault",
-        13 => "load page fault",
-        15 => "store page fault",
-        _ => "unexpected exception",
-    };
-    let _ = writeln!(
-        report,
-        "user fault: {name} at 0x{stval:016x} pc=0x{pc:016x} mode=U"
-    );
 }
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]

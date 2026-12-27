@@ -41,9 +41,12 @@ mod cpus;
 mod lending;
 mod loans;
 mod reserving;
+mod watches;
 pub use loans::Through;
 
-const PROCESS_DEFAULT_RIGHTS: u32 = RIGHT_WAIT | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
+/// Whoever can both read and write may watch it.
+const PROCESS_DEFAULT_RIGHTS: u32 =
+    RIGHT_READ | RIGHT_WRITE | RIGHT_WAIT | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const GROUP_ALLOWED_RIGHTS: u32 =
     RIGHT_READ | RIGHT_WRITE | RIGHT_KILL | RIGHT_DUPLICATE | RIGHT_TRANSFER;
 const THREAD_ALLOWED_RIGHTS: u32 = RIGHT_WAIT | RIGHT_DUPLICATE | RIGHT_TRANSFER;
@@ -197,6 +200,7 @@ fn allowed_rights(kind: ObjectKind) -> u32 {
         ObjectKind::Disks | ObjectKind::Block => BLOCK_ALLOWED_RIGHTS,
         ObjectKind::Node => NODE_ALLOWED_RIGHTS,
         ObjectKind::Cpus => CPUS_ALLOWED_RIGHTS,
+        ObjectKind::Watch => watches::ALLOWED_RIGHTS,
         // The handle itself has at most the rights of the original.
         ObjectKind::Lent | ObjectKind::Loan => RIGHTS_MASK,
     }
@@ -219,6 +223,8 @@ enum ObjectKind {
     Block,
     /// A file or a directory.
     Node,
+    /// Handles the faults of a process.
+    Watch,
     /// What was lent.
     Lent,
     /// The right to take it back.
@@ -636,6 +642,8 @@ enum PendingOp {
         /// Number of the thread that it waits for, or 0.
         owner: u32,
     },
+    /// The answer of whoever watches the program.
+    Fault,
 }
 
 impl PendingOp {
@@ -646,7 +654,7 @@ impl PendingOp {
             Self::ProcessWait { target } => Some(*target),
             Self::EventWait { event } => Some(*event),
             Self::RingWait { ring, .. } => Some(*ring),
-            Self::Sleep { .. } | Self::Address { .. } => None,
+            Self::Sleep { .. } | Self::Address { .. } | Self::Fault => None,
         }
     }
 
@@ -725,6 +733,7 @@ struct ProcessStateData {
     ending: Option<End>,
     /// All threads have ended, and nothing of the process is left but this.
     ended: Option<End>,
+    watch: Option<SlabKey>,
     /// The operations by their sequence number.
     ring_pending: BTreeMap<u64, RingPending>,
     ring_sequence: u64,
@@ -894,6 +903,7 @@ impl ProcessObject {
             state: SpinLock::new(ProcessStateData {
                 ending: None,
                 ended: None,
+                watch: None,
                 ring_pending: BTreeMap::new(),
                 ring_sequence: 0,
                 ring_room: 0,
@@ -1289,6 +1299,7 @@ fn object_exists(key: ObjectKey) -> bool {
         ObjectKind::Block => BLOCKS.lock().contains(key.slot),
         ObjectKind::Node => NODES.lock().contains(key.slot),
         ObjectKind::Lent | ObjectKind::Loan => loans::exists(key.slot),
+        ObjectKind::Watch => watches::exists(key.slot),
     }
 }
 
@@ -1340,6 +1351,7 @@ fn add_ref(key: ObjectKey) {
             }
         }
         ObjectKind::Lent | ObjectKind::Loan => loans::add_ref(key),
+        ObjectKind::Watch => watches::add_ref(key.slot),
         ObjectKind::AddressSpace | ObjectKind::Disks | ObjectKind::Cpus => {}
     }
 }
@@ -1470,6 +1482,7 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
             }
         }
         ObjectKind::Lent | ObjectKind::Loan => loans::release(key, orphaned),
+        ObjectKind::Watch => watches::release(key.slot),
         ObjectKind::AddressSpace | ObjectKind::Disks | ObjectKind::Cpus => {}
     }
 }
@@ -2549,8 +2562,10 @@ fn take_signal(event: &EventObject) -> bool {
         .is_ok()
 }
 
-fn wake_event_waiters(event: ObjectKey) {
+/// Adds a signal, unless the event is gone.
+fn signal_event(event: ObjectKey) {
     if let Some(event_object) = get_event(event.slot) {
+        event_object.signaled.fetch_add(1, Ordering::AcqRel);
         wake_waiters_of(&event_object, event);
     }
 }
@@ -2577,6 +2592,11 @@ fn make_runnable(state: &mut ThreadStateData, result: usize) -> usize {
     if let Some(frame) = state.saved_frame.as_mut() {
         frame.set_result(result, 0);
     }
+    go_on(state)
+}
+
+/// Lets a blocked thread go on with the registers that it has.
+fn go_on(state: &mut ThreadStateData) -> usize {
     state.pending = None;
     state.lent = None;
     state.state = ThreadState::Runnable;
@@ -3141,14 +3161,15 @@ enum DispatchOutcome {
 fn user_trap_handler(frame: &mut TrapFrame, event: UserEvent) -> UserAction {
     let cpu = cpu::current_id();
     match event {
-        UserEvent::Fault => {
+        UserEvent::Fault(fault) => {
             if let Some(thread) = current_thread(cpu) {
-                let end = End {
-                    code: EXIT_FAULT,
-                    faulted: true,
-                };
-                end_process(&thread.process, end);
-                thread.state.lock().leaving = true;
+                if !fault.is_hardware_error() && watches::stop(&thread, frame, fault) {
+                    // The mark can have come before the thread was seen to wait.
+                    wake_ending(&thread);
+                } else {
+                    watches::end_after_fault(&thread.process, &fault);
+                    thread.state.lock().leaving = true;
+                }
             }
             UserAction::Leave
         }
@@ -3382,6 +3403,28 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
         }
         SYSCALL_CPU_INFO => {
             DispatchOutcome::Return(cpu_info(args).unwrap_or_else(SyscallReturn::error))
+        }
+        SYSCALL_PROCESS_WATCH => DispatchOutcome::Return(match watches::create(process, args) {
+            Ok(handle) => SyscallReturn::ok(handle as i64),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_FAULT_READ => DispatchOutcome::Return(match watches::read_fault(process, args) {
+            Ok(number) => SyscallReturn::ok(number),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_FAULT_ANSWER => DispatchOutcome::Return(match watches::answer(process, args) {
+            Ok(()) => SyscallReturn::ok(0),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_WATCH_READ => DispatchOutcome::Return(match watches::read_memory(process, args) {
+            Ok(length) => SyscallReturn::ok(length),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_WATCH_WRITE => {
+            DispatchOutcome::Return(match watches::write_memory(process, args) {
+                Ok(length) => SyscallReturn::ok(length),
+                Err(error) => SyscallReturn::error(error),
+            })
         }
         SYSCALL_ADDRESS_WAIT => addresses::syscall_wait(&thread, frame, args),
         SYSCALL_ADDRESS_WAKE => DispatchOutcome::Return(match addresses::wake(process, args) {
@@ -3876,7 +3919,7 @@ fn syscall_event_signal(process: &ProcessObject, args: [usize; 6]) -> DispatchOu
         return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
     };
     event_object.signaled.fetch_add(1, Ordering::AcqRel);
-    wake_event_waiters(event);
+    wake_waiters_of(&event_object, event);
     DispatchOutcome::Return(SyscallReturn::ok(0))
 }
 
@@ -5663,6 +5706,7 @@ pub fn warm_up() {
         })
         .collect::<Vec<_>>();
     loans::warm_up(OTHER_OBJECTS);
+    watches::warm_up(PROGRAMS);
     addresses::warm_up(32);
     let initramfs_keys = (0..4)
         .filter_map(|_| {
@@ -6670,6 +6714,12 @@ pub fn run_threads_scenario(child_image: &'static [u8]) -> (i64, bool) {
     run_with_image(child_image, 100)
 }
 
+/// A program that handles the faults of others.
+#[cfg(feature = "selftest")]
+pub fn run_watching_scenario(child_image: &'static [u8]) -> (i64, bool) {
+    run_with_image(child_image, 113)
+}
+
 /// Programs that ask for random numbers at the same time.
 #[cfg(feature = "selftest")]
 pub fn run_random_scenario(child_image: &'static [u8]) -> (i64, bool) {
@@ -6716,6 +6766,7 @@ fn run_with_handles(
             CHANNELS.lock().len(),
             EVENTS.lock().len(),
             loans::count(),
+            watches::count(),
         )
     };
     let before = count();

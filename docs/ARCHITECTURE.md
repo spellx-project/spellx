@@ -402,7 +402,8 @@ of what it does not show stay in memory, and follow the report if the kernel fai
 In the code, `framework::warning!("disk", "...")` writes a warning. A message never holds what a person
 types or what a program keeps for itself.
 
-**A program does something forbidden.** The kernel ends it, prints one line and goes on.
+**A program does something forbidden.** The kernel ends it, prints one line and goes on. If another program watches it
+(`kernel/src/userland/watches.rs`, RFC 0023), only the thread stops, and the watcher decides.
 
 **The kernel itself faults or panics.** It prints the reason, the registers and the calls that led
 there, and stops:

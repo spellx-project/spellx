@@ -282,6 +282,57 @@ pub fn process_wait(handle: u64) -> Result<i64, i64> {
     Ok(result(first)? as i64)
 }
 
+/// Handles the faults of a process from now on, instead of ending it. The event gets a signal for
+/// each one. Needs READ and WRITE. Close the handle to stop watching, which ends the process if a
+/// thread of it is stopped.
+pub fn process_watch(process: u64, event: u64) -> Result<u64, i64> {
+    result(syscall_raw(abi::SYSCALL_PROCESS_WATCH, process, event, 0, 0, 0, 0).0)
+}
+
+/// Returns the oldest fault that nobody has read yet, or `ERR_NOT_FOUND`. The thread waits for
+/// `fault_continue` or `fault_end`.
+pub fn fault_read(watch: u64) -> Result<abi::Fault, i64> {
+    let mut bytes = [0u8; abi::FAULT_SIZE];
+    let buffer = bytes.as_mut_ptr() as u64;
+    result(syscall_raw(abi::SYSCALL_FAULT_READ, watch, buffer, 0, 0, 0, 0).0)?;
+    abi::Fault::from_bytes(&bytes).ok_or(abi::ERR_INVALID_ARGUMENT)
+}
+
+/// Lets a stopped thread repeat its instruction, with other registers if they are given.
+pub fn fault_continue(
+    watch: u64,
+    thread: u32,
+    registers: Option<&abi::Registers>,
+) -> Result<(), i64> {
+    let bytes = registers.map(abi::Registers::to_bytes);
+    let pointer = bytes.as_ref().map_or(0, |bytes| bytes.as_ptr() as u64);
+    answer(watch, thread, abi::FAULT_CONTINUE, pointer)
+}
+
+/// Ends the process of a stopped thread as if nobody had watched it.
+pub fn fault_end(watch: u64, thread: u32) -> Result<(), i64> {
+    answer(watch, thread, abi::FAULT_END, 0)
+}
+
+fn answer(watch: u64, thread: u32, action: u64, registers: u64) -> Result<(), i64> {
+    let number = abi::SYSCALL_FAULT_ANSWER;
+    result(syscall_raw(number, watch, u64::from(thread), action, registers, 0, 0).0).map(|_| ())
+}
+
+/// Copies memory of a watched process, which it has to be able to read itself.
+pub fn watch_read(watch: u64, address: u64, buffer: &mut [u8]) -> Result<(), i64> {
+    let (pointer, length) = (buffer.as_mut_ptr() as u64, buffer.len() as u64);
+    let number = abi::SYSCALL_WATCH_READ;
+    result(syscall_raw(number, watch, address, pointer, length, 0, 0).0).map(|_| ())
+}
+
+/// Changes memory of a watched process, which it has to be able to write itself.
+pub fn watch_write(watch: u64, address: u64, bytes: &[u8]) -> Result<(), i64> {
+    let (pointer, length) = (bytes.as_ptr() as u64, bytes.len() as u64);
+    let number = abi::SYSCALL_WATCH_WRITE;
+    result(syscall_raw(number, watch, address, pointer, length, 0, 0).0).map(|_| ())
+}
+
 pub fn yield_now() -> Result<(), i64> {
     let (first, _) = syscall_raw(abi::SYSCALL_YIELD, 0, 0, 0, 0, 0, 0);
     result(first).map(|_| ())

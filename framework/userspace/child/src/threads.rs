@@ -38,7 +38,7 @@ const SWITCHES_CPUS: u64 = 112;
 pub const LAST: u64 = SWITCHES_CPUS;
 
 const STACK: usize = 16 * 1024;
-const THREADS: usize = 8;
+pub const THREADS: usize = 8;
 
 /// Both numbers always change together.
 static PAIR: Mutex<(u64, u64)> = Mutex::new((0, 0));
@@ -93,7 +93,7 @@ pub fn run(which: u64) -> ! {
     }
 }
 
-fn start_all(entry: extern "C" fn(u64) -> !) -> Result<[Thread; THREADS], i64> {
+pub fn start_all(entry: extern "C" fn(u64) -> !) -> Result<[Thread; THREADS], i64> {
     let mut started = [const { None }; THREADS];
     for (number, slot) in started.iter_mut().enumerate() {
         *slot = Some(Thread::start(entry, number as u64, STACK)?);
@@ -860,7 +860,7 @@ extern "C" fn plays_sound(_: u64) -> ! {
 }
 
 /// Ends with the number of the first check that has failed, or with 0.
-fn run_checks(checks: impl FnOnce(&mut dyn FnMut(i64, bool)) -> Result<(), i64>) -> ! {
+pub fn run_checks(checks: impl FnOnce(&mut dyn FnMut(i64, bool)) -> Result<(), i64>) -> ! {
     let mut failed = 0;
     let mut check = |number: i64, pass: bool| {
         if !pass && failed == 0 {

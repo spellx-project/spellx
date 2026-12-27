@@ -6,6 +6,7 @@
 #![no_main]
 
 mod threads;
+mod watch;
 
 use runtime::abi;
 
@@ -56,6 +57,7 @@ fn main(arg: u64) -> ! {
         72 => run_random_user(),
         RANDOM_SENDER => run_random_sender(),
         threads::ALL..=threads::LAST => threads::run(arg),
+        watch::ALL..=watch::LAST => watch::run(arg),
         LARGE_EXIT_CODE => runtime::exit(0x1_0005),
         _ if arg & 0xff == CROWD_MEMBER => run_crowd_member(arg >> 8),
         _ => runtime::exit(2),
@@ -1747,13 +1749,14 @@ fn call_at_random(
     for _ in 0..rounds {
         // The calls that end or start something are left out, and so are those that wait: read
         // and the two waits.
-        let number = match random.below(33) {
+        let number = match random.below(38) {
             0 | 3 | 11 | 14 => 1,
             value if value <= abi::SYSCALL_RANDOM_FILL => value,
             29 => abi::SYSCALL_ADDRESS_WAKE,
             30 => abi::SYSCALL_THREAD_PRIORITY,
             31 => abi::SYSCALL_THREAD_RESERVE,
             32 => abi::SYSCALL_THREAD_CPUS,
+            value @ 33..=37 => value - 33 + abi::SYSCALL_PROCESS_WATCH,
             _ => random.next(),
         };
         let mut args = [0u64; 6];
@@ -1776,7 +1779,7 @@ fn call_at_random(
         if matches!(number, 1 | 27) && first > 0 {
             let _ = runtime::handle_close(second);
         }
-        if first > 0 && matches!(number, 1 | 4 | 7 | 10 | 20 | 23 | 27) {
+        if first > 0 && matches!(number, 1 | 4 | 7 | 10 | 20 | 23 | 27 | 38) {
             if let Some(slot) = handles.get_mut(random.below(8) as usize) {
                 let _ = runtime::handle_close(*slot);
                 *slot = first as u64;
@@ -3076,6 +3079,18 @@ fn use_everything(failures: &mut i64) -> Result<bool, i64> {
     })?;
     let thread = twice(failures, threads::start_one)?;
     thread.wait()?;
+    let copy = twice(failures, || runtime::handle_duplicate(abi::initial_handle(2), execute))?;
+    let ready = twice(failures, runtime::event_create)?;
+    let given = twice(failures, || runtime::handle_duplicate(ready, EVENT_RIGHTS))?;
+    let program = twice(failures, || runtime::spawn(copy, &[given], watch::FAULTS))?;
+    let watching = twice(failures, || runtime::process_watch(program, ready))?;
+    runtime::handle_close(watching)?;
+    let watching = twice(failures, || runtime::process_watch(program, handles[0]))?;
+    runtime::event_signal(ready)?;
+    // Without memory for its place in the list, it ends at once.
+    runtime::sleep_until(runtime::clock_read() + 1_000_000, 0)?;
+    runtime::handle_close(watching)?;
+    ok &= runtime::process_wait(program)? == abi::EXIT_FAULT;
     let program = twice(failures, || runtime::spawn(image, &[], LARGE_EXIT_CODE))?;
     ok &= runtime::process_wait(program)? == 5;
     Ok(ok)

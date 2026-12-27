@@ -60,7 +60,7 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 
 | Object | Purpose | Comes from | Possible rights |
 |---|---|---|---|
-| Process | a running program | `spawn` | DUPLICATE, TRANSFER, WAIT, KILL |
+| Process | a running program | `spawn` | READ, WRITE, DUPLICATE, TRANSFER, WAIT, KILL |
 | Thread | one [thread](#threads) of a program | `thread_create` | DUPLICATE, TRANSFER, WAIT |
 | Group | several programs that are limited or ended together | `group_create` | READ, WRITE, DUPLICATE, TRANSFER, KILL |
 | Channel | one end of a connection for messages | `channel_create` | READ, WRITE, DUPLICATE, TRANSFER |
@@ -70,6 +70,7 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 | Disks | all partitions | the kernel, for `init` | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE |
 | Cpus | which CPUs are on | the kernel, for `init` | WRITE, DUPLICATE, TRANSFER |
 | Block | one partition | `partition_open` | READ, WRITE, DUPLICATE, TRANSFER, EXECUTE |
+| Watch | the way to handle the faults of a process | `process_watch` | READ, WRITE, DUPLICATE, TRANSFER |
 | Loan | the way to take back a lent handle | `handle_lend` | DUPLICATE, TRANSFER, KILL |
 | Node | a file or a directory | a [ring](rings.md#files-and-directories) | READ, DUPLICATE, TRANSFER, EXECUTE |
 
@@ -110,7 +111,8 @@ its parent lists and with nothing else, and with one thread. It can start more, 
 
 It ends when it calls `exit`, when it does something that the CPU refuses, or when somebody with the
 KILL right ends it. A crash prints one line and leaves everything else running. Whoever has a handle
-with WAIT learns the exit code: 254 after a crash, 253 when somebody has ended the process.
+with WAIT learns the exit code: 254 after a crash, 253 when somebody has ended the process. Another program
+can look at a crash first, see [Watching a program](#watching-a-program).
 
 Every process belongs to the group of its parent, or to one that the parent chose. It cannot leave.
 Groups can lie inside each other, eight deep. For a group, whoever has KILL can
@@ -156,6 +158,23 @@ The kernel chooses the CPU for a thread. If the program knows better, it limits 
 A program with the handle for all CPUs switches some of them off and on again with `cpus_use`, for example to save
 power. Threads do not notice, except that they get less time: one whose CPUs are all off runs on the first CPU
 until one of them is back. See [RFC 0022](rfc/0022-switching-cpus-off.md).
+
+### Watching a program
+
+With a handle for a process that has READ and WRITE, `process_watch` makes a Watch. From then on, a thread of this
+process that does something that the CPU refuses stops, and the event of the watcher gets a signal. The watcher
+
+1. gets the reason, the address and all registers with `fault_read`,
+2. looks at the memory with `watch_read`, or changes it with `watch_write`,
+3. lets the thread go on with `fault_answer`, with the same registers or others, or ends the program.
+
+This is enough for a program that reports crashes, for one that emulates an instruction, and for the first
+half of a debugger: `brk` or `ebreak` in the code stops there. Setting breakpoints in a program that runs, or stopping
+it at any moment, is not possible yet.
+
+If the watcher ends or closes its last handle, a program that is stopped at this moment ends like after any
+crash. A Watch gives access to everything that the other program knows, so leave out READ and WRITE when you pass on a handle
+for a process. See [RFC 0023](rfc/0023-watching-a-program.md).
 
 ### Partitions
 

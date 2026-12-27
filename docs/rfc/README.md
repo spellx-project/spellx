@@ -32,6 +32,7 @@ in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md)
 | [0020](0020-reserved-time.md) | A thread reserves time of a CPU in every period | in use |
 | [0021](0021-choosing-cpus.md) | Threads choose their CPUs, and interrupts follow the work | in use |
 | [0022](0022-switching-cpus-off.md) | A program chooses which CPUs are on | in use, not tried on a device |
+| [0023](0023-watching-a-program.md) | A program handles the faults of another one | in use |
 
 ## Writing one
 

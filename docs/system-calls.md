@@ -167,6 +167,61 @@ much room the program has. The received handles are new ones, and their numbers 
 | `ERR_NO_SPACE` | more than 8 handles, or the group has as many programs as it may |
 | `ERR_CANCELED` | the group has been ended |
 
+## Faults of other programs
+
+| No. | Call | Needs | Result |
+|---|---|---|---|
+| 38 | `process_watch` (`process`, `event`) | READ, WRITE | the handle |
+| 39 | `fault_read` (`watch`, `fault`) | READ | the number of the thread |
+| 40 | `fault_answer` (`watch`, `thread`, `action`, `registers`) | WRITE | 0 |
+| 41 | `watch_read` (`watch`, `address`, `buffer`, `length`) | READ | `length` |
+| 42 | `watch_write` (`watch`, `address`, `buffer`, `length`) | WRITE | `length` |
+
+- After `process_watch`, a fault stops the thread, and `event`, which needs SIGNAL, gets a signal. The call fails with
+  `ERR_NO_SPACE` if somebody else watches the process.
+- `fault_read` writes the oldest fault that nobody has read yet to `fault`. It fails with `ERR_NOT_FOUND` if there is
+  none, and never waits.
+- `fault_answer` is for a thread whose fault was read, otherwise it fails with `ERR_NOT_FOUND`. `action` is
+  `FAULT_END`, 0, to end the program with the exit code 254, or `FAULT_CONTINUE`, 1. Then `registers` points to new
+  registers, or is 0 for those that the thread has. It repeats the instruction at its program counter.
+- `watch_read` and `watch_write` copy up to 64 KiB from and to `address` in the other program, as far as it could do
+  that itself. Its code cannot be changed.
+
+When the program has ended, all of them fail with `ERR_CANCELED`. Closing the last handle for the Watch, or the end of
+the loan if the process was lent, ends the program if one of its threads is stopped.
+
+`fault_read` writes this description:
+
+| Offset | Size | Field | Content |
+|---|---|---|---|
+| 0 | 4 | `thread` | the number of the thread |
+| 4 | 4 | `kind` | what it did, see below |
+| 8 | 8 | `address` | the memory that it wanted to use, or the instruction |
+| 16 | 800 | `registers` | as follows |
+
+The registers have the same places on both architectures. What one of them does not have is 0, and new values
+for it are ignored.
+
+| Offset | Size | Field | AArch64 | RISC-V |
+|---|---|---|---|---|
+| 0 | 256 | `general` | `x0` to `x30`, `sp` | `x0` to `x31` |
+| 256 | 8 | `program_counter` | `pc` | `pc` |
+| 264 | 8 | `flags` | N, Z, C and V, in bits 31 to 28 | |
+| 272 | 8 | `thread_pointer` | `TPIDR_EL0` | |
+| 280 | 4 | `float_control` | `FPCR` | `fcsr` |
+| 284 | 4 | `float_status` | `FPSR` | |
+| 288 | 512 | `float` | `v0` to `v31`, 16 bytes each | `f0` to `f31`, in the first 8 bytes of 16 |
+
+| `kind` | Name | The thread |
+|---|---|---|
+| 1 | `FAULT_READ` | read memory that it does not have |
+| 2 | `FAULT_WRITE` | wrote to memory that it does not have or may only read |
+| 3 | `FAULT_EXECUTE` | jumped to something that is no code |
+| 4 | `FAULT_ALIGNMENT` | used an address that is no multiple of what it has to be |
+| 5 | `FAULT_INSTRUCTION` | executed an instruction that does not exist or is not allowed |
+| 6 | `FAULT_BREAKPOINT` | reached `brk` or `ebreak` |
+| 7 | `FAULT_OTHER` | did something else |
+
 ## Groups
 
 | No. | Call | Needs | Result |

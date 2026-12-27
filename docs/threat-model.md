@@ -25,7 +25,7 @@ handles that it was given, and other programs may help it.
 
 | It tries to | What stops it |
 |---|---|
-| read or write the memory of the kernel or of another program | Every program has its own page tables. The kernel copies data itself and [never follows an address](programs.md#what-the-kernel-checks) from a program |
+| read or write the memory of the kernel or of another program | Every program has its own page tables. The kernel copies data itself and [never follows an address](programs.md#what-the-kernel-checks) from a program. Only whoever has started a program can [watch](programs.md#watching-a-program) it, or pass this right on |
 | find data that somebody else left behind | Memory is filled with zeros before a program gets it, and the registers of a new program are zero |
 | use an object that nobody gave it | Objects have no names. A number of a [handle](programs.md#handles) means something only in its own program, and nothing can add a right to a handle |
 | keep something that was only lent | The [loan](programs.md#lending) ends for all copies, and memory disappears from the program |

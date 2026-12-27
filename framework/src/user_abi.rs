@@ -42,6 +42,11 @@ pub const SYSCALL_THREAD_RESERVE: u64 = 34;
 pub const SYSCALL_THREAD_CPUS: u64 = 35;
 pub const SYSCALL_CPU_INFO: u64 = 36;
 pub const SYSCALL_CPUS_USE: u64 = 37;
+pub const SYSCALL_PROCESS_WATCH: u64 = 38;
+pub const SYSCALL_FAULT_READ: u64 = 39;
+pub const SYSCALL_FAULT_ANSWER: u64 = 40;
+pub const SYSCALL_WATCH_READ: u64 = 41;
+pub const SYSCALL_WATCH_WRITE: u64 = 42;
 
 /// What `group_limit` and `group_usage` speak of: bytes of memory, programs that run, and the
 /// time that threads have reserved, in thousandths of a CPU. Only `group_usage` knows the time
@@ -318,6 +323,111 @@ impl PartitionInfo {
             id: bytes.get(32..48)?.try_into().ok()?,
             name_length: read_u32(bytes, 48)?,
             name: bytes.get(PARTITION_NAME_OFFSET..)?.try_into().ok()?,
+        })
+    }
+}
+
+/// What a thread did that the CPU refused. The last one stands for all that has no name here.
+pub const FAULT_READ: u32 = 1;
+pub const FAULT_WRITE: u32 = 2;
+pub const FAULT_EXECUTE: u32 = 3;
+pub const FAULT_ALIGNMENT: u32 = 4;
+pub const FAULT_INSTRUCTION: u32 = 5;
+pub const FAULT_BREAKPOINT: u32 = 6;
+pub const FAULT_OTHER: u32 = 7;
+
+/// For `fault_answer`: the program ends as if nobody had watched it, or the thread goes on.
+pub const FAULT_END: u64 = 0;
+pub const FAULT_CONTINUE: u64 = 1;
+
+pub const REGISTERS_SIZE: usize = 800;
+pub const FAULT_SIZE: usize = 16 + REGISTERS_SIZE;
+
+/// All that a thread has in the CPU. What an architecture does not have is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registers {
+    /// `x0` to `x30` and the stack pointer, or `x0` to `x31`.
+    pub general: [u64; 32],
+    pub program_counter: u64,
+    /// The results of comparisons in the highest four of the lower 32 bits. Only on AArch64.
+    pub flags: u64,
+    /// `TPIDR_EL0`. On RISC-V, it is one of the general registers.
+    pub thread_pointer: u64,
+    /// `FPCR` or `fcsr`.
+    pub float_control: u32,
+    /// `FPSR`.
+    pub float_status: u32,
+    /// Each with the lower half first. The registers of RISC-V have no upper one.
+    pub float: [[u64; 2]; 32],
+}
+
+impl Registers {
+    const FLOAT_OFFSET: usize = 288;
+
+    pub fn to_bytes(&self) -> [u8; REGISTERS_SIZE] {
+        let mut bytes = [0u8; REGISTERS_SIZE];
+        let single = [self.program_counter, self.flags, self.thread_pointer];
+        for (index, value) in self.general.iter().chain(&single).enumerate() {
+            write_u64(&mut bytes, index * 8, *value);
+        }
+        write_u32(&mut bytes, 280, self.float_control);
+        write_u32(&mut bytes, 284, self.float_status);
+        for (index, value) in self.float.iter().flatten().enumerate() {
+            write_u64(&mut bytes, Self::FLOAT_OFFSET + index * 8, *value);
+        }
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; REGISTERS_SIZE]) -> Option<Self> {
+        let mut general = [0; 32];
+        for (index, slot) in general.iter_mut().enumerate() {
+            *slot = read_u64(bytes, index * 8)?;
+        }
+        let mut float = [[0; 2]; 32];
+        for (index, slot) in float.iter_mut().flatten().enumerate() {
+            *slot = read_u64(bytes, Self::FLOAT_OFFSET + index * 8)?;
+        }
+        Some(Self {
+            general,
+            program_counter: read_u64(bytes, 256)?,
+            flags: read_u64(bytes, 264)?,
+            thread_pointer: read_u64(bytes, 272)?,
+            float_control: read_u32(bytes, 280)?,
+            float_status: read_u32(bytes, 284)?,
+            float,
+        })
+    }
+}
+
+/// What `fault_read` tells about a thread that has stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub thread: u32,
+    /// One of the numbers above, such as `FAULT_READ`.
+    pub kind: u32,
+    /// The memory that it wanted to use, or the instruction.
+    pub address: u64,
+    pub registers: Registers,
+}
+
+impl Fault {
+    pub fn to_bytes(&self) -> [u8; FAULT_SIZE] {
+        let mut bytes = [0u8; FAULT_SIZE];
+        write_u32(&mut bytes, 0, self.thread);
+        write_u32(&mut bytes, 4, self.kind);
+        write_u64(&mut bytes, 8, self.address);
+        if let Some(slot) = bytes.get_mut(16..) {
+            slot.copy_from_slice(&self.registers.to_bytes());
+        }
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; FAULT_SIZE]) -> Option<Self> {
+        Some(Self {
+            thread: read_u32(bytes, 0)?,
+            kind: read_u32(bytes, 4)?,
+            address: read_u64(bytes, 8)?,
+            registers: Registers::from_bytes(bytes.get(16..)?.try_into().ok()?)?,
         })
     }
 }
@@ -619,6 +729,29 @@ mod tests {
         let mut memory = alloc::vec![0u8; ring_size(entries)];
         assert!(ring_init(&mut *memory, entries));
         memory
+    }
+
+    #[test]
+    fn a_fault_keeps_every_register() {
+        let general = core::array::from_fn(|index| index as u64 + 1);
+        let fault = Fault {
+            thread: 100,
+            kind: FAULT_WRITE,
+            address: 101,
+            registers: Registers {
+                general,
+                program_counter: 102,
+                flags: 103,
+                thread_pointer: 104,
+                float_control: 105,
+                float_status: 106,
+                float: core::array::from_fn(|index| [index as u64 + 200, index as u64 + 300]),
+            },
+        };
+        let bytes = fault.to_bytes();
+        assert_eq!(Fault::from_bytes(&bytes), Some(fault));
+        assert_eq!(read_u64(&bytes, 16 + 256), Some(102));
+        assert_eq!(read_u64(&bytes, FAULT_SIZE - 8), Some(331));
     }
 
     #[test]

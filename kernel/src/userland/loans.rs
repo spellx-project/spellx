@@ -181,17 +181,19 @@ pub fn map(lent: Option<ObjectKey>) {
 }
 
 /// Ends the waits of a process whose loans are over.
-pub fn end_waits(key: SlabKey, process: &ProcessObject) {
+pub fn end_waits(process: &ProcessObject) {
     complete_ring_operations(process, |pending| is_over(pending.lent));
-    let mut state = process.state.lock();
-    // Without a pending operation, somebody is just trying to finish it and looks at the
-    // loan afterwards.
-    let waits = state.state == ProcessState::Blocked && state.pending.is_some();
-    if waits && is_over(state.lent) {
-        let cpu = make_runnable(&mut state, ERR_REVOKED as usize);
-        drop(state);
-        enqueue_woken(cpu, key, process);
-    }
+    process.each_thread(|thread| {
+        let mut state = thread.state.lock();
+        // Without a pending operation, somebody is just trying to finish it and looks at the
+        // loan afterwards.
+        let waits = state.state == ThreadState::Blocked && state.pending.is_some();
+        if waits && is_over(state.lent) {
+            let cpu = make_runnable(&mut state, ERR_REVOKED as usize);
+            drop(state);
+            enqueue_woken(cpu, thread);
+        }
+    });
 }
 
 /// Ends the loan and returns the object that it has kept.
@@ -199,8 +201,8 @@ fn end(loan: &Loan) -> Option<ObjectKey> {
     let target = loan.target.lock().take()?;
     loan.waiters.wake(
         |_| false,
-        |key, process| {
-            end_waits(key, process);
+        |process| {
+            end_waits(process);
             true
         },
     );
@@ -252,29 +254,15 @@ pub fn syscall_lend(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcom
 }
 
 fn lend(process: &ProcessObject, handle: u64, rights: usize) -> Result<(u64, u64), i64> {
-    let entry = lookup_handle(process, handle, RIGHT_DUPLICATE)?;
-    let rights = u32::try_from(rights).unwrap_or(u32::MAX);
-    if rights == 0 || rights & !entry.rights != 0 {
-        return Err(ERR_ACCESS_DENIED);
-    }
-    let depth = depth(entry.named) + 1;
-    if depth > MAX_DEPTH {
-        return Err(ERR_NO_SPACE);
-    }
-    let charge = process.charge(object_cost::<Loan>())?;
-    // The loan counts as a use of the object, like a handle.
-    super::add_ref(entry.named);
-    let loan = Loan::new(entry.named, depth, charge);
-    let Some(slot) = LOANS.lock().insert(Arc::new(loan)) else {
-        release_ref(entry.named);
-        return Err(ERR_NO_MEMORY);
-    };
+    // The loan keeps the reference, because it counts as a use of the object like a handle.
+    let entry = hold_handle(process, handle, RIGHT_DUPLICATE)?;
+    let slot = create(process, &entry, rights).inspect_err(|_| release_ref(entry.named))?;
     let [lent, loan] = [ObjectKind::Lent, ObjectKind::Loan].map(|kind| ObjectKey::new(kind, slot));
     let mut handles = process.handles.lock();
     let added = handles.reserve(2).and_then(|()| {
         let lent = handles.insert(HandleEntry {
             object: lent,
-            rights,
+            rights: rights as u32,
         })?;
         let loan = handles.insert(HandleEntry {
             object: loan,
@@ -287,6 +275,20 @@ fn lend(process: &ProcessObject, handle: u64, rights: usize) -> Result<(u64, u64
         release_ref(lent);
         release_ref(loan);
     })
+}
+
+fn create(process: &ProcessObject, entry: &Access, rights: usize) -> Result<SlabKey, i64> {
+    let rights = u32::try_from(rights).unwrap_or(u32::MAX);
+    if rights == 0 || rights & !entry.rights != 0 {
+        return Err(ERR_ACCESS_DENIED);
+    }
+    let depth = depth(entry.named) + 1;
+    if depth > MAX_DEPTH {
+        return Err(ERR_NO_SPACE);
+    }
+    let charge = process.charge(object_cost::<Loan>())?;
+    let loan = Loan::new(entry.named, depth, charge);
+    LOANS.lock().insert(Arc::new(loan)).ok_or(ERR_NO_MEMORY)
 }
 
 /// Ends the loan at once, whoever else can still end it.

@@ -72,7 +72,8 @@ These variables change a run:
 The feature `selftest` adds tests to the kernel that need a running machine: the start of all CPUs,
 interrupts, timers, stacks, memory for devices, kernel tasks and the scheduler. Programs use every
 system call, crash, take all memory and call the kernel with random arguments. Groups of programs do
-random things to each other and are ended in the middle of it. Afterwards the kernel must have as
+random things to each other and are ended in the middle of it, and threads of one program close each other's
+handles. Afterwards the kernel must have as
 many objects as before.
 
 The script gives the kernel three disk images. The kernel and programs read and write them from all CPUs,

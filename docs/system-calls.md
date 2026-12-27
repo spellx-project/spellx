@@ -121,13 +121,20 @@ much room the program has. The received handles are new ones, and their numbers 
 | 14 | `process_wait` (`process`) | WAIT | the exit code |
 | 22 | `kill` (`target`) | KILL | 0 |
 | 15 | `yield` () | | 0 |
+| 29 | `thread_create` (`entry`, `stack`, `argument`, `thread_pointer`) | | the handle of the thread |
+| 30 | `thread_exit` (`code`) | | never returns |
 
 - `spawn` starts the program in the memory object `image`. The listed handles need TRANSFER and move
   into the new program, in this order. The handle for the image is closed. If the call fails because
   of its arguments, the program keeps all of them. `argument` is a number for the new program, and
   `group` is a Group handle with WRITE, or 0 for the group of the caller.
-- `exit` keeps only the low 8 bits of `code`.
-- `process_wait` sleeps until the process has ended. A process cannot wait for itself:
+- `exit` ends the program with all its threads. It keeps only the low 8 bits of `code`, and so does
+  `thread_exit`.
+- `thread_create` starts a thread at `entry` with `argument` in the first register. `stack` is the end of
+  memory that the program has mapped for it, a multiple of 16. `thread_pointer` goes into `TPIDR_EL0` or
+  `tp`. The call fails with `ERR_NO_SPACE` if the program has 256 threads.
+- `thread_exit` ends only the thread that calls it. With the last one, the program ends too, with this code.
+- `process_wait` sleeps until the process or the thread has ended. A process cannot wait for itself:
   `ERR_INVALID_ARGUMENT`.
 - `kill` ends a process, a loan, or every process in a group and in the groups inside it. It does not wait
   for the end, but none of them runs its own code again. Ending something that has already ended
@@ -137,6 +144,7 @@ much room the program has. The received handles are new ones, and their numbers 
 | Error of `spawn` | Reason |
 |---|---|
 | `ERR_INVALID_ARGUMENT` | the image is not a valid program, or a handle is listed twice |
+| `ERR_BAD_HANDLE` | a handle does not exist, or another thread has closed it in the meantime |
 | `ERR_NO_SPACE` | more than 8 handles, or the group has as many programs as it may |
 | `ERR_CANCELED` | the group has been ended |
 
@@ -268,6 +276,7 @@ A handle is `(generation << 32) | place`. The first handles of a program have th
 | `MAX_HANDLE_TABLE` | 4096 handles of a program |
 | `MAX_INITIAL_HANDLES` | 8 handles for a new program |
 | `MAX_MESSAGE_BYTES` | 256 bytes in a message |
+| `MAX_THREADS` | 256 threads of a program |
 | `MAX_RANDOM_BYTES` | 256 random bytes for one call |
 | `MAX_MESSAGE_HANDLES` | 4 handles in a message |
 | `MAX_CHANNEL_QUEUE` | 8 messages that wait at each end of a channel |

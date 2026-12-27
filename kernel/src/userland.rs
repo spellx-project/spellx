@@ -307,9 +307,8 @@ impl Waiters {
             if list.keys.len() == list.keys.capacity() && !list.waking {
                 // An object that never changes would otherwise collect every process that has
                 // ever waited for it.
-                list.keys.retain(|key| {
-                    get_process(*key).is_some_and(|process| exit_code(&process).is_none())
-                });
+                list.keys
+                    .retain(|key| get_process(*key).is_some_and(|process| process.end().is_none()));
             }
             list.keys.push(key);
         }
@@ -319,11 +318,7 @@ impl Waiters {
 
     /// Calls `wake` for the processes in turn until it returns false because nothing is left
     /// for the others. A process for which `waits` is false afterwards leaves the list.
-    fn wake(
-        &self,
-        waits: impl Fn(&ProcessObject) -> bool,
-        wake: impl Fn(SlabKey, &ProcessObject) -> bool,
-    ) {
+    fn wake(&self, waits: impl Fn(&ProcessObject) -> bool, wake: impl Fn(&ProcessObject) -> bool) {
         sleep_wake_fence();
         {
             let mut list = self.0.lock();
@@ -340,7 +335,7 @@ impl Waiters {
                     break;
                 };
                 let process = get_process(key);
-                let go_on = process.as_ref().is_none_or(|process| wake(key, process));
+                let go_on = process.as_ref().is_none_or(|process| wake(process));
                 {
                     // Under this lock, or a process that starts to wait again right now would
                     // find itself in the list and then be removed.
@@ -590,7 +585,7 @@ impl Drop for AddressSpaceInner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProcessState {
+enum ThreadState {
     Runnable,
     Blocked,
     Dead,
@@ -621,13 +616,14 @@ enum PendingOp {
 }
 
 impl PendingOp {
-    /// The object with the list that this process is in.
+    /// The object with the list that the process of this thread is in.
     fn object(&self) -> Option<ObjectKey> {
         match self {
             Self::ChannelRead { channel, .. } => Some(*channel),
             Self::ProcessWait { target } => Some(*target),
             Self::EventWait { event } => Some(*event),
-            Self::RingWait { .. } | Self::Sleep { .. } => None,
+            Self::RingWait { ring, .. } => Some(*ring),
+            Self::Sleep { .. } => None,
         }
     }
 }
@@ -685,27 +681,24 @@ impl RingPending {
     }
 }
 
-struct ProcessStateData {
-    state: ProcessState,
-    exit_code: i64,
+/// How a process has ended or is going to.
+#[derive(Clone, Copy)]
+struct End {
+    code: i64,
     faulted: bool,
-    /// Ends instead of entering its program again.
-    killed: bool,
-    saved_frame: Option<TrapFrame>,
-    pending: Option<PendingOp>,
-    /// The lent handle that `pending` waits with.
-    lent: Option<ObjectKey>,
+}
+
+struct ProcessStateData {
+    /// Its threads end instead of entering the program again.
+    ending: Option<End>,
+    /// All threads have ended, and nothing of the process is left but this.
+    ended: Option<End>,
     /// The operations by their sequence number.
     ring_pending: BTreeMap<u64, RingPending>,
     ring_sequence: u64,
     /// How many operations are paid for.
     ring_room: usize,
     ring_charge: Charge,
-    queued_on: Option<usize>,
-    last_cpu: usize,
-    clock: Clock,
-    full_slices: u32,
-    promoted: bool,
 }
 
 impl ProcessStateData {
@@ -836,7 +829,9 @@ struct ProcessObject {
     /// Processes that wait for the end of this one.
     waiters: Waiters,
     space: SpinLock<Option<ObjectKey>>,
-    thread: SpinLock<Option<ObjectKey>>,
+    /// Those that have not ended, oldest first. A thread that a CPU has not left yet is here
+    /// too, so the memory of the process stays until the list is empty.
+    threads: SpinLock<Vec<Arc<ThreadObject>>>,
     handles: SpinLock<Handles>,
     state: SpinLock<ProcessStateData>,
     refs: AtomicU32,
@@ -859,25 +854,15 @@ impl ProcessObject {
             key: AtomicU64::new(0),
             waiters: Waiters::new(),
             space: SpinLock::new(None),
-            thread: SpinLock::new(None),
+            threads: SpinLock::new(Vec::new()),
             handles: SpinLock::new(handles),
             state: SpinLock::new(ProcessStateData {
-                state: ProcessState::Runnable,
-                exit_code: 0,
-                faulted: false,
-                killed: false,
-                saved_frame: None,
-                pending: None,
-                lent: None,
+                ending: None,
+                ended: None,
                 ring_pending: BTreeMap::new(),
                 ring_sequence: 0,
                 ring_room: 0,
                 ring_charge,
-                queued_on: None,
-                last_cpu: 0,
-                clock: Clock::new(),
-                full_slices: 0,
-                promoted: false,
             }),
             refs: AtomicU32::new(0),
             pinned,
@@ -896,20 +881,144 @@ impl ProcessObject {
     }
 
     fn key(&self) -> SlabKey {
-        let key = self.key.load(Ordering::Relaxed);
-        SlabKey {
-            index: key as u32,
-            generation: (key >> 32) as u32,
+        load_key(&self.key)
+    }
+
+    fn is_ending(&self) -> bool {
+        self.state.lock().ending.is_some()
+    }
+
+    fn end(&self) -> Option<End> {
+        self.state.lock().ended
+    }
+
+    /// Whether one of its threads or a ring operation waits for this object.
+    fn waits_for(&self, object: ObjectKey) -> bool {
+        let in_ring = {
+            let state = self.state.lock();
+            let mut rings = state.ring_pending.values();
+            rings.any(|pending| pending.object() == Some(object))
+        };
+        in_ring || self.waiting_thread(object).is_some()
+    }
+
+    /// The thread that has waited for this object for the longest time.
+    fn waiting_thread(&self, object: ObjectKey) -> Option<Arc<ThreadObject>> {
+        let threads = self.threads.lock();
+        let waiting = threads.iter().filter_map(|thread| {
+            let state = thread.state.lock();
+            state.waits_for(object).then_some((state.since, thread))
+        });
+        let longest = waiting.min_by_key(|(since, _)| *since);
+        longest.map(|(_, thread)| Arc::clone(thread))
+    }
+
+    /// Calls `visit` for every thread. One that is created meanwhile may be left out, and one
+    /// may come twice when another one ends.
+    fn each_thread(&self, mut visit: impl FnMut(&Arc<ThreadObject>)) {
+        // From the end, because the threads behind one that ends move forward.
+        let count = self.threads.lock().len();
+        for index in (0..count).rev() {
+            let thread = self.threads.lock().get(index).cloned();
+            if let Some(thread) = thread {
+                visit(&thread);
+            }
+        }
+    }
+}
+
+struct ThreadStateData {
+    state: ThreadState,
+    /// The program does not go on with this thread, and its CPU is about to leave it.
+    leaving: bool,
+    exit_code: i64,
+    saved_frame: Option<TrapFrame>,
+    pending: Option<PendingOp>,
+    /// Since when it waits, in ticks of the counter.
+    since: u64,
+    /// The lent handle that `pending` waits with.
+    lent: Option<ObjectKey>,
+    queued_on: Option<usize>,
+    last_cpu: usize,
+    clock: Clock,
+    full_slices: u32,
+    promoted: bool,
+}
+
+impl ThreadStateData {
+    fn waits_for(&self, object: ObjectKey) -> bool {
+        self.state == ThreadState::Blocked
+            && self.pending.and_then(|pending| pending.object()) == Some(object)
+    }
+}
+
+/// What the scheduler runs. See RFC 0015.
+struct ThreadObject {
+    process: Arc<ProcessObject>,
+    /// Where `THREADS` holds this object, as `encode_handle` would write it.
+    key: AtomicU64,
+    /// Processes that wait for the end of this thread.
+    waiters: Waiters,
+    state: SpinLock<ThreadStateData>,
+    refs: AtomicU32,
+    _charge: Charge,
+}
+
+impl ThreadObject {
+    /// What a thread takes in the kernel, with its places in lists.
+    const COST: usize = object_cost::<Self>() + 64;
+
+    fn new(process: Arc<ProcessObject>, frame: TrapFrame, charge: Charge) -> Self {
+        Self {
+            process,
+            key: AtomicU64::new(0),
+            waiters: Waiters::new(),
+            state: SpinLock::new(ThreadStateData {
+                state: ThreadState::Runnable,
+                leaving: false,
+                exit_code: 0,
+                saved_frame: Some(frame),
+                pending: None,
+                since: 0,
+                lent: None,
+                queued_on: None,
+                last_cpu: 0,
+                clock: Clock::new(),
+                full_slices: 0,
+                promoted: false,
+            }),
+            refs: AtomicU32::new(0),
+            _charge: charge,
         }
     }
 
-    /// Whether it waits for this object, itself or with a ring operation.
-    fn waits_for(&self, object: ObjectKey) -> bool {
+    fn key(&self) -> SlabKey {
+        load_key(&self.key)
+    }
+
+    /// Puts the thread to sleep. Afterwards the caller adds its process to the list of the
+    /// object and then looks at the object once more.
+    fn block(&self, frame: &TrapFrame, pending: PendingOp, lent: Option<ObjectKey>) {
+        let mut state = self.state.lock();
+        state.pending = Some(pending);
+        state.since = framework::arch::timer_counter();
+        state.lent = lent;
+        state.saved_frame = Some(*frame);
+        state.state = ThreadState::Blocked;
+    }
+
+    /// The exit code of a thread that has ended.
+    fn exit_code(&self) -> Option<i64> {
         let state = self.state.lock();
-        let mut rings = state.ring_pending.values();
-        state.state != ProcessState::Dead
-            && (state.pending.and_then(|pending| pending.object()) == Some(object)
-                || rings.any(|pending| pending.object() == Some(object)))
+        (state.state == ThreadState::Dead).then_some(state.exit_code)
+    }
+}
+
+fn load_key(key: &AtomicU64) -> SlabKey {
+    let key = key.load(Ordering::Relaxed);
+    SlabKey {
+        index: key as u32,
+        generation: (key >> 32) as u32,
     }
 }
 
@@ -917,7 +1026,7 @@ struct CpuScheduler {
     queue: SpinLock<RunQueue<SlabKey>>,
     /// When the program that runs got the CPU, or 0.
     since: AtomicU64,
-    current: SpinLock<Option<SlabKey>>,
+    current: SpinLock<Option<Arc<ThreadObject>>>,
     idle: AtomicBool,
     preempt: AtomicBool,
     /// Whether normal kernel tasks run before the next program.
@@ -947,7 +1056,7 @@ impl CpuScheduler {
 
 static PROCESSES: SpinLock<Slab<Arc<ProcessObject>>> = SpinLock::new(Slab::new());
 static GROUPS: SpinLock<Slab<Arc<GroupObject>>> = SpinLock::new(Slab::new());
-static THREADS: SpinLock<Slab<()>> = SpinLock::new(Slab::new());
+static THREADS: SpinLock<Slab<Arc<ThreadObject>>> = SpinLock::new(Slab::new());
 static SPACES: SpinLock<Slab<Arc<AddressSpaceObject>>> = SpinLock::new(Slab::new());
 static MEMORIES: SpinLock<Slab<Arc<MemoryObject>>> = SpinLock::new(Slab::new());
 static CHANNELS: SpinLock<Slab<Arc<ChannelEndpointObject>>> = SpinLock::new(Slab::new());
@@ -1034,6 +1143,10 @@ fn cpu_scheduler(cpu: usize) -> Option<&'static CpuScheduler> {
 
 fn get_process(key: SlabKey) -> Option<Arc<ProcessObject>> {
     PROCESSES.lock().get(key).cloned()
+}
+
+fn get_thread(key: SlabKey) -> Option<Arc<ThreadObject>> {
+    THREADS.lock().get(key).cloned()
 }
 
 fn get_space(key: SlabKey) -> Option<Arc<AddressSpaceObject>> {
@@ -1127,9 +1240,22 @@ fn add_ref(key: ObjectKey) {
                 object.refs.fetch_add(1, Ordering::AcqRel);
             }
         }
+        ObjectKind::Thread => {
+            if let Some(object) = get_thread(key.slot) {
+                object.refs.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         ObjectKind::Lent | ObjectKind::Loan => loans::add_ref(key),
-        ObjectKind::Thread | ObjectKind::AddressSpace | ObjectKind::Disks => {}
+        ObjectKind::AddressSpace | ObjectKind::Disks => {}
     }
+}
+
+/// Counts another use of an object, unless the last one is over and the object is about to go.
+fn take_reference(refs: &AtomicU32) -> bool {
+    refs.try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+        (value != 0).then_some(value + 1)
+    })
+    .is_ok()
 }
 
 fn decrement(atomic: &AtomicU32) -> Option<u32> {
@@ -1182,7 +1308,16 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                 };
                 if previous == 1 {
                     let removed = MEMORIES.lock().remove(key.slot);
-                    drop(removed);
+                    if let Some(memory) = removed {
+                        // Threads can still wait for results in it.
+                        memory.waiters.wake(
+                            |_| false,
+                            |process| {
+                                wake_ring_waiters(process);
+                                true
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1233,8 +1368,15 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                 }
             }
         }
+        ObjectKind::Thread => {
+            if let Some(object) = get_thread(key.slot) {
+                if decrement(&object.refs) == Some(1) {
+                    forget_thread_if_unused(&object);
+                }
+            }
+        }
         ObjectKind::Lent | ObjectKind::Loan => loans::release(key, orphaned),
-        ObjectKind::Thread | ObjectKind::AddressSpace | ObjectKind::Disks => {}
+        ObjectKind::AddressSpace | ObjectKind::Disks => {}
     }
 }
 
@@ -1303,6 +1445,10 @@ fn lookup_handle(process: &ProcessObject, handle: u64, right: u32) -> Result<Acc
         let handles = process.handles.lock();
         handles.table.get(handle).ok_or(ERR_BAD_HANDLE)?
     };
+    check_access(entry, right)
+}
+
+fn check_access(entry: HandleEntry, right: u32) -> Result<Access, i64> {
     if entry.rights & right != right {
         return Err(ERR_ACCESS_DENIED);
     }
@@ -1319,14 +1465,29 @@ fn insert_handle_for(
     rights: u32,
     add_reference: bool,
 ) -> Result<u64, i64> {
-    let handle = {
-        let mut handles = process.handles.lock();
-        handles.insert(HandleEntry { object, rights })?
-    };
     if add_reference {
+        // Before another thread can find the handle and close it.
         add_ref(object);
     }
-    Ok(handle)
+    let handle = process
+        .handles
+        .lock()
+        .insert(HandleEntry { object, rights });
+    if add_reference && handle.is_err() {
+        release_ref(object);
+    }
+    handle
+}
+
+/// Like `lookup_handle`, and the object stays until `release_ref` is called for what the handle
+/// names, even if another thread closes the handle.
+fn hold_handle(process: &ProcessObject, handle: u64, right: u32) -> Result<Access, i64> {
+    let handles = process.handles.lock();
+    let entry = handles.table.get(handle).ok_or(ERR_BAD_HANDLE)?;
+    add_ref(entry.object);
+    drop(handles);
+    let access = check_access(entry, right);
+    access.inspect_err(|_| release_ref(entry.object))
 }
 
 fn encode_handles(handles: &[u64]) -> Vec<u8> {
@@ -1801,9 +1962,9 @@ fn try_ring_operation(process: &ProcessObject, pending: &RingPending) -> Option<
             Some(event) => take_signal(&event).then(|| done(Ok(0))),
             None => Some(done(Err(ERR_BAD_HANDLE))),
         },
-        RingOperation::Exit(target) => match get_process(target.slot) {
-            Some(target) => exit_code(&target).map(|code| done(Ok(code as u64))),
-            None => Some(done(Err(ERR_BAD_HANDLE))),
+        RingOperation::Exit(target) => match end_of(target) {
+            Ok(code) => code.map(|code| done(Ok(code as u64))),
+            Err(error) => Some(done(Err(error))),
         },
         RingOperation::Transfer => None,
         RingOperation::Finished(completion) => Some(completion),
@@ -1823,9 +1984,7 @@ fn ring_operation_ready(pending: &RingPending) -> bool {
         RingOperation::Event(event) => {
             get_event(event.slot).is_none_or(|event| event.signaled.load(Ordering::Acquire) > 0)
         }
-        RingOperation::Exit(target) => {
-            get_process(target.slot).is_none_or(|target| exit_code(&target).is_some())
-        }
+        RingOperation::Exit(target) => end_of(target).map_or(true, |code| code.is_some()),
         RingOperation::Transfer => false,
         RingOperation::Finished(_) => ring_free(pending.ring).is_some_and(|free| free > 0),
     }
@@ -1833,11 +1992,15 @@ fn ring_operation_ready(pending: &RingPending) -> bool {
 
 /// Puts the process into the list of the object that the operation waits for.
 fn wait_in_ring(process: &ProcessObject, pending: &RingPending) {
-    let key = process.key();
     loans::wait(process, pending.lent);
-    let Some(object) = pending.object() else {
-        return;
-    };
+    if let Some(object) = pending.object() {
+        wait_for_object(process, object);
+    }
+}
+
+/// Puts the process into the list of the object.
+fn wait_for_object(process: &ProcessObject, object: ObjectKey) {
+    let key = process.key();
     match object.kind {
         ObjectKind::Channel => {
             if let Some(channel) = get_channel(object.slot) {
@@ -1851,6 +2014,11 @@ fn wait_in_ring(process: &ProcessObject, pending: &RingPending) {
         }
         ObjectKind::Process => {
             if let Some(target) = get_process(object.slot) {
+                target.waiters.add(key);
+            }
+        }
+        ObjectKind::Thread => {
+            if let Some(target) = get_thread(object.slot) {
                 target.waiters.add(key);
             }
         }
@@ -1920,7 +2088,7 @@ fn complete_ring_operations(process: &ProcessObject, wanted: impl Fn(&RingPendin
             last = pending.sequence;
         }
     }
-    wake_ring_waiters_process(process);
+    wake_ring_waiters(process);
 }
 
 fn canceled(id: u64) -> Completion {
@@ -2055,7 +2223,7 @@ fn file_completion(
 pub fn operation_waits(key: SlabKey, sequence: u64) -> bool {
     get_process(key).is_some_and(|process| {
         let state = process.state.lock();
-        !state.killed && state.ring_pending.contains_key(&sequence)
+        state.ending.is_none() && state.ring_pending.contains_key(&sequence)
     })
 }
 
@@ -2095,45 +2263,63 @@ pub fn alarm_reached(key: SlabKey, id: AlarmId) {
     let Some(process) = get_process(key) else {
         return;
     };
-    let mut state = process.state.lock();
-    let sleeps = state.state == ProcessState::Blocked
-        && matches!(state.pending, Some(PendingOp::Sleep { alarm }) if alarm == id);
-    if sleeps {
-        let cpu = make_runnable(&mut state, 0);
-        drop(state);
-        enqueue_woken(cpu, key, &process);
-        return;
+    let mut sleeper = false;
+    process.each_thread(|thread| {
+        let mut state = thread.state.lock();
+        let sleeps = state.state == ThreadState::Blocked
+            && matches!(state.pending, Some(PendingOp::Sleep { alarm }) if alarm == id);
+        if sleeps {
+            let cpu = make_runnable(&mut state, 0);
+            drop(state);
+            enqueue_woken(cpu, thread);
+            sleeper = true;
+        }
+    });
+    if !sleeper {
+        complete_ring_operations(
+            &process,
+            |pending| matches!(pending.operation, RingOperation::Timer(alarm) if alarm.id == id),
+        );
     }
-    drop(state);
-    complete_ring_operations(
-        &process,
-        |pending| matches!(pending.operation, RingOperation::Timer(alarm) if alarm.id == id),
-    );
 }
 
-fn wake_ring_waiters_process(process: &ProcessObject) {
-    let pending = {
-        let state = process.state.lock();
-        match state.pending {
-            Some(PendingOp::RingWait { ring, min_complete }) => Some((ring, min_complete)),
-            _ => None,
-        }
-    };
-    let Some((ring, min_complete)) = pending else {
-        return;
-    };
-    let available = ring_available(ring).unwrap_or(0);
-    if u64::from(available) >= min_complete {
-        let mut state = process.state.lock();
-        // The process may have been woken and blocked on something else since.
-        let still_waiting = state.state == ProcessState::Blocked
-            && matches!(state.pending, Some(PendingOp::RingWait { ring: waiting, .. }) if waiting == ring);
-        if !still_waiting {
+/// Wakes the threads whose rings have enough results, or no longer exist.
+fn wake_ring_waiters(process: &ProcessObject) {
+    process.each_thread(|thread| {
+        let pending = thread.state.lock().pending;
+        let Some(PendingOp::RingWait { ring, min_complete }) = pending else {
+            return;
+        };
+        let available = ring_available(ring);
+        if available.is_some_and(|available| u64::from(available) < min_complete) {
             return;
         }
-        let cpu = make_runnable(&mut state, available as usize);
+        let mut state = thread.state.lock();
+        // The thread may have been woken and blocked on something else since.
+        if state.waits_for(ring) {
+            let result = available.map_or(ERR_BAD_HANDLE, i64::from);
+            let cpu = make_runnable(&mut state, result as usize);
+            drop(state);
+            enqueue_woken(cpu, thread);
+        }
+    });
+}
+
+/// Ends the waits of threads for this object, the longest one first, as long as `take` allows.
+fn wake_threads(process: &ProcessObject, object: ObjectKey, result: i64, take: impl Fn() -> bool) {
+    while let Some(thread) = process.waiting_thread(object) {
+        // The lock is held from the check to the wakeup. Without it, a thread that another CPU
+        // wakes in between can already wait for something else.
+        let mut state = thread.state.lock();
+        if !state.waits_for(object) {
+            continue;
+        }
+        if !take() {
+            return;
+        }
+        let cpu = make_runnable(&mut state, result as usize);
         drop(state);
-        enqueue_woken(cpu, process.key(), process);
+        enqueue_woken(cpu, &thread);
     }
 }
 
@@ -2153,23 +2339,31 @@ fn channel_ready(channel: ObjectKey) -> bool {
     })
 }
 
-/// Takes the blocked read of `process` on `channel`, so that only one waker
-/// consumes a message for it.
-fn claim_channel_read(process: &ProcessObject, channel: ObjectKey) -> Option<PendingOp> {
-    let mut state = process.state.lock();
-    if state.state != ProcessState::Blocked {
-        return None;
-    }
-    match state.pending {
-        Some(PendingOp::ChannelRead {
-            channel: pending, ..
-        }) if pending == channel => state.pending.take(),
-        _ => None,
+/// Takes the blocked read of a thread on `channel`, so that only one waker consumes a message
+/// for it.
+fn claim_channel_read(
+    process: &ProcessObject,
+    channel: ObjectKey,
+) -> Option<(Arc<ThreadObject>, PendingOp)> {
+    loop {
+        let thread = process.waiting_thread(channel)?;
+        let pending = {
+            let mut state = thread.state.lock();
+            if state.waits_for(channel) {
+                state.pending.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pending) = pending {
+            return Some((thread, pending));
+        }
     }
 }
 
-fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey) {
-    while let Some(operation) = claim_channel_read(process, channel) {
+/// Finishes the reads of all threads that wait for `channel`, as far as there are messages.
+fn finish_channel_reads(process: &ProcessObject, channel: ObjectKey) {
+    while let Some((thread, operation)) = claim_channel_read(process, channel) {
         let PendingOp::ChannelRead {
             data,
             len,
@@ -2180,7 +2374,7 @@ fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey
         else {
             return;
         };
-        let lent = process.state.lock().lent;
+        let lent = thread.state.lock().lent;
         let outcome = if loans::is_over(lent) {
             ReadOutcome::Error(ERR_REVOKED)
         } else {
@@ -2190,9 +2384,9 @@ fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey
             ReadOutcome::Complete(result) => result,
             ReadOutcome::Error(error) => SyscallReturn::error(error),
             ReadOutcome::Blocked => {
-                let mut state = process.state.lock();
+                let mut state = thread.state.lock();
                 // Another program can have ended this one in the meantime.
-                if state.state != ProcessState::Blocked {
+                if state.state != ThreadState::Blocked {
                     return;
                 }
                 state.pending = Some(operation);
@@ -2206,19 +2400,18 @@ fn finish_channel_read(key: SlabKey, process: &ProcessObject, channel: ObjectKey
             }
         };
         let cpu = {
-            let mut state = process.state.lock();
-            if state.state != ProcessState::Blocked {
+            let mut state = thread.state.lock();
+            if state.state != ThreadState::Blocked {
                 return;
             }
             if let Some(frame) = state.saved_frame.as_mut() {
                 frame.set_result(result.value as usize, result.extra as usize);
             }
             state.lent = None;
-            state.state = ProcessState::Runnable;
+            state.state = ThreadState::Runnable;
             state.last_cpu
         };
-        enqueue_woken(cpu, key, process);
-        return;
+        enqueue_woken(cpu, &thread);
     }
 }
 
@@ -2232,8 +2425,8 @@ fn wake_channel_readers(channel: ObjectKey) {
 fn wake_readers_of(endpoint: &ChannelEndpointObject, channel: ObjectKey) {
     endpoint.waiters.wake(
         |process| process.waits_for(channel),
-        |key, process| {
-            finish_channel_read(key, process, channel);
+        |process| {
+            finish_channel_reads(process, channel);
             complete_ring_operations(process, |pending| pending.object() == Some(channel));
             channel_ready(channel)
         },
@@ -2260,60 +2453,79 @@ fn wake_event_waiters(event: ObjectKey) {
 fn wake_waiters_of(event_object: &EventObject, event: ObjectKey) {
     event_object.waiters.wake(
         |process| process.waits_for(event),
-        |key, process| {
+        |process| {
             complete_ring_operations(process, |pending| pending.object() == Some(event));
-            // The lock is held from the check to the wakeup. Without it, a process that
-            // another CPU wakes in between can already wait for something else.
-            let mut state = process.state.lock();
-            let waiting = state.state == ProcessState::Blocked
-                && state.pending.and_then(|pending| pending.object()) == Some(event);
-            if waiting && take_signal(event_object) {
-                let cpu = make_runnable(&mut state, 0);
-                drop(state);
-                enqueue_woken(cpu, key, process);
+            let removed = get_event(event.slot).is_none();
+            if removed {
+                wake_threads(process, event, ERR_BAD_HANDLE, || true);
+            } else {
+                wake_threads(process, event, 0, || take_signal(event_object));
             }
-            event_object.signaled.load(Ordering::Acquire) > 0 || get_event(event.slot).is_none()
+            removed || event_object.signaled.load(Ordering::Acquire) > 0
         },
     );
 }
 
-/// Ends the wait of a blocked process with this result and returns the CPU that it ran on.
-fn make_runnable(state: &mut ProcessStateData, result: usize) -> usize {
+/// Ends the wait of a blocked thread with this result and returns the CPU that it ran on.
+fn make_runnable(state: &mut ThreadStateData, result: usize) -> usize {
     if let Some(frame) = state.saved_frame.as_mut() {
         frame.set_result(result, 0);
     }
     state.pending = None;
     state.lent = None;
-    state.state = ProcessState::Runnable;
+    state.state = ThreadState::Runnable;
     state.last_cpu
 }
 
 /// The exit code of a process that has ended.
 fn exit_code(process: &ProcessObject) -> Option<i64> {
-    let state = process.state.lock();
-    (state.state == ProcessState::Dead).then_some(state.exit_code)
+    process.end().map(|end| end.code)
 }
 
-fn wake_process_waiters(dead_key: SlabKey, exit_code: i64) {
-    let dead = ObjectKey::new(ObjectKind::Process, dead_key);
-    let Some(target) = get_process(dead_key) else {
-        return;
+fn ended_well(process: &ProcessObject) -> bool {
+    let end = process.end();
+    end.is_some_and(|end| end.code == EXIT_NORMAL && !end.faulted)
+}
+
+/// The exit code of a process or a thread, if it has ended.
+fn end_of(target: ObjectKey) -> Result<Option<i64>, i64> {
+    match target.kind {
+        ObjectKind::Process => get_process(target.slot).map(|process| exit_code(&process)),
+        ObjectKind::Thread => get_thread(target.slot).map(|thread| thread.exit_code()),
+        _ => None,
+    }
+    .ok_or(ERR_BAD_HANDLE)
+}
+
+/// Wakes everybody who waits for the end of a process or a thread.
+fn wake_after_end(ended: ObjectKey) {
+    let wake = |waiters: &Waiters, code: i64| {
+        waiters.wake(
+            |process| process.waits_for(ended),
+            |process| {
+                complete_ring_operations(process, |pending| pending.object() == Some(ended));
+                wake_threads(process, ended, code, || true);
+                true
+            },
+        );
     };
-    target.waiters.wake(
-        |process| process.waits_for(dead),
-        |key, process| {
-            complete_ring_operations(process, |pending| pending.object() == Some(dead));
-            let mut state = process.state.lock();
-            let waiting = state.state == ProcessState::Blocked
-                && state.pending.and_then(|pending| pending.object()) == Some(dead);
-            if waiting {
-                let cpu = make_runnable(&mut state, exit_code as usize);
-                drop(state);
-                enqueue_woken(cpu, key, process);
+    match ended.kind {
+        ObjectKind::Process => {
+            if let Some(process) = get_process(ended.slot) {
+                if let Some(end) = process.end() {
+                    wake(&process.waiters, end.code);
+                }
             }
-            true
-        },
-    );
+        }
+        ObjectKind::Thread => {
+            if let Some(thread) = get_thread(ended.slot) {
+                if let Some(code) = thread.exit_code() {
+                    wake(&thread.waiters, code);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn handle_ipi() {
@@ -2445,9 +2657,11 @@ fn cleanup_process_resources(key: SlabKey) {
         release_ref(entry.object);
     }
     let space = { process.space.lock().take() };
-    let thread = { process.thread.lock().take() };
-    if let Some(thread_key) = thread {
-        let _ = THREADS.lock().remove(thread_key.slot);
+    // A process that could not start has a thread that never ran.
+    let threads = core::mem::take(&mut *process.threads.lock());
+    for thread in threads {
+        let removed = THREADS.lock().remove(thread.key());
+        drop(removed);
     }
     if let Some(space_key) = space {
         let removed = SPACES.lock().remove(space_key.slot);
@@ -2458,8 +2672,7 @@ fn cleanup_process_resources(key: SlabKey) {
 fn cleanup_dead_processes() {
     let keys = PROCESSES.lock().keys();
     for key in keys {
-        let dead = get_process(key)
-            .is_some_and(|process| process.state.lock().state == ProcessState::Dead);
+        let dead = get_process(key).is_some_and(|process| process.end().is_some());
         if dead {
             cleanup_process_resources(key);
         }
@@ -2469,9 +2682,8 @@ fn cleanup_dead_processes() {
 fn reap_pinned() {
     let keys = PROCESSES.lock().keys();
     for key in keys {
-        let remove = get_process(key).is_some_and(|process| {
-            process.pinned && process.state.lock().state == ProcessState::Dead
-        });
+        let remove =
+            get_process(key).is_some_and(|process| process.pinned && process.end().is_some());
         if remove {
             cleanup_process_resources(key);
             let removed = PROCESSES.lock().remove(key);
@@ -2500,20 +2712,44 @@ fn flush_log_pending() {
     }
 }
 
-fn mark_process_dead(key: SlabKey, code: i64, faulted: bool) {
-    let Some(process) = get_process(key) else {
-        return;
-    };
-    let ring_pending = {
-        let mut state = process.state.lock();
-        if state.state == ProcessState::Dead {
+/// Ends a thread that no CPU runs any more, and with the last one its process.
+fn finish_thread(thread: &Arc<ThreadObject>) {
+    let process = &thread.process;
+    let last = {
+        let mut threads = process.threads.lock();
+        let Some(index) = threads.iter().position(|other| Arc::ptr_eq(other, thread)) else {
             return;
-        }
+        };
+        threads.remove(index);
+        threads.is_empty()
+    };
+    let ending = process.state.lock().ending;
+    let end = {
+        let mut state = thread.state.lock();
+        // The end of the program is the end of its threads.
+        let code = ending.map_or(state.exit_code, |end| end.code);
         state.exit_code = code;
-        state.faulted = faulted;
         state.saved_frame = None;
         state.pending = None;
         state.queued_on = None;
+        state.state = ThreadState::Dead;
+        ending.unwrap_or(End {
+            code,
+            faulted: false,
+        })
+    };
+    wake_after_end(ObjectKey::new(ObjectKind::Thread, thread.key()));
+    forget_thread_if_unused(thread);
+    if last {
+        finish_process(process, end);
+    }
+}
+
+fn finish_process(process: &ProcessObject, end: End) {
+    let key = process.key();
+    let ring_pending = {
+        let mut state = process.state.lock();
+        state.ending = Some(end);
         core::mem::take(&mut state.ring_pending)
     };
     for pending in ring_pending.into_values() {
@@ -2521,47 +2757,41 @@ fn mark_process_dead(key: SlabKey, code: i64, faulted: bool) {
             alarms::cancel(alarm.id);
         }
     }
-    if faulted {
+    if end.faulted {
         FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
     }
-    framework::user::switch_to_kernel_page_tables();
     cleanup_process_resources(key);
-    {
-        let mut state = process.state.lock();
-        state.state = ProcessState::Dead;
-    }
-    wake_process_waiters(key, code);
-    forget_if_unused(key, &process);
+    process.state.lock().ended = Some(end);
+    wake_after_end(ObjectKey::new(ObjectKind::Process, key));
+    forget_if_unused(key, process);
     notify_all_cpus();
 }
 
-/// Ends a process from outside. It is marked and made to pass `run_process`, where it ends
-/// before it would enter its program again.
-fn kill_process(key: SlabKey, process: &ProcessObject) {
-    let alarm = {
+/// Ends a process. It is marked, and its threads are made to pass `run_thread`, where each of
+/// them ends before it would enter the program again.
+fn end_process(process: &ProcessObject, end: End) {
+    {
         let mut state = process.state.lock();
-        if state.killed || state.state == ProcessState::Dead {
+        if state.ending.is_some() {
             return;
         }
-        state.killed = true;
-        match state.pending {
-            Some(PendingOp::Sleep { alarm }) => Some(alarm),
-            _ => None,
+        state.ending = Some(end);
+    }
+    process.each_thread(|thread| {
+        let pending = thread.state.lock().pending;
+        if let Some(PendingOp::Sleep { alarm }) = pending {
+            alarms::cancel(alarm);
         }
-    };
-    if let Some(alarm) = alarm {
-        alarms::cancel(alarm);
-    }
-    if wake_killed(key, process) {
-        return;
-    }
-    // It runs, or it is about to: `run_process` first names it here and then looks at the
-    // mark. A CPU that it has left meanwhile only takes one interrupt too many.
+        wake_ending(thread);
+    });
+    // The others run, or are about to: `run_thread` first names a thread here and then looks at
+    // the mark. A CPU that has left its thread meanwhile only takes one interrupt too many.
     for cpu in 0..cpu::count().min(MAX_CPUS) {
         let Some(scheduler) = cpu_scheduler(cpu) else {
             continue;
         };
-        if *scheduler.current.lock() == Some(key) {
+        let current = scheduler.current.lock().clone();
+        if current.is_some_and(|thread| core::ptr::eq(&*thread.process, process)) {
             scheduler.preempt.store(true, Ordering::Release);
             if cpu != cpu::current_id() {
                 let _ = framework::ipi::send(cpu);
@@ -2570,17 +2800,24 @@ fn kill_process(key: SlabKey, process: &ProcessObject) {
     }
 }
 
-/// Ends the wait of a process that has been killed. Returns false if it does not wait.
-fn wake_killed(key: SlabKey, process: &ProcessObject) -> bool {
+const KILLED: End = End {
+    code: EXIT_KILLED,
+    faulted: false,
+};
+
+/// Ends the wait of a thread whose process ends.
+fn wake_ending(thread: &Arc<ThreadObject>) {
+    if !thread.process.is_ending() {
+        return;
+    }
     let cpu = {
-        let mut state = process.state.lock();
-        if !state.killed || state.state != ProcessState::Blocked {
-            return false;
+        let mut state = thread.state.lock();
+        if state.state != ThreadState::Blocked {
+            return;
         }
         make_runnable(&mut state, 0)
     };
-    enqueue_on_cpu(cpu, key, process);
-    true
+    enqueue_on_cpu(cpu, thread);
 }
 
 fn kill_group(group: Arc<GroupObject>) {
@@ -2594,7 +2831,7 @@ fn kill_group(group: Arc<GroupObject>) {
         };
         for key in processes {
             if let Some(process) = get_process(key) {
-                kill_process(key, &process);
+                end_process(&process, KILLED);
             }
         }
     }
@@ -2603,9 +2840,17 @@ fn kill_group(group: Arc<GroupObject>) {
 /// Removes a process that has ended and that nobody has a handle to. Both the end and the
 /// loss of the last handle come here, and whichever is second finds that both are true.
 fn forget_if_unused(key: SlabKey, process: &ProcessObject) {
-    let dead = process.state.lock().state == ProcessState::Dead;
+    let dead = process.end().is_some();
     if dead && !process.pinned && process.refs.load(Ordering::Acquire) == 0 {
         let removed = PROCESSES.lock().remove(key);
+        drop(removed);
+    }
+}
+
+/// The same for a thread.
+fn forget_thread_if_unused(thread: &ThreadObject) {
+    if thread.exit_code().is_some() && thread.refs.load(Ordering::Acquire) == 0 {
+        let removed = THREADS.lock().remove(thread.key());
         drop(removed);
     }
 }
@@ -2628,17 +2873,17 @@ fn notify_all_cpus() {
     }
 }
 
-fn current_process_key(cpu: usize) -> Option<SlabKey> {
-    cpu_scheduler(cpu).and_then(|scheduler| *scheduler.current.lock())
+fn current_thread(cpu: usize) -> Option<Arc<ThreadObject>> {
+    cpu_scheduler(cpu).and_then(|scheduler| scheduler.current.lock().clone())
 }
 
-fn enqueue_on_cpu(cpu: usize, key: SlabKey, process: &ProcessObject) {
+fn enqueue_on_cpu(cpu: usize, thread: &ThreadObject) {
     let Some(index) = cpu_scheduler(cpu) else {
         return;
     };
     {
-        let mut state = process.state.lock();
-        if state.state != ProcessState::Runnable {
+        let mut state = thread.state.lock();
+        if state.state != ThreadState::Runnable {
             state.queued_on = None;
             return;
         }
@@ -2647,9 +2892,10 @@ fn enqueue_on_cpu(cpu: usize, key: SlabKey, process: &ProcessObject) {
         }
         state.queued_on = Some(cpu);
         state.last_cpu = cpu;
+        let key = thread.key();
         let mut queue = index.queue.lock();
         if !queue.contains(key) {
-            queue.push(cpu, key, process.share(), &mut state.clock);
+            queue.push(cpu, key, thread.process.share(), &mut state.clock);
         }
     }
     sleep_wake_fence();
@@ -2658,15 +2904,16 @@ fn enqueue_on_cpu(cpu: usize, key: SlabKey, process: &ProcessObject) {
     }
 }
 
-/// Continues a process that has waited, on the CPU where it ran last. If others already wait
+/// Continues a thread that has waited, on the CPU where it ran last. If others already wait
 /// there, it goes to a CPU that has nothing to do.
-fn enqueue_woken(last: usize, key: SlabKey, process: &ProcessObject) {
+fn enqueue_woken(last: usize, thread: &ThreadObject) {
     let others_wait =
         cpu_scheduler(last).is_some_and(|scheduler| !scheduler.queue.lock().is_empty());
-    // A CPU that has not left the process yet still uses its page tables, and the process
-    // could end somewhere else in the meantime.
-    let cpu = if others_wait && current_process_key(last) != Some(key) {
-        let promoted = process.state.lock().promoted;
+    // A CPU that has not left the thread yet still uses its page tables, and the thread could
+    // end somewhere else in the meantime.
+    let left = || current_thread(last).is_none_or(|current| !core::ptr::eq(&*current, thread));
+    let cpu = if others_wait && left() {
+        let promoted = thread.state.lock().promoted;
         policy::choose_idle(promoted).unwrap_or(last)
     } else {
         last
@@ -2674,7 +2921,7 @@ fn enqueue_woken(last: usize, key: SlabKey, process: &ProcessObject) {
     if cpu != last {
         MIGRATION_COUNT.fetch_add(1, Ordering::AcqRel);
     }
-    enqueue_on_cpu(cpu, key, process);
+    enqueue_on_cpu(cpu, thread);
 }
 
 #[derive(Clone, Copy)]
@@ -2710,8 +2957,13 @@ fn user_trap_handler(frame: &mut TrapFrame, event: UserEvent) -> UserAction {
     let cpu = cpu::current_id();
     match event {
         UserEvent::Fault => {
-            if let Some(key) = current_process_key(cpu) {
-                mark_process_dead(key, EXIT_FAULT, true);
+            if let Some(thread) = current_thread(cpu) {
+                let end = End {
+                    code: EXIT_FAULT,
+                    faulted: true,
+                };
+                end_process(&thread.process, end);
+                thread.state.lock().leaving = true;
             }
             UserAction::Leave
         }
@@ -2722,11 +2974,9 @@ fn user_trap_handler(frame: &mut TrapFrame, event: UserEvent) -> UserAction {
                 continue_or_leave(cpu, frame)
             }
             DispatchOutcome::Block => {
-                // The mark can have come before the process was seen to wait.
-                if let Some(key) = current_process_key(cpu) {
-                    if let Some(process) = get_process(key) {
-                        wake_killed(key, &process);
-                    }
+                // The mark can have come before the thread was seen to wait.
+                if let Some(thread) = current_thread(cpu) {
+                    wake_ending(&thread);
                 }
                 UserAction::Leave
             }
@@ -2751,26 +3001,23 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
     let Some(scheduler) = cpu_scheduler(cpu) else {
         return;
     };
-    let key = { scheduler.current.lock().take() };
-    let Some(key) = key else {
+    let current = { scheduler.current.lock().take() };
+    let Some(thread) = current else {
         return;
     };
     timer::set_tick_deadline(cpu, None);
-    let Some(process) = get_process(key) else {
-        return;
-    };
-    count_time(cpu, &process);
+    count_time(cpu, &thread);
     if full_slice {
         PREEMPTION_COUNT.fetch_add(1, Ordering::AcqRel);
     }
     let target = {
-        let mut state = process.state.lock();
-        if state.state == ProcessState::Dead {
+        let mut state = thread.state.lock();
+        if state.state == ThreadState::Dead {
             state.queued_on = None;
             return;
         }
         state.saved_frame = Some(*frame);
-        state.state = ProcessState::Runnable;
+        state.state = ThreadState::Runnable;
         state.last_cpu = cpu;
         state.queued_on = None;
         if full_slice && !stays_on_its_cpu() {
@@ -2790,11 +3037,11 @@ fn reschedule_current(cpu: usize, frame: &TrapFrame, full_slice: bool) {
     };
     if target != cpu {
         MIGRATION_COUNT.fetch_add(1, Ordering::AcqRel);
-        // The target may run the process to its end and free these tables
+        // The target may run the program to its end and free these tables
         // before this CPU has left the trap.
         framework::user::switch_to_kernel_page_tables();
     }
-    enqueue_on_cpu(target, key, &process);
+    enqueue_on_cpu(target, &thread);
 }
 
 /// Whether programs keep their CPUs because a test compares what they get on each.
@@ -2808,8 +3055,8 @@ fn stays_on_its_cpu() -> bool {
 #[cfg(feature = "selftest")]
 static KEEP_CPUS: AtomicBool = AtomicBool::new(false);
 
-/// Counts the time since `process` got this CPU, once.
-fn count_time(cpu: usize, process: &ProcessObject) {
+/// Counts the time since `thread` got this CPU, once.
+fn count_time(cpu: usize, thread: &ThreadObject) {
     let Some(scheduler) = cpu_scheduler(cpu) else {
         return;
     };
@@ -2817,8 +3064,8 @@ fn count_time(cpu: usize, process: &ProcessObject) {
     if since != 0 {
         let ticks = framework::arch::timer_counter().saturating_sub(since);
         let time = timer::ticks_to_duration(ticks, Timer::frequency_hz());
-        let mut state = process.state.lock();
-        state.clock.advance(process.share(), cpu, time);
+        let mut state = thread.state.lock();
+        state.clock.advance(thread.process.share(), cpu, time);
     }
 }
 
@@ -2852,21 +3099,23 @@ pub fn is_idle(cpu: usize) -> bool {
 fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
     let number = frame.syscall_number() as u64;
     let args = frame.syscall_args();
-    let Some(process_key) = current_process_key(cpu) else {
+    let Some(thread) = current_thread(cpu) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
     };
-    let Some(process) = get_process(process_key) else {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
-    };
-    if number == SYSCALL_EXIT {
+    let process = &*thread.process;
+    if number == SYSCALL_EXIT || number == SYSCALL_THREAD_EXIT {
         // Whatever the number is, the program has asked to end.
         let code = args[0] as i64 & 0xff;
-        if let Some(scheduler) = cpu_scheduler(cpu) {
-            let _ = scheduler.current.lock().take();
+        if number == SYSCALL_EXIT {
+            let end = End {
+                code,
+                faulted: false,
+            };
+            end_process(process, end);
         }
-        // Whoever waits for the end may ask right afterwards how much time the group has used.
-        count_time(cpu, &process);
-        mark_process_dead(process_key, code, false);
+        let mut state = thread.state.lock();
+        state.exit_code = code;
+        state.leaving = true;
         return DispatchOutcome::Leave;
     }
     if number == SYSCALL_YIELD {
@@ -2874,57 +3123,61 @@ fn dispatch_syscall(cpu: usize, frame: &mut TrapFrame) -> DispatchOutcome {
             let _ = scheduler.current.lock().take();
         }
         timer::set_tick_deadline(cpu, None);
-        count_time(cpu, &process);
+        count_time(cpu, &thread);
         {
-            let mut state = process.state.lock();
+            let mut state = thread.state.lock();
             state.saved_frame = Some(*frame);
-            state.state = ProcessState::Runnable;
+            state.state = ThreadState::Runnable;
         }
-        enqueue_on_cpu(cpu, process_key, &process);
+        enqueue_on_cpu(cpu, &thread);
         return DispatchOutcome::Leave;
     }
     match number {
-        SYSCALL_CHANNEL_CREATE => syscall_channel_create(&process),
-        SYSCALL_CHANNEL_WRITE => syscall_channel_write(&process, frame, args),
-        SYSCALL_CHANNEL_READ => syscall_channel_read(&process, frame, args),
-        SYSCALL_HANDLE_DUPLICATE => syscall_handle_duplicate(&process, args),
-        SYSCALL_HANDLE_CLOSE => syscall_handle_close(&process, args),
-        SYSCALL_HANDLE_LEND => loans::syscall_lend(&process, args),
-        SYSCALL_HANDLE_RIGHTS => syscall_handle_rights(&process, args),
-        SYSCALL_MEMORY_CREATE => syscall_memory_create(&process, args),
-        SYSCALL_MEMORY_MAP => syscall_memory_map(&process, args),
-        SYSCALL_MEMORY_UNMAP => syscall_memory_unmap(&process, args),
-        SYSCALL_INITRAMFS_OPEN => syscall_initramfs_open(&process, args),
-        SYSCALL_RING_ENTER => syscall_ring_enter(process_key, &process, frame, args),
-        SYSCALL_EVENT_CREATE => syscall_event_create(&process),
-        SYSCALL_EVENT_WAIT => syscall_event_wait(&process, frame, args),
-        SYSCALL_EVENT_SIGNAL => syscall_event_signal(&process, args),
-        SYSCALL_SPAWN => syscall_spawn(&process, args),
-        SYSCALL_PROCESS_WAIT => syscall_process_wait(&process, frame, args),
+        SYSCALL_CHANNEL_CREATE => syscall_channel_create(process),
+        SYSCALL_CHANNEL_WRITE => syscall_channel_write(process, frame, args),
+        SYSCALL_CHANNEL_READ => syscall_channel_read(&thread, frame, args),
+        SYSCALL_HANDLE_DUPLICATE => syscall_handle_duplicate(process, args),
+        SYSCALL_HANDLE_CLOSE => syscall_handle_close(process, args),
+        SYSCALL_HANDLE_LEND => loans::syscall_lend(process, args),
+        SYSCALL_HANDLE_RIGHTS => syscall_handle_rights(process, args),
+        SYSCALL_MEMORY_CREATE => syscall_memory_create(process, args),
+        SYSCALL_MEMORY_MAP => syscall_memory_map(process, args),
+        SYSCALL_MEMORY_UNMAP => syscall_memory_unmap(process, args),
+        SYSCALL_INITRAMFS_OPEN => syscall_initramfs_open(process, args),
+        SYSCALL_RING_ENTER => syscall_ring_enter(&thread, frame, args),
+        SYSCALL_EVENT_CREATE => syscall_event_create(process),
+        SYSCALL_EVENT_WAIT => syscall_event_wait(&thread, frame, args),
+        SYSCALL_EVENT_SIGNAL => syscall_event_signal(process, args),
+        SYSCALL_SPAWN => syscall_spawn(process, args),
+        SYSCALL_PROCESS_WAIT => syscall_process_wait(&thread, frame, args),
         SYSCALL_CLOCK_READ => {
             DispatchOutcome::Return(SyscallReturn::ok(alarms::now_ns().cast_signed()))
         }
-        SYSCALL_RANDOM_FILL => DispatchOutcome::Return(match fill_random(&process, args) {
+        SYSCALL_RANDOM_FILL => DispatchOutcome::Return(match fill_random(process, args) {
             Ok(()) => SyscallReturn::ok(0),
             Err(error) => SyscallReturn::error(error),
         }),
-        SYSCALL_SLEEP_UNTIL => syscall_sleep_until(process_key, &process, frame, args),
-        SYSCALL_PARTITION_OPEN => syscall_partition_open(&process, args),
-        SYSCALL_KILL => syscall_kill(&process, args),
-        SYSCALL_GROUP_CREATE => syscall_group_create(&process),
-        SYSCALL_GROUP_LIMIT => DispatchOutcome::Return(match limit_group(&process, args) {
+        SYSCALL_SLEEP_UNTIL => syscall_sleep_until(&thread, frame, args),
+        SYSCALL_PARTITION_OPEN => syscall_partition_open(process, args),
+        SYSCALL_THREAD_CREATE => DispatchOutcome::Return(match create_thread(process, args) {
+            Ok(handle) => SyscallReturn::ok(handle as i64),
+            Err(error) => SyscallReturn::error(error),
+        }),
+        SYSCALL_KILL => syscall_kill(process, args),
+        SYSCALL_GROUP_CREATE => syscall_group_create(process),
+        SYSCALL_GROUP_LIMIT => DispatchOutcome::Return(match limit_group(process, args) {
             Ok(()) => SyscallReturn::ok(0),
             Err(error) => SyscallReturn::error(error),
         }),
-        SYSCALL_GROUP_USAGE => DispatchOutcome::Return(match group_usage(&process, args) {
+        SYSCALL_GROUP_USAGE => DispatchOutcome::Return(match group_usage(process, args) {
             Ok(used) => SyscallReturn::ok(used),
             Err(error) => SyscallReturn::error(error),
         }),
-        SYSCALL_GROUP_SHARE => DispatchOutcome::Return(match set_group_share(&process, args) {
+        SYSCALL_GROUP_SHARE => DispatchOutcome::Return(match set_group_share(process, args) {
             Ok(()) => SyscallReturn::ok(0),
             Err(error) => SyscallReturn::error(error),
         }),
-        SYSCALL_BLOCK_SIZE => syscall_block_size(&process, args),
+        SYSCALL_BLOCK_SIZE => syscall_block_size(process, args),
         _ => DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
     }
 }
@@ -3012,10 +3265,11 @@ fn syscall_channel_write(
 }
 
 fn syscall_channel_read(
-    process: &ProcessObject,
+    thread: &ThreadObject,
     frame: &TrapFrame,
     args: [usize; 6],
 ) -> DispatchOutcome {
+    let process = &*thread.process;
     let channel_handle = args[0] as u64;
     let (channel, lent) = match lookup_handle(process, channel_handle, RIGHT_READ) {
         Ok(access) => (access.object, access.lent()),
@@ -3028,24 +3282,20 @@ fn syscall_channel_read(
         ReadOutcome::Complete(result) => DispatchOutcome::Return(result),
         ReadOutcome::Error(error) => DispatchOutcome::Return(SyscallReturn::error(error)),
         ReadOutcome::Blocked => {
-            let mut state = process.state.lock();
-            state.pending = Some(PendingOp::ChannelRead {
+            let pending = PendingOp::ChannelRead {
                 channel,
                 data: args[1],
                 len: args[2],
                 handles: args[3],
                 handle_capacity: args[4],
-            });
-            state.lent = lent;
-            state.saved_frame = Some(*frame);
-            state.state = ProcessState::Blocked;
-            drop(state);
-            if let Some(endpoint) = get_channel(channel.slot) {
-                endpoint.waiters.add(process.key());
-            }
+            };
+            thread.block(frame, pending, lent);
+            wait_for_object(process, channel);
             // A writer on another CPU may have run between the empty read and
             // the state change, when there was nobody to wake yet.
             if channel_ready(channel) {
+                // Through the list, where only one CPU works at a time. Another one that
+                // looks while a read is claimed would find nobody who waits.
                 wake_channel_readers(channel);
             }
             wait_with(process, lent);
@@ -3059,24 +3309,30 @@ fn syscall_channel_read(
 fn wait_with(process: &ProcessObject, lent: Option<ObjectKey>) {
     loans::wait(process, lent);
     if loans::is_over(lent) {
-        loans::end_waits(process.key(), process);
+        loans::end_waits(process);
     }
 }
 
 fn syscall_handle_duplicate(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
     let handle = args[0] as u64;
     let requested = u32::try_from(args[1]).unwrap_or(u32::MAX);
-    let entry = match lookup_handle(process, handle, RIGHT_DUPLICATE) {
+    let entry = match hold_handle(process, handle, RIGHT_DUPLICATE) {
         Ok(entry) => entry,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
     let allowed = allowed_rights(entry.object.kind);
-    if requested == 0 || requested & !allowed != 0 || requested & !entry.rights != 0 {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_ACCESS_DENIED));
-    }
-    match insert_handle_for(process, entry.named, requested, true) {
+    let result = if requested == 0 || requested & !allowed != 0 || requested & !entry.rights != 0 {
+        Err(ERR_ACCESS_DENIED)
+    } else {
+        insert_handle_for(process, entry.named, requested, false)
+    };
+    match result {
+        // It took over the reference.
         Ok(handle) => DispatchOutcome::Return(SyscallReturn::ok(handle as i64)),
-        Err(error) => DispatchOutcome::Return(SyscallReturn::error(error)),
+        Err(error) => {
+            release_ref(entry.named);
+            DispatchOutcome::Return(SyscallReturn::error(error))
+        }
     }
 }
 
@@ -3130,13 +3386,23 @@ fn syscall_memory_create(process: &ProcessObject, args: [usize; 6]) -> DispatchO
 }
 
 fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
-    let handle = args[0] as u64;
-    let entry = match lookup_handle(process, handle, RIGHT_MAP) {
+    // Another thread may close the handle, and memory that is mapped must not go away.
+    let entry = match hold_handle(process, args[0] as u64, RIGHT_MAP) {
         Ok(entry) => entry,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
+    let result = map_memory(process, &entry);
+    release_ref(entry.named);
+    DispatchOutcome::Return(match result {
+        Ok(address) => SyscallReturn::ok(address as i64),
+        Err(error) => SyscallReturn::error(error),
+    })
+}
+
+/// Maps the memory and returns its address.
+fn map_memory(process: &ProcessObject, entry: &Access) -> Result<usize, i64> {
     if entry.object.kind != ObjectKind::Memory {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
+        return Err(ERR_INVALID_ARGUMENT);
     }
     let lent = entry.lent();
     let mapping = if entry.rights & RIGHT_READ != 0 {
@@ -3146,29 +3412,35 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
             Mapping::UserReadOnly
         }
     } else {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_ACCESS_DENIED));
+        return Err(ERR_ACCESS_DENIED);
     };
     let memory = entry.object;
     let Some(memory_object) = get_memory(memory.slot) else {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
+        return Err(ERR_BAD_HANDLE);
     };
     let backing = memory_object.backing.lock();
     let MemoryBacking::Frames(span) = &*backing else {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
+        return Err(ERR_INVALID_ARGUMENT);
     };
     let Some(space_key) = *process.space.lock() else {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
+        return Err(ERR_BAD_HANDLE);
     };
     let Some(space) = get_space(space_key.slot) else {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
+        return Err(ERR_BAD_HANDLE);
     };
     let va = {
         let mut inner = space.inner.lock();
         let len = span.len();
         let Some((va, position)) = inner.find_range(len) else {
-            return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_SPACE));
+            return Err(ERR_NO_SPACE);
         };
+        // Before anybody can find the record: the end of a loan drops this use again. It may
+        // also have dropped the last one already.
+        if !take_reference(&memory_object.refs) {
+            return Err(ERR_REVOKED);
+        }
         if let Err(error) = inner.map(va, span, mapping) {
+            decrement(&memory_object.refs);
             let code = match error {
                 UserError::OutOfMemory | UserError::PageTable(PageTableError::OutOfMemory) => {
                     ERR_NO_MEMORY
@@ -3176,7 +3448,7 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
                 UserError::PageTable(_) => ERR_NO_SPACE,
                 _ => ERR_INVALID_ARGUMENT,
             };
-            return DispatchOutcome::Return(SyscallReturn::error(code));
+            return Err(code);
         }
         let record = MappedMemory {
             object: memory,
@@ -3184,8 +3456,6 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
             va,
             len,
         };
-        // Before anybody can find the record: the end of a loan drops this use again.
-        memory_object.refs.fetch_add(1, Ordering::AcqRel);
         inner.mapped_memories.insert(position, record);
         va
     };
@@ -3197,9 +3467,9 @@ fn syscall_memory_map(process: &ProcessObject, args: [usize; 6]) -> DispatchOutc
         if let Ok(object) = unmapped {
             release_after_shootdown(vec![object]);
         }
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_REVOKED));
+        return Err(ERR_REVOKED);
     }
-    DispatchOutcome::Return(SyscallReturn::ok(va as i64))
+    Ok(va)
 }
 
 fn syscall_memory_unmap(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
@@ -3386,10 +3656,11 @@ fn syscall_event_signal(process: &ProcessObject, args: [usize; 6]) -> DispatchOu
 }
 
 fn syscall_event_wait(
-    process: &ProcessObject,
+    thread: &ThreadObject,
     frame: &TrapFrame,
     args: [usize; 6],
 ) -> DispatchOutcome {
+    let process = &*thread.process;
     let handle = args[0] as u64;
     let (event, lent) = match lookup_event(process, handle, RIGHT_WAIT) {
         Ok(access) => (access.object, access.lent()),
@@ -3401,15 +3672,10 @@ fn syscall_event_wait(
     if take_signal(&event_object) {
         return DispatchOutcome::Return(SyscallReturn::ok(0));
     }
-    let mut state = process.state.lock();
-    state.pending = Some(PendingOp::EventWait { event });
-    state.lent = lent;
-    state.saved_frame = Some(*frame);
-    state.state = ProcessState::Blocked;
-    drop(state);
+    thread.block(frame, PendingOp::EventWait { event }, lent);
     event_object.waiters.add(process.key());
-    if event_object.signaled.load(Ordering::Acquire) > 0 {
-        wake_event_waiters(event);
+    if event_object.signaled.load(Ordering::Acquire) > 0 || get_event(event.slot).is_none() {
+        wake_waiters_of(&event_object, event);
     }
     wait_with(process, lent);
     DispatchOutcome::Block
@@ -3421,7 +3687,7 @@ fn retry_ring_operations(ring: ObjectKey) {
     if let Some(memory) = get_memory(ring.slot) {
         memory.waiters.wake(
             |process| process.waits_for(ring),
-            |_, process| {
+            |process| {
                 complete_ring_operations(process, |pending| pending.object() == Some(ring));
                 ring_free(ring).is_some_and(|free| free > 0)
             },
@@ -3430,33 +3696,29 @@ fn retry_ring_operations(ring: ObjectKey) {
 }
 
 fn syscall_sleep_until(
-    key: SlabKey,
-    process: &ProcessObject,
+    thread: &ThreadObject,
     frame: &TrapFrame,
     args: [usize; 6],
 ) -> DispatchOutcome {
+    let process = &*thread.process;
     let alarm = Alarm::new(args[0] as u64, args[1] as u64);
     if alarm.reached() {
         return DispatchOutcome::Return(SyscallReturn::ok(0));
     }
-    let mut state = process.state.lock();
-    state.pending = Some(PendingOp::Sleep { alarm: alarm.id });
-    state.saved_frame = Some(*frame);
-    state.state = ProcessState::Blocked;
-    drop(state);
-    alarms::set(alarm, key);
-    if process.state.lock().killed {
+    thread.block(frame, PendingOp::Sleep { alarm: alarm.id }, None);
+    alarms::set(alarm, process.key());
+    if process.is_ending() {
         alarms::cancel(alarm.id);
     }
     DispatchOutcome::Block
 }
 
 fn syscall_ring_enter(
-    key: SlabKey,
-    process: &ProcessObject,
+    thread: &ThreadObject,
     frame: &TrapFrame,
     args: [usize; 6],
 ) -> DispatchOutcome {
+    let process = &*thread.process;
     let ring_handle = args[0] as u64;
     let ring = match lookup_handle(process, ring_handle, RIGHT_WRITE) {
         Ok(entry) => entry.object,
@@ -3483,7 +3745,9 @@ fn syscall_ring_enter(
             break;
         }
         match with_ring(ring, |memory| ring_take_submission(memory)) {
-            Some(Some(submission)) => submit_ring_operation(key, process, ring, &submission),
+            Some(Some(submission)) => {
+                submit_ring_operation(process.key(), process, ring, &submission);
+            }
             Some(None) => break,
             None => return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT)),
         }
@@ -3496,12 +3760,9 @@ fn syscall_ring_enter(
         .values()
         .any(|pending| pending.ring == ring);
     if min_complete > u64::from(available) && has_pending {
-        let mut state = process.state.lock();
-        state.pending = Some(PendingOp::RingWait { ring, min_complete });
-        state.saved_frame = Some(*frame);
-        state.state = ProcessState::Blocked;
-        drop(state);
-        wake_ring_waiters_process(process);
+        thread.block(frame, PendingOp::RingWait { ring, min_complete }, None);
+        wait_for_object(process, ring);
+        wake_ring_waiters(process);
         return DispatchOutcome::Block;
     }
     DispatchOutcome::Return(SyscallReturn::ok(i64::from(available)))
@@ -3796,8 +4057,9 @@ fn ring_operation(
         }
         RING_OP_EVENT_WAIT => RingOperation::Event(object(RIGHT_WAIT, ObjectKind::Event)?),
         RING_OP_PROCESS_WAIT => {
-            let target = object(RIGHT_WAIT, ObjectKind::Process)?;
-            if get_process(target.slot).is_some_and(|target| target.pid == process.pid) {
+            let thread = object(RIGHT_WAIT, ObjectKind::Thread);
+            let target = thread.or_else(|_| object(RIGHT_WAIT, ObjectKind::Process))?;
+            if target == ObjectKey::new(ObjectKind::Process, process.key()) {
                 return Err(ERR_INVALID_ARGUMENT);
             }
             RingOperation::Exit(target)
@@ -3858,7 +4120,7 @@ fn syscall_kill(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
     match target.kind {
         ObjectKind::Process => {
             if let Some(target_process) = get_process(target.slot) {
-                kill_process(target.slot, &target_process);
+                end_process(&target_process, KILLED);
             }
         }
         ObjectKind::Group => {
@@ -3932,46 +4194,87 @@ fn group_usage(process: &ProcessObject, args: [usize; 6]) -> Result<i64, i64> {
 }
 
 fn syscall_process_wait(
-    process: &ProcessObject,
+    thread: &ThreadObject,
     frame: &TrapFrame,
     args: [usize; 6],
 ) -> DispatchOutcome {
+    let process = &*thread.process;
     let handle = args[0] as u64;
     let (target, lent) = match lookup_handle(process, handle, RIGHT_WAIT) {
         Ok(access) => (access.object, access.lent()),
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
-    if target.kind != ObjectKind::Process {
+    let own = match target.kind {
+        ObjectKind::Process => target.slot == process.key(),
+        ObjectKind::Thread => target.slot == thread.key(),
+        _ => true,
+    };
+    match end_of(target) {
+        Ok(Some(code)) => return DispatchOutcome::Return(SyscallReturn::ok(code)),
+        Err(error) if !own => return DispatchOutcome::Return(SyscallReturn::error(error)),
+        _ => {}
+    }
+    if own {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
     }
-    let Some(target_process) = get_process(target.slot) else {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_BAD_HANDLE));
-    };
-    {
-        let target_state = target_process.state.lock();
-        if target_state.state == ProcessState::Dead {
-            return DispatchOutcome::Return(SyscallReturn::ok(target_state.exit_code));
-        }
-    }
-    if process.pid == target_process.pid {
-        return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
-    }
-    let mut state = process.state.lock();
-    state.pending = Some(PendingOp::ProcessWait { target });
-    state.lent = lent;
-    state.saved_frame = Some(*frame);
-    state.state = ProcessState::Blocked;
-    drop(state);
-    target_process.waiters.add(process.key());
-    let exit_code = {
-        let target_state = target_process.state.lock();
-        (target_state.state == ProcessState::Dead).then_some(target_state.exit_code)
-    };
-    if let Some(exit_code) = exit_code {
-        wake_process_waiters(target.slot, exit_code);
+    thread.block(frame, PendingOp::ProcessWait { target }, lent);
+    wait_for_object(process, target);
+    match end_of(target) {
+        Ok(None) => {}
+        Ok(Some(code)) => wake_threads(process, target, code, || true),
+        Err(error) => wake_threads(process, target, error, || true),
     }
     wait_with(process, lent);
     DispatchOutcome::Block
+}
+
+/// Starts another thread in a program. It gets registers of its own and nothing else.
+fn create_thread(process: &ProcessObject, args: [usize; 6]) -> Result<u64, i64> {
+    let [entry, stack, argument, thread_pointer, ..] = args;
+    let process = get_process(process.key()).ok_or(ERR_BAD_HANDLE)?;
+    let mut frame = TrapFrame::user(entry, stack, argument, 0);
+    frame.set_thread_pointer(thread_pointer);
+    let thread = add_thread(&process, frame)?;
+    let object = ObjectKey::new(ObjectKind::Thread, thread.key());
+    let handle = insert_handle_for(&process, object, THREAD_ALLOWED_RIGHTS, true);
+    if handle.is_err() {
+        remove_thread(&thread);
+    } else {
+        start_created_thread(&thread, None);
+    }
+    handle
+}
+
+/// Adds a thread that does not run yet.
+fn add_thread(process: &Arc<ProcessObject>, frame: TrapFrame) -> Result<Arc<ThreadObject>, i64> {
+    let charge = process.charge(ThreadObject::COST)?;
+    let thread = Arc::new(ThreadObject::new(Arc::clone(process), frame, charge));
+    let slot = THREADS.lock().insert(Arc::clone(&thread));
+    let slot = slot.ok_or(ERR_NO_MEMORY)?;
+    let key = encode_handle(slot.index, slot.generation);
+    thread.key.store(key, Ordering::Relaxed);
+    let added = {
+        let mut threads = process.threads.lock();
+        let room = threads.len() < MAX_THREADS;
+        if room {
+            threads.push(Arc::clone(&thread));
+        }
+        room
+    };
+    if !added {
+        remove_thread(&thread);
+        return Err(ERR_NO_SPACE);
+    }
+    Ok(thread)
+}
+
+/// Takes back a thread that has not run yet.
+fn remove_thread(thread: &Arc<ThreadObject>) {
+    let mut threads = thread.process.threads.lock();
+    threads.retain(|other| !Arc::ptr_eq(other, thread));
+    drop(threads);
+    let removed = THREADS.lock().remove(thread.key());
+    drop(removed);
 }
 
 fn load_user_space(
@@ -4019,28 +4322,23 @@ fn create_process_suspended(
     let Some(space_slot) = SPACES.lock().insert(Arc::new(address_space)) else {
         return Err(ERR_NO_MEMORY);
     };
-    let Some(thread_slot) = THREADS.lock().insert(()) else {
-        let removed = SPACES.lock().remove(space_slot);
-        drop(removed);
-        return Err(ERR_NO_MEMORY);
-    };
     let pid = NEXT_PID.fetch_add(1, Ordering::AcqRel);
     let process = Arc::new(ProcessObject::new(pid, group, pinned, charge));
     *process.space.lock() = Some(ObjectKey::new(ObjectKind::AddressSpace, space_slot));
-    *process.thread.lock() = Some(ObjectKey::new(ObjectKind::Thread, thread_slot));
-    {
-        let mut state = process.state.lock();
-        state.saved_frame = Some(TrapFrame::user(entry, stack, arg as usize, 0));
-        state.state = ProcessState::Runnable;
-    }
     let Some(slot) = PROCESSES.lock().insert(Arc::clone(&process)) else {
-        let _ = THREADS.lock().remove(thread_slot);
         let removed = SPACES.lock().remove(space_slot);
         drop(removed);
         return Err(ERR_NO_MEMORY);
     };
     let key = encode_handle(slot.index, slot.generation);
     process.key.store(key, Ordering::Relaxed);
+    let frame = TrapFrame::user(entry, stack, arg as usize, 0);
+    if let Err(error) = add_thread(&process, frame) {
+        cleanup_process_resources(slot);
+        let removed = PROCESSES.lock().remove(slot);
+        drop(removed);
+        return Err(error);
+    }
     Ok((ObjectKey::new(ObjectKind::Process, slot), process))
 }
 
@@ -4081,7 +4379,14 @@ fn create_process_in(
     Ok((process_key, process.pid))
 }
 
-fn start_created_process(slot: SlabKey, process: &ProcessObject, placement: Option<usize>) {
+fn start_created_process(process: &ProcessObject, placement: Option<usize>) {
+    let first = process.threads.lock().first().cloned();
+    if let Some(thread) = first {
+        start_created_thread(&thread, placement);
+    }
+}
+
+fn start_created_thread(thread: &ThreadObject, placement: Option<usize>) {
     let cpu = placement.unwrap_or_else(policy::choose_new_cpu);
     let min_capacity = policy::online_cpus()
         .into_iter()
@@ -4091,7 +4396,7 @@ fn start_created_process(slot: SlabKey, process: &ProcessObject, placement: Opti
     if cpu::capacity(cpu).max(1) == min_capacity {
         SMALL_PLACEMENT_COUNT.fetch_add(1, Ordering::AcqRel);
     }
-    enqueue_on_cpu(cpu, slot, process);
+    enqueue_on_cpu(cpu, thread);
 }
 
 fn spawn_kernel_process(
@@ -4113,7 +4418,7 @@ fn spawn_kernel_process(
             return Err(error);
         }
     }
-    start_created_process(key, &process, None);
+    start_created_process(&process, None);
     Ok(key)
 }
 
@@ -4536,28 +4841,42 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
         {
             return DispatchOutcome::Return(SyscallReturn::error(ERR_INVALID_ARGUMENT));
         }
-        match lookup_handle(process, *id, RIGHT_TRANSFER) {
+        // The references belong to the new process, and the handles go when it is complete.
+        match hold_handle(process, *id, RIGHT_TRANSFER) {
             Ok(access) => initial_entries.push(HandleEntry {
                 object: access.named,
                 rights: access.rights,
             }),
-            Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
+            Err(error) => {
+                release_all(&initial_entries);
+                return DispatchOutcome::Return(SyscallReturn::error(error));
+            }
         }
     }
+    let held = initial_entries.clone();
     let created = create_process_in(group.clone(), &image, initial_entries, arg, false);
     let (child, pid) = match created {
         Ok(child) => child,
-        Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
-    };
-    {
-        let mut handles = process.handles.lock();
-        for id in &handle_ids {
-            let _ = handles.table.remove(*id);
+        Err(error) => {
+            release_all(&held);
+            return DispatchOutcome::Return(SyscallReturn::error(error));
         }
-        let _ = handles.table.remove(image_handle);
-    }
-    release_ref(image_entry.named);
-    let joined = group.map_or(Ok(()), |group| group.add(child.slot));
+    };
+    let given = {
+        let mut handles = process.handles.lock();
+        let ids = || handle_ids.iter().chain([&image_handle]);
+        // Another thread may have closed or given away one of them.
+        if ids().all(|id| handles.table.get(*id).is_some()) {
+            Ok(ids()
+                .filter_map(|id| handles.table.remove(*id))
+                .collect::<Vec<_>>())
+        } else {
+            Err(ERR_BAD_HANDLE)
+        }
+    };
+    let joined = given
+        .map(|given| release_all(&given))
+        .and_then(|()| group.map_or(Ok(()), |group| group.add(child.slot)));
     let process_handle = match joined
         .and_then(|()| insert_handle_for(process, child, PROCESS_DEFAULT_RIGHTS, true))
     {
@@ -4570,26 +4889,32 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
         }
     };
     if let Some(child_process) = get_process(child.slot) {
-        start_created_process(child.slot, &child_process, None);
+        start_created_process(&child_process, None);
     }
     DispatchOutcome::Return(SyscallReturn::pair(process_handle as i64, pid))
 }
 
-fn pop_runnable(cpu: usize) -> Option<SlabKey> {
+fn release_all(entries: &[HandleEntry]) {
+    for entry in entries {
+        release_ref(entry.object);
+    }
+}
+
+fn pop_runnable(cpu: usize) -> Option<Arc<ThreadObject>> {
     let scheduler = cpu_scheduler(cpu)?;
     loop {
         let (key, _share) = { scheduler.queue.lock().pop(cpu)? };
-        let Some(process) = get_process(key) else {
+        let Some(thread) = get_thread(key) else {
             continue;
         };
-        let mut state = process.state.lock();
-        if state.state != ProcessState::Runnable || state.queued_on != Some(cpu) {
+        let mut state = thread.state.lock();
+        if state.state != ThreadState::Runnable || state.queued_on != Some(cpu) {
             continue;
         }
         state.queued_on = None;
         state.last_cpu = cpu;
         drop(state);
-        return Some(key);
+        return Some(thread);
     }
 }
 
@@ -4608,7 +4933,7 @@ fn run_next(cpu: usize) -> bool {
         return true;
     }
     if let Some(next) = pop_runnable(cpu) {
-        run_process(cpu, next);
+        run_thread(cpu, &next);
         return true;
     }
     run_normal_tasks(cpu, scheduler)
@@ -4655,58 +4980,42 @@ fn start_slice(cpu: usize, scheduler: &CpuScheduler) {
 /// host that stops a virtual CPU at the wrong moment has the same effect.
 pub static LONG_START: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-fn run_process(cpu: usize, key: SlabKey) {
+fn run_thread(cpu: usize, thread: &Arc<ThreadObject>) {
     let Some(scheduler) = cpu_scheduler(cpu) else {
         return;
     };
-    let Some(process) = get_process(key) else {
-        return;
-    };
-    let (root, frame) = {
-        let mut state = process.state.lock();
-        if state.state != ProcessState::Runnable {
-            return;
-        }
-        let Some(frame) = state.saved_frame.take() else {
-            state.state = ProcessState::Blocked;
-            return;
-        };
-        let root = match process_root(&process) {
-            Some(root) => root,
-            None => {
-                state.saved_frame = Some(frame);
-                state.state = ProcessState::Dead;
-                return;
-            }
-        };
-        (root, frame)
-    };
-    *scheduler.current.lock() = Some(key);
+    let process = &*thread.process;
+    *scheduler.current.lock() = Some(Arc::clone(thread));
     start_slice(cpu, scheduler);
     // An interrupt from here on is taken in the program, which then gives up the CPU. One
     // that came before would be noticed only at the next interrupt, and when it was the
     // end of the time slice, there would be none.
     let _ = framework::arch::disable_interrupts();
-    if process.state.lock().killed {
+    let leave = || {
         framework::arch::enable_interrupts();
         timer::set_tick_deadline(cpu, None);
         let _ = scheduler.current.lock().take();
-        mark_process_dead(key, EXIT_KILLED, false);
+    };
+    let root = process_root(process).filter(|_| !process.is_ending());
+    let Some(root) = root else {
+        leave();
+        finish_thread(thread);
         return;
-    }
+    };
     if must_reschedule(cpu) {
-        framework::arch::enable_interrupts();
-        timer::set_tick_deadline(cpu, None);
-        let _ = scheduler.current.lock().take();
-        process.state.lock().saved_frame = Some(frame);
-        enqueue_on_cpu(cpu, key, &process);
+        leave();
+        enqueue_on_cpu(cpu, thread);
         return;
     }
+    let Some(frame) = thread.state.lock().saved_frame.take() else {
+        leave();
+        return;
+    };
     scheduler.program.store(process.pid, Ordering::Relaxed);
     let now = framework::arch::timer_counter();
     scheduler.since.store(now, Ordering::Relaxed);
     let _ = user::enter_user(root, &frame);
-    count_time(cpu, &process);
+    count_time(cpu, thread);
     scheduler.program.store(0, Ordering::Relaxed);
     #[cfg(feature = "selftest")]
     if let Some(cpus) =
@@ -4716,7 +5025,9 @@ fn run_process(cpu: usize, key: SlabKey) {
     }
     timer::set_tick_deadline(cpu, None);
     let _ = scheduler.current.lock().take();
-    let _ = process;
+    if thread.state.lock().leaving {
+        finish_thread(thread);
+    }
 }
 
 /// Sleeps until the next interrupt unless work arrived since the caller read
@@ -4746,9 +5057,7 @@ fn wait_for_process_key(cpu: usize, key: SlabKey) -> bool {
     loop {
         let epoch = wake_epoch();
         if let Some(process) = get_process(key) {
-            let state = process.state.lock();
-            if state.state == ProcessState::Dead {
-                drop(state);
+            if process.end().is_some() {
                 flush_log_pending();
                 return true;
             }
@@ -4761,7 +5070,7 @@ fn wait_for_process_key(cpu: usize, key: SlabKey) -> bool {
         cleanup_dead_processes();
         flush_log_pending();
         if let Some(process) = get_process(key) {
-            if process.state.lock().state == ProcessState::Dead {
+            if process.end().is_some() {
                 flush_log_pending();
                 return true;
             }
@@ -4913,11 +5222,12 @@ pub fn init_trap_handler() {
 pub fn warm_up() {
     // More than any test runs at the same time.
     const PROGRAMS: usize = 128;
+    const THREADS_IN_USE: usize = 512;
     const CHANNELS_IN_USE: usize = 3200;
     const OTHER_OBJECTS: usize = 1024;
     for id in 0..cpu::count().min(MAX_CPUS) {
         if let Some(scheduler) = cpu_scheduler(id) {
-            scheduler.queue.lock().reserve(PROGRAMS);
+            scheduler.queue.lock().reserve(THREADS_IN_USE);
         }
     }
     let process_keys = (0..PROGRAMS)
@@ -4927,8 +5237,13 @@ pub fn warm_up() {
                 .insert(Arc::new(ProcessObject::new(0, None, false, Charge::none())))
         })
         .collect::<Vec<_>>();
-    let thread_keys = (0..PROGRAMS)
-        .filter_map(|_| THREADS.lock().insert(()))
+    let nobody = Arc::new(ProcessObject::new(0, None, false, Charge::none()));
+    let thread_keys = (0..THREADS_IN_USE)
+        .filter_map(|_| {
+            let frame = TrapFrame::user(0, 0, 0, 0);
+            let thread = ThreadObject::new(Arc::clone(&nobody), frame, Charge::none());
+            THREADS.lock().insert(Arc::new(thread))
+        })
         .collect::<Vec<_>>();
     let space_keys = (0..PROGRAMS)
         .filter_map(|_| {
@@ -4994,7 +5309,8 @@ pub fn warm_up() {
         drop(removed);
     }
     for key in thread_keys {
-        let _ = THREADS.lock().remove(key);
+        let removed = THREADS.lock().remove(key);
+        drop(removed);
     }
     for key in space_keys {
         let removed = SPACES.lock().remove(key);
@@ -5072,7 +5388,7 @@ fn start_init_image(
         drop(removed);
         return Err(InitLoadError::Process(error));
     }
-    start_created_process(slot, &process, None);
+    start_created_process(&process, None);
     Ok(slot)
 }
 
@@ -5120,10 +5436,7 @@ pub fn run_init_scenario(init_image: &'static [u8], _child_image: &'static [u8])
     };
     let boot = cpu::current_id();
     let _ = wait_for_process_key(boot, init_key);
-    let result = get_process(init_key).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
+    let result = get_process(init_key).is_some_and(|process| ended_well(&process));
     reap_pinned();
     result
 }
@@ -5145,8 +5458,7 @@ pub fn serve_init(
     let mut closing = false;
     loop {
         let epoch = wake_epoch();
-        let dead = get_process(init_key)
-            .is_none_or(|process| process.state.lock().state == ProcessState::Dead);
+        let dead = get_process(init_key).is_none_or(|process| process.end().is_some());
         if dead {
             break;
         }
@@ -5156,9 +5468,7 @@ pub fn serve_init(
         }
         cleanup_dead_processes();
         flush_log_pending();
-        if get_process(init_key)
-            .is_none_or(|process| process.state.lock().state == ProcessState::Dead)
-        {
+        if get_process(init_key).is_none_or(|process| process.end().is_some()) {
             break;
         }
         let now = framework::arch::timer_counter();
@@ -5184,10 +5494,7 @@ pub fn serve_init(
         idle_cpu(cpu, epoch, Some(next_deadline));
     }
     flush_log_pending();
-    let ok = get_process(init_key).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
+    let ok = get_process(init_key).is_some_and(|process| ended_well(&process));
     reap_pinned();
     ok
 }
@@ -5537,22 +5844,16 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
         }
     };
     if let Some(process) = get_process(key_a) {
-        start_created_process(key_a, &process, Some(cpu_a));
+        start_created_process(&process, Some(cpu_a));
     }
     if let Some(process) = get_process(key_b) {
-        start_created_process(key_b, &process, Some(cpu_b));
+        start_created_process(&process, Some(cpu_b));
     }
     let boot = cpu::current_id();
     let _ = wait_for_process_key(boot, key_a);
     let _ = wait_for_process_key(boot, key_b);
-    let first_ok = get_process(key_a).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
-    let second_ok = get_process(key_b).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
+    let first_ok = get_process(key_a).is_some_and(|process| ended_well(&process));
+    let second_ok = get_process(key_b).is_some_and(|process| ended_well(&process));
     reap_pinned();
     let after = tlb_shootdown_stats();
     report.acks = after.1;
@@ -5588,7 +5889,7 @@ pub fn selftest_waiters() -> bool {
         });
     }
     let kept = waiters.0.lock().keys.len();
-    waiters.wake(|_| true, |_, _| true);
+    waiters.wake(|_| true, |_| true);
     let left = waiters.0.lock().keys.len();
     kept < 10 && left == 0
 }
@@ -5705,7 +6006,7 @@ fn run_on_disks(
             match create_process_from_image(child_image, handles, argument, true) {
                 Ok((key, _)) => {
                     if let Some(process) = get_process(key.slot) {
-                        start_created_process(key.slot, &process, Some(target));
+                        start_created_process(&process, Some(target));
                     }
                     keys.push(key.slot);
                 }
@@ -5752,7 +6053,7 @@ pub fn run_timer_scenario(child_image: &'static [u8]) -> bool {
         match create_process_from_image(child_image, alloc::vec![entry], 19, true) {
             Ok((watcher, _)) => {
                 if let Some(process) = get_process(watcher.slot) {
-                    start_created_process(watcher.slot, &process, Some(cpu::count() - 1));
+                    start_created_process(&process, Some(cpu::count() - 1));
                 }
                 keys.push(watcher.slot);
             }
@@ -5797,17 +6098,14 @@ fn time_pair(child_image: &'static [u8], programs: [(u64, usize); 2]) -> Option<
     for (key, target) in &keys {
         if let Some(process) = get_process(*key) {
             start = framework::arch::timer_counter();
-            start_created_process(*key, &process, Some(*target));
+            start_created_process(&process, Some(*target));
         }
     }
     let boot = cpu::current_id();
     let mut pass = keys.len() == 2;
     for (key, _) in keys {
         let _ = wait_for_process_key(boot, key);
-        pass &= get_process(key).is_some_and(|process| {
-            let state = process.state.lock();
-            state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-        });
+        pass &= get_process(key).is_some_and(|process| ended_well(&process));
     }
     let elapsed = framework::arch::timer_counter().wrapping_sub(start);
     reap_pinned();
@@ -5825,10 +6123,7 @@ pub fn run_abuse_scenario(child_image: &'static [u8]) -> bool {
         return false;
     };
     let _ = wait_for_process_key(cpu::current_id(), slot);
-    let pass = get_process(slot).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
+    let pass = get_process(slot).is_some_and(|process| ended_well(&process));
     flush_log_pending();
     reap_pinned();
     pass
@@ -5864,7 +6159,7 @@ pub fn run_forgotten_scenario(child_image: &'static [u8]) -> bool {
         };
         add_ref(child);
         if let Some(process) = get_process(child.slot) {
-            start_created_process(child.slot, &process, None);
+            start_created_process(&process, None);
         }
         // Some end before this and some after.
         release_ref(child);
@@ -5934,6 +6229,7 @@ fn run_with_image(child_image: &'static [u8], argument: u64) -> (i64, bool) {
     let count = || {
         (
             PROCESSES.lock().len(),
+            THREADS.lock().len(),
             GROUPS.lock().len(),
             CHANNELS.lock().len(),
             EVENTS.lock().len(),
@@ -5996,7 +6292,7 @@ pub fn run_failure_scenario(child_image: &'static [u8], root: Root) -> FailureRe
             match create_process_from_image(child_image, handles, 65, true) {
                 Ok((key, _)) => {
                     if let Some(process) = get_process(key.slot) {
-                        start_created_process(key.slot, &process, None);
+                        start_created_process(&process, None);
                     }
                     let _ = wait_for_process_key(cpu::current_id(), key.slot);
                     let code = get_process(key.slot).and_then(|process| exit_code(&process));
@@ -6083,10 +6379,7 @@ fn run_exhaust_program(child_image: &'static [u8]) -> bool {
         return false;
     };
     let _ = wait_for_process_key(cpu::current_id(), slot);
-    let pass = get_process(slot).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
+    let pass = get_process(slot).is_some_and(|process| ended_well(&process));
     flush_log_pending();
     reap_pinned();
     pass
@@ -6204,10 +6497,7 @@ pub fn run_selftest_child(child_image: &[u8]) -> bool {
     };
     let boot = cpu::current_id();
     let _ = wait_for_process_key(boot, child_slot);
-    let result = get_process(child_slot).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
+    let result = get_process(child_slot).is_some_and(|process| ended_well(&process));
     reap_pinned();
     result
 }
@@ -6221,8 +6511,8 @@ pub fn run_fault_child(child_image: &'static [u8]) -> bool {
     let boot = cpu::current_id();
     let _ = wait_for_process_key(boot, child_slot);
     let result = get_process(child_slot).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_FAULT && state.faulted
+        let end = process.end();
+        end.is_some_and(|end| end.code == EXIT_FAULT && end.faulted)
     }) && FAULT_COUNT.load(Ordering::Acquire) > faults_before;
     reap_pinned();
     result
@@ -6233,7 +6523,7 @@ fn spawn_pinned_on_cpu(image: &'static [u8], arg: u64, target_cpu: usize) -> Res
     let Some(created) = get_process(process.slot) else {
         return Err(ERR_BAD_HANDLE);
     };
-    start_created_process(process.slot, &created, Some(target_cpu));
+    start_created_process(&created, Some(target_cpu));
     Ok(process.slot)
 }
 
@@ -6243,10 +6533,7 @@ pub fn time_program(child_image: &'static [u8], arg: u64, cpu: usize) -> Option<
     let key = spawn_pinned_on_cpu(child_image, arg, cpu).ok()?;
     let _ = wait_for_process_key(cpu::current_id(), key);
     let elapsed = framework::arch::timer_counter().wrapping_sub(start);
-    let ok = get_process(key).is_some_and(|process| {
-        let state = process.state.lock();
-        state.exit_code == EXIT_NORMAL && !state.faulted
-    });
+    let ok = get_process(key).is_some_and(|process| ended_well(&process));
     reap_pinned();
     ok.then_some(elapsed)
 }
@@ -6283,11 +6570,15 @@ pub fn run_balance_scenario(child_image: &'static [u8]) -> BalanceReport {
     let running = || {
         (0..cpu::count().min(MAX_CPUS))
             .filter(|cpu| {
-                let current = current_process_key(*cpu);
-                current.is_some_and(|key| started.contains(&key))
-                    || cpu_scheduler(*cpu).is_some_and(|scheduler| {
-                        let queue = scheduler.queue.lock();
-                        started.iter().any(|key| queue.contains(*key))
+                let current = current_thread(*cpu);
+                current.is_some_and(|thread| started.contains(&thread.process.key()))
+                    || started.iter().any(|key| {
+                        let process = get_process(*key);
+                        let first = process.and_then(|it| it.threads.lock().first().cloned());
+                        let queue = cpu_scheduler(*cpu).map(|scheduler| scheduler.queue.lock());
+                        first
+                            .zip(queue)
+                            .is_some_and(|(thread, queue)| queue.contains(thread.key()))
                     })
             })
             .count()
@@ -6299,13 +6590,13 @@ pub fn run_balance_scenario(child_image: &'static [u8]) -> BalanceReport {
         spread.then(|| timer::ticks_to_duration(ticks, Timer::frequency_hz()).as_millis());
     for key in &started {
         if let Some(process) = get_process(*key) {
-            kill_process(*key, &process);
+            end_process(&process, KILLED);
         }
     }
     let ended = run_until(LIMIT, || {
-        started.iter().all(|key| {
-            get_process(*key).is_none_or(|process| process.state.lock().state == ProcessState::Dead)
-        })
+        started
+            .iter()
+            .all(|key| get_process(*key).is_none_or(|process| process.end().is_some()))
     });
     reap_pinned();
     BalanceReport {
@@ -6333,14 +6624,8 @@ fn run_sharing_pair(child_image: &'static [u8], first_arg: u64, second_arg: u64)
     };
     let _ = wait_for_process_key(target_cpu, first);
     let _ = wait_for_process_key(target_cpu, second);
-    let first_ok = get_process(first).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
-    let second_ok = get_process(second).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
+    let first_ok = get_process(first).is_some_and(|process| ended_well(&process));
+    let second_ok = get_process(second).is_some_and(|process| ended_well(&process));
     let preempted = PREEMPTION_COUNT.load(Ordering::Acquire) > preemptions_before;
     flush_log_pending();
     reap_pinned();
@@ -6385,14 +6670,11 @@ pub fn run_placement_scenario(child_image: &'static [u8]) -> PlacementReport {
     let Some(created) = get_process(process.slot) else {
         return report;
     };
-    start_created_process(process.slot, &created, None);
+    start_created_process(&created, None);
     report.placed_small = SMALL_PLACEMENT_COUNT.load(Ordering::Acquire) > small_before;
     let boot = cpu::current_id();
     let _ = wait_for_process_key(boot, process.slot);
-    let finished = get_process(process.slot).is_some_and(|process| {
-        let state = process.state.lock();
-        state.state == ProcessState::Dead && state.exit_code == EXIT_NORMAL && !state.faulted
-    });
+    let finished = get_process(process.slot).is_some_and(|process| ended_well(&process));
     report.promoted = PROMOTION_COUNT.load(Ordering::Acquire) > promotions_before;
     flush_log_pending();
     reap_pinned();

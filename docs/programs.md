@@ -51,7 +51,7 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 | DUPLICATE | make another handle |
 | TRANSFER | pass the handle on |
 | MAP | map memory |
-| WAIT | wait for an event or for the end of a process |
+| WAIT | wait for an event or for the end of a process or a thread |
 | SIGNAL | signal an event |
 | EXECUTE | start a program from this memory, this file or something in this directory or partition |
 | KILL | end a process, a group or a loan, and limit a group |
@@ -61,6 +61,7 @@ listed them. `initial_handle(n)` of the runtime computes the number.
 | Object | Purpose | Comes from | Possible rights |
 |---|---|---|---|
 | Process | a running program | `spawn` | DUPLICATE, TRANSFER, WAIT, KILL |
+| Thread | one [thread](#threads) of a program | `thread_create` | DUPLICATE, TRANSFER, WAIT |
 | Group | several programs that are limited or ended together | `group_create` | READ, WRITE, DUPLICATE, TRANSFER, KILL |
 | Channel | one end of a connection for messages | `channel_create` | READ, WRITE, DUPLICATE, TRANSFER |
 | Event | a counter to wake somebody up | `event_create` | WAIT, SIGNAL, DUPLICATE, TRANSFER |
@@ -104,7 +105,7 @@ is a fault.
 ### Processes and groups
 
 A process has its own address space and its own table of handles. It starts with the handles that
-its parent lists and with nothing else, and it has a single thread.
+its parent lists and with nothing else, and with one thread. It can start more, see [below](#threads).
 
 It ends when it calls `exit`, when it does something that the CPU refuses, or when somebody with the
 KILL right ends it. A crash prints one line and leaves everything else running. Whoever has a handle
@@ -119,6 +120,17 @@ Groups can lie inside each other, eight deep. For a group, whoever has KILL can
 
 RFCs [0008](rfc/0008-ending-programs.md), [0009](rfc/0009-limits-for-groups.md) and
 [0010](rfc/0010-shares-of-the-cpus.md) give the reasons.
+
+### Threads
+
+`thread_create` starts another thread in the program, which can have up to 256. They share memory and
+handles, and different CPUs can run them at the same time. A thread needs a stack in memory that the program has
+mapped, and it can have a number for data of its own, the thread pointer. `Thread` in the runtime takes care
+of the stack.
+
+The handle of a thread only tells when it has ended, with `process_wait` or in a ring. Nobody can end a single
+thread from outside. `exit` and a crash end the whole program with all its threads, `thread_exit` ends one of
+them, and the program ends with the last. [RFC 0015](rfc/0015-several-threads.md) has the reasons.
 
 ### Partitions
 

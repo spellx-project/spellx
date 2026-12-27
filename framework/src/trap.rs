@@ -130,6 +130,18 @@ impl TrapFrame {
         frame
     }
 
+    /// Sets the register that a thread finds its own data with.
+    pub fn set_thread_pointer(&mut self, value: usize) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.thread_pointer = value;
+        }
+        #[cfg(target_arch = "riscv64")]
+        if let Some(slot) = self.regs.get_mut(4) {
+            *slot = value;
+        }
+    }
+
     pub fn pc(&self) -> usize {
         self.pc
     }

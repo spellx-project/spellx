@@ -50,7 +50,7 @@ operations at a time.
 | 2 | `RING_OP_CHANNEL_WRITE` | sends a message | WRITE |
 | 3 | `RING_OP_WAIT_UNTIL` | waits for a point in time | |
 | 4 | `RING_OP_EVENT_WAIT` | waits for a signal and takes it | WAIT |
-| 5 | `RING_OP_PROCESS_WAIT` | waits for the end of a process | WAIT |
+| 5 | `RING_OP_PROCESS_WAIT` | waits for the end of a process or a thread | WAIT |
 | 6 | `RING_OP_CANCEL` | ends another operation of this ring | |
 | 7 | `RING_OP_BLOCK_READ` | reads from a partition into a memory object | READ, and WRITE for the memory |
 | 8 | `RING_OP_BLOCK_WRITE` | writes from a memory object to a partition | WRITE, and READ for the memory |

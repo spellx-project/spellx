@@ -33,6 +33,8 @@ pub const SYSCALL_GROUP_USAGE: u64 = 25;
 pub const SYSCALL_GROUP_SHARE: u64 = 26;
 pub const SYSCALL_HANDLE_LEND: u64 = 27;
 pub const SYSCALL_RANDOM_FILL: u64 = 28;
+pub const SYSCALL_THREAD_CREATE: u64 = 29;
+pub const SYSCALL_THREAD_EXIT: u64 = 30;
 
 /// What `group_limit` and `group_usage` speak of: bytes of memory, and programs that run.
 /// Only `group_usage` knows the time of the CPUs, in nanoseconds.
@@ -70,6 +72,8 @@ pub const ERR_REVOKED: i64 = -14;
 pub const ERR_NOT_READY: i64 = -15;
 
 pub const MAX_MESSAGE_BYTES: usize = 256;
+/// Threads that a program can have at once.
+pub const MAX_THREADS: usize = 256;
 /// The most random bytes for one call.
 pub const MAX_RANDOM_BYTES: usize = 256;
 pub const MAX_MESSAGE_HANDLES: usize = 4;

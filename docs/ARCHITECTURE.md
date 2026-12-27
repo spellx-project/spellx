@@ -207,7 +207,8 @@ handlers can do it.
 
 ## Scheduling
 
-Each CPU has a queue of its own for programs. There is no global queue and no global lock.
+Each CPU has a queue of its own for programs, with one entry for each of their threads. What this section
+says about a program holds for each thread by itself. There is no global queue and no global lock.
 
 **Where a program runs**
 
@@ -387,7 +388,7 @@ calls. Nothing is stopped or reset.
 ## What is missing
 
 Writable file systems, networking, USB, PCI, graphics beyond a framebuffer, clocks, regulators and
-other power management, demand paging, several threads in a program, priorities and deadlines for
+other power management, demand paging, waiting for a value in memory, priorities and deadlines for
 programs, and running Linux programs.
 
 Interfaces inside the kernel, system calls and the IDL may change before 1.0. A change that breaks

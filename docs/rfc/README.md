@@ -24,6 +24,7 @@ in [Architecture](../ARCHITECTURE.md) and [Programs and handles](../programs.md)
 | [0012](0012-files-and-directories.md) | A handle for a directory is the right to what is inside | in use |
 | [0013](0013-lending-handles.md) | A handle can be lent and taken back | in use |
 | [0014](0014-random-numbers.md) | The kernel makes random numbers, and one call returns them | in use |
+| [0015](0015-several-threads.md) | A program can have several threads | in use |
 
 ## Writing one
 

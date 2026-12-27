@@ -95,7 +95,7 @@ pub fn move_to(cpu: usize, thread: &ThreadObject, cpus: CpuSet) -> Result<(), i6
 /// Finds places on these CPUs for all reserved time. The caller holds `cpus::CHANGE`.
 pub fn keep_to(chosen: CpuSet) -> Result<(), i64> {
     let mut result = Ok(());
-    let threads = THREADS.lock().keys();
+    let threads = THREADS.keys();
     for thread in threads.into_iter().filter_map(get_thread) {
         let (home, cpus) = {
             let state = thread.state.lock();

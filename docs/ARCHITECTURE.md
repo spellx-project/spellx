@@ -309,10 +309,14 @@ lock.
 
 Locks are taken in this order:
 
-1. A table of objects, only to look something up, to add or to remove it. It is unlocked before the
-   object is locked.
+1. A table of objects, only to add or to remove something. It is unlocked before the object is locked.
 2. The queue of a channel, before a table of handles.
 3. The state of a process, or the memory of a memory object, before an address space.
+
+Looking up an object takes no lock (`framework/src/slab.rs`), because every system call does it, on all CPUs at once. A
+lookup only counts itself in the slot of the object while it takes a reference. Whoever removes an object
+makes its key invalid and then waits for the lookups that have come before, which takes a few instructions. So CPUs that
+use different objects do not slow each other down.
 
 No lock is held while a program runs. Builds with debug assertions check the order while they run and
 panic before two CPUs could wait for each other, see [Testing](testing.md#locks).

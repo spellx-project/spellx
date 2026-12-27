@@ -1274,16 +1274,16 @@ impl CpuScheduler {
     }
 }
 
-static PROCESSES: SpinLock<Slab<Arc<ProcessObject>>> = SpinLock::new(Slab::new());
-static GROUPS: SpinLock<Slab<Arc<GroupObject>>> = SpinLock::new(Slab::new());
-static THREADS: SpinLock<Slab<Arc<ThreadObject>>> = SpinLock::new(Slab::new());
-static SPACES: SpinLock<Slab<Arc<AddressSpaceObject>>> = SpinLock::new(Slab::new());
-static MEMORIES: SpinLock<Slab<Arc<MemoryObject>>> = SpinLock::new(Slab::new());
-static CHANNELS: SpinLock<Slab<Arc<ChannelEndpointObject>>> = SpinLock::new(Slab::new());
-static EVENTS: SpinLock<Slab<Arc<EventObject>>> = SpinLock::new(Slab::new());
-static INITRAMFS: SpinLock<Slab<Arc<InitramfsObject>>> = SpinLock::new(Slab::new());
-static BLOCKS: SpinLock<Slab<Arc<BlockObject>>> = SpinLock::new(Slab::new());
-static NODES: SpinLock<Slab<Arc<NodeObject>>> = SpinLock::new(Slab::new());
+static PROCESSES: Slab<ProcessObject> = Slab::new();
+static GROUPS: Slab<GroupObject> = Slab::new();
+static THREADS: Slab<ThreadObject> = Slab::new();
+static SPACES: Slab<AddressSpaceObject> = Slab::new();
+static MEMORIES: Slab<MemoryObject> = Slab::new();
+static CHANNELS: Slab<ChannelEndpointObject> = Slab::new();
+static EVENTS: Slab<EventObject> = Slab::new();
+static INITRAMFS: Slab<InitramfsObject> = Slab::new();
+static BLOCKS: Slab<BlockObject> = Slab::new();
+static NODES: Slab<NodeObject> = Slab::new();
 static LOG_PENDING: SpinLock<Vec<u8>> = SpinLock::new(Vec::new());
 static LOG_FLUSH: SpinLock<()> = SpinLock::new(());
 /// The end of a program, which may have closed it.
@@ -1371,58 +1371,58 @@ fn cpu_scheduler(cpu: usize) -> Option<&'static CpuScheduler> {
 }
 
 fn get_process(key: SlabKey) -> Option<Arc<ProcessObject>> {
-    PROCESSES.lock().get(key).cloned()
+    PROCESSES.get(key)
 }
 
 fn get_thread(key: SlabKey) -> Option<Arc<ThreadObject>> {
-    THREADS.lock().get(key).cloned()
+    THREADS.get(key)
 }
 
 fn get_space(key: SlabKey) -> Option<Arc<AddressSpaceObject>> {
-    SPACES.lock().get(key).cloned()
+    SPACES.get(key)
 }
 
 fn get_group(key: SlabKey) -> Option<Arc<GroupObject>> {
-    GROUPS.lock().get(key).cloned()
+    GROUPS.get(key)
 }
 
 fn get_memory(key: SlabKey) -> Option<Arc<MemoryObject>> {
-    MEMORIES.lock().get(key).cloned()
+    MEMORIES.get(key)
 }
 
 fn get_channel(key: SlabKey) -> Option<Arc<ChannelEndpointObject>> {
-    CHANNELS.lock().get(key).cloned()
+    CHANNELS.get(key)
 }
 
 fn get_event(key: SlabKey) -> Option<Arc<EventObject>> {
-    EVENTS.lock().get(key).cloned()
+    EVENTS.get(key)
 }
 
 fn get_initramfs(key: SlabKey) -> Option<Arc<InitramfsObject>> {
-    INITRAMFS.lock().get(key).cloned()
+    INITRAMFS.get(key)
 }
 
 fn get_block(key: SlabKey) -> Option<Arc<BlockObject>> {
-    BLOCKS.lock().get(key).cloned()
+    BLOCKS.get(key)
 }
 
 fn get_node(key: SlabKey) -> Option<Arc<NodeObject>> {
-    NODES.lock().get(key).cloned()
+    NODES.get(key)
 }
 
 fn object_exists(key: ObjectKey) -> bool {
     match key.kind {
-        ObjectKind::Process => PROCESSES.lock().contains(key.slot),
-        ObjectKind::Group => GROUPS.lock().contains(key.slot),
-        ObjectKind::Thread => THREADS.lock().contains(key.slot),
-        ObjectKind::AddressSpace => SPACES.lock().contains(key.slot),
-        ObjectKind::Memory => MEMORIES.lock().contains(key.slot),
-        ObjectKind::Channel => CHANNELS.lock().contains(key.slot),
-        ObjectKind::Event => EVENTS.lock().contains(key.slot),
-        ObjectKind::Initramfs => INITRAMFS.lock().contains(key.slot),
+        ObjectKind::Process => PROCESSES.contains(key.slot),
+        ObjectKind::Group => GROUPS.contains(key.slot),
+        ObjectKind::Thread => THREADS.contains(key.slot),
+        ObjectKind::AddressSpace => SPACES.contains(key.slot),
+        ObjectKind::Memory => MEMORIES.contains(key.slot),
+        ObjectKind::Channel => CHANNELS.contains(key.slot),
+        ObjectKind::Event => EVENTS.contains(key.slot),
+        ObjectKind::Initramfs => INITRAMFS.contains(key.slot),
         ObjectKind::Disks | ObjectKind::Cpus => true,
-        ObjectKind::Block => BLOCKS.lock().contains(key.slot),
-        ObjectKind::Node => NODES.lock().contains(key.slot),
+        ObjectKind::Block => BLOCKS.contains(key.slot),
+        ObjectKind::Node => NODES.contains(key.slot),
         ObjectKind::Lent | ObjectKind::Loan => loans::exists(key.slot),
         ObjectKind::Watch => watches::exists(key.slot),
     }
@@ -1527,7 +1527,7 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                     return;
                 };
                 if previous == 1 {
-                    let removed = GROUPS.lock().remove(key.slot);
+                    let removed = GROUPS.remove(key.slot);
                     drop(removed);
                 }
             }
@@ -1538,7 +1538,7 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                     return;
                 };
                 if previous == 1 {
-                    let removed = MEMORIES.lock().remove(key.slot);
+                    let removed = MEMORIES.remove(key.slot);
                     if let Some(memory) = removed {
                         // Threads can still wait for results in it.
                         memory.waiters.wake(
@@ -1558,7 +1558,7 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                     return;
                 };
                 if previous == 1 {
-                    let removed = EVENTS.lock().remove(key.slot);
+                    let removed = EVENTS.remove(key.slot);
                     if let Some(event) = removed {
                         wake_waiters_of(&event, key);
                     }
@@ -1572,7 +1572,7 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                     return;
                 };
                 if previous == 1 {
-                    let removed = INITRAMFS.lock().remove(key.slot);
+                    let removed = INITRAMFS.remove(key.slot);
                     drop(removed);
                 }
             }
@@ -1583,7 +1583,7 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                     return;
                 };
                 if previous == 1 {
-                    let removed = BLOCKS.lock().remove(key.slot);
+                    let removed = BLOCKS.remove(key.slot);
                     drop(removed);
                 }
             }
@@ -1594,7 +1594,7 @@ fn release_one(key: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
                     return;
                 };
                 if previous == 1 {
-                    let removed = NODES.lock().remove(key.slot);
+                    let removed = NODES.remove(key.slot);
                     drop(removed);
                 }
             }
@@ -1622,7 +1622,7 @@ fn release_channel_ref(slot: SlabKey, orphaned: &mut Vec<ObjectKey>) {
     if previous != 1 {
         return;
     }
-    let Some(removed) = CHANNELS.lock().remove(slot) else {
+    let Some(removed) = CHANNELS.remove(slot) else {
         return;
     };
     let peer_key = *removed.peer.lock();
@@ -1643,7 +1643,7 @@ fn release_channel_ref(slot: SlabKey, orphaned: &mut Vec<ObjectKey>) {
             if peer_object.kernel_owned {
                 if let Some(previous) = decrement(&peer_object.refs) {
                     if previous == 1 {
-                        let _ = CHANNELS.lock().remove(peer.slot);
+                        let _ = CHANNELS.remove(peer.slot);
                     }
                 }
             }
@@ -2424,7 +2424,7 @@ fn file_completion(
                 refs: AtomicU32::new(1),
                 _charge: process.charge(object_cost::<NodeObject>())?,
             };
-            let slot = NODES.lock().insert(Arc::new(object)).ok_or(ERR_NO_MEMORY)?;
+            let slot = NODES.insert(Arc::new(object)).ok_or(ERR_NO_MEMORY)?;
             let object = ObjectKey::new(ObjectKind::Node, slot);
             let handle = insert_handle_for(process, object, rights, false)
                 .inspect_err(|_| release_ref(object))?;
@@ -2440,7 +2440,7 @@ fn file_completion(
                 return Err(ERR_NO_MEMORY);
             }
             let object = MemoryObject::sealed(MemoryBacking::Frames(Arc::new(memory)), charge);
-            let slot = MEMORIES.lock().insert(Arc::new(object));
+            let slot = MEMORIES.insert(Arc::new(object));
             let object = ObjectKey::new(ObjectKind::Memory, slot.ok_or(ERR_NO_MEMORY)?);
             // Without WRITE, nobody can change what the kernel has read.
             let map = if rights & RIGHT_READ != 0 {
@@ -2983,17 +2983,17 @@ fn cleanup_process_resources(key: SlabKey) {
     // A process that could not start has a thread that never ran.
     let threads = core::mem::take(&mut *process.threads.lock());
     for thread in threads {
-        let removed = THREADS.lock().remove(thread.key());
+        let removed = THREADS.remove(thread.key());
         drop(removed);
     }
     if let Some(space_key) = space {
-        let removed = SPACES.lock().remove(space_key.slot);
+        let removed = SPACES.remove(space_key.slot);
         drop(removed);
     }
 }
 
 fn cleanup_dead_processes() {
-    let keys = PROCESSES.lock().keys();
+    let keys = PROCESSES.keys();
     for key in keys {
         let dead = get_process(key).is_some_and(|process| process.end().is_some());
         if dead {
@@ -3003,13 +3003,13 @@ fn cleanup_dead_processes() {
 }
 
 fn reap_pinned() {
-    let keys = PROCESSES.lock().keys();
+    let keys = PROCESSES.keys();
     for key in keys {
         let remove =
             get_process(key).is_some_and(|process| process.pinned && process.end().is_some());
         if remove {
             cleanup_process_resources(key);
-            let removed = PROCESSES.lock().remove(key);
+            let removed = PROCESSES.remove(key);
             drop(removed);
         }
     }
@@ -3165,7 +3165,7 @@ fn kill_group(group: Arc<GroupObject>) {
 fn forget_if_unused(key: SlabKey, process: &ProcessObject) {
     let dead = process.end().is_some();
     if dead && !process.pinned && process.refs.load(Ordering::Acquire) == 0 {
-        let removed = PROCESSES.lock().remove(key);
+        let removed = PROCESSES.remove(key);
         drop(removed);
     }
 }
@@ -3173,7 +3173,7 @@ fn forget_if_unused(key: SlabKey, process: &ProcessObject) {
 /// The same for a thread.
 fn forget_thread_if_unused(thread: &ThreadObject) {
     if thread.exit_code().is_some() && thread.refs.load(Ordering::Acquire) == 0 {
-        let removed = THREADS.lock().remove(thread.key());
+        let removed = THREADS.remove(thread.key());
         drop(removed);
     }
 }
@@ -3692,12 +3692,12 @@ fn syscall_channel_create(process: &ProcessObject) -> DispatchOutcome {
         }
     };
     let first = Arc::new(ChannelEndpointObject::new(first_charge));
-    let Some(first_key) = CHANNELS.lock().insert(first) else {
+    let Some(first_key) = CHANNELS.insert(first) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let second = Arc::new(ChannelEndpointObject::new(second_charge));
-    let Some(second_key) = CHANNELS.lock().insert(second) else {
-        let removed = CHANNELS.lock().remove(first_key);
+    let Some(second_key) = CHANNELS.insert(second) else {
+        let removed = CHANNELS.remove(first_key);
         drop(removed);
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
@@ -3713,8 +3713,8 @@ fn syscall_channel_create(process: &ProcessObject) -> DispatchOutcome {
     {
         Ok(handle) => handle,
         Err(error) => {
-            let _ = CHANNELS.lock().remove(first_key);
-            let _ = CHANNELS.lock().remove(second_key);
+            let _ = CHANNELS.remove(first_key);
+            let _ = CHANNELS.remove(second_key);
             return DispatchOutcome::Return(SyscallReturn::error(error));
         }
     };
@@ -3724,8 +3724,8 @@ fn syscall_channel_create(process: &ProcessObject) -> DispatchOutcome {
             Err(error) => {
                 let removed = process.handles.lock().table.remove(first_handle);
                 let _ = removed;
-                let _ = CHANNELS.lock().remove(first_key);
-                let _ = CHANNELS.lock().remove(second_key);
+                let _ = CHANNELS.remove(first_key);
+                let _ = CHANNELS.remove(second_key);
                 return DispatchOutcome::Return(SyscallReturn::error(error));
             }
         };
@@ -3934,14 +3934,14 @@ fn syscall_memory_create(process: &ProcessObject, args: [usize; 6]) -> DispatchO
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let object = MemoryObject::new(MemoryBacking::Frames(Arc::new(span)), charge);
-    let Some(slot) = MEMORIES.lock().insert(Arc::new(object)) else {
+    let Some(slot) = MEMORIES.insert(Arc::new(object)) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let object = ObjectKey::new(ObjectKind::Memory, slot);
     match insert_handle_for(process, object, MEMORY_DEFAULT_RIGHTS, false) {
         Ok(handle) => DispatchOutcome::Return(SyscallReturn::ok(handle as i64)),
         Err(error) => {
-            let removed = MEMORIES.lock().remove(slot);
+            let removed = MEMORIES.remove(slot);
             drop(removed);
             DispatchOutcome::Return(SyscallReturn::error(error))
         }
@@ -4119,14 +4119,14 @@ fn syscall_initramfs_open(process: &ProcessObject, args: [usize; 6]) -> Dispatch
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
     let object = MemoryObject::sealed(MemoryBacking::Static(file.data), charge);
-    let Some(slot) = MEMORIES.lock().insert(Arc::new(object)) else {
+    let Some(slot) = MEMORIES.insert(Arc::new(object)) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let memory = ObjectKey::new(ObjectKind::Memory, slot);
     match insert_handle_for(process, memory, RIGHT_READ | RIGHT_EXECUTE, false) {
         Ok(memory_handle) => DispatchOutcome::Return(SyscallReturn::ok(memory_handle as i64)),
         Err(error) => {
-            let removed = MEMORIES.lock().remove(slot);
+            let removed = MEMORIES.remove(slot);
             drop(removed);
             DispatchOutcome::Return(SyscallReturn::error(error))
         }
@@ -4181,7 +4181,7 @@ fn open_partition(
         refs: AtomicU32::new(1),
         _charge: process.charge(object_cost::<BlockObject>())?,
     };
-    let slot = BLOCKS.lock().insert(Arc::new(object));
+    let slot = BLOCKS.insert(Arc::new(object));
     let object = ObjectKey::new(ObjectKind::Block, slot.ok_or(ERR_NO_MEMORY)?);
     insert_handle_for(process, object, rights, false).inspect_err(|_| release_ref(object))
 }
@@ -4209,14 +4209,14 @@ fn syscall_event_create(process: &ProcessObject) -> DispatchOutcome {
         Ok(charge) => charge,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
-    let Some(slot) = EVENTS.lock().insert(Arc::new(EventObject::new(charge))) else {
+    let Some(slot) = EVENTS.insert(Arc::new(EventObject::new(charge))) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let object = ObjectKey::new(ObjectKind::Event, slot);
     match insert_handle_for(process, object, EVENT_DEFAULT_RIGHTS, false) {
         Ok(handle) => DispatchOutcome::Return(SyscallReturn::ok(handle as i64)),
         Err(error) => {
-            let removed = EVENTS.lock().remove(slot);
+            let removed = EVENTS.remove(slot);
             drop(removed);
             DispatchOutcome::Return(SyscallReturn::error(error))
         }
@@ -4741,7 +4741,7 @@ fn syscall_group_create(process: &ProcessObject) -> DispatchOutcome {
         Ok(group) => group,
         Err(error) => return DispatchOutcome::Return(SyscallReturn::error(error)),
     };
-    let Some(slot) = GROUPS.lock().insert(group) else {
+    let Some(slot) = GROUPS.insert(group) else {
         return DispatchOutcome::Return(SyscallReturn::error(ERR_NO_MEMORY));
     };
     let object = ObjectKey::new(ObjectKind::Group, slot);
@@ -4926,7 +4926,7 @@ fn add_thread(
     let charge = process.charge(ThreadObject::COST)?;
     let thread = ThreadObject::new(Arc::clone(process), start, priority, charge);
     let thread = Arc::new(thread);
-    let slot = THREADS.lock().insert(Arc::clone(&thread));
+    let slot = THREADS.insert(Arc::clone(&thread));
     let slot = slot.ok_or(ERR_NO_MEMORY)?;
     let key = encode_handle(slot.index, slot.generation);
     thread.key.store(key, Ordering::Relaxed);
@@ -4951,7 +4951,7 @@ fn remove_thread(thread: &Arc<ThreadObject>) {
     let mut threads = thread.process.threads.lock();
     threads.retain(|other| !Arc::ptr_eq(other, thread));
     drop(threads);
-    let removed = THREADS.lock().remove(thread.key());
+    let removed = THREADS.remove(thread.key());
     drop(removed);
 }
 
@@ -4997,14 +4997,14 @@ fn create_process_suspended(
     let (address_space, entry, stack) = load_user_space(image, group.as_deref())?;
     let charge = charge_group(group.as_deref(), Resource::Memory, ProcessObject::COST)
         .ok_or(ERR_NO_MEMORY)?;
-    let Some(space_slot) = SPACES.lock().insert(Arc::new(address_space)) else {
+    let Some(space_slot) = SPACES.insert(Arc::new(address_space)) else {
         return Err(ERR_NO_MEMORY);
     };
     let pid = NEXT_PID.fetch_add(1, Ordering::AcqRel);
     let process = Arc::new(ProcessObject::new(pid, group, pinned, charge));
     *process.space.lock() = Some(ObjectKey::new(ObjectKind::AddressSpace, space_slot));
-    let Some(slot) = PROCESSES.lock().insert(Arc::clone(&process)) else {
-        let removed = SPACES.lock().remove(space_slot);
+    let Some(slot) = PROCESSES.insert(Arc::clone(&process)) else {
+        let removed = SPACES.remove(space_slot);
         drop(removed);
         return Err(ERR_NO_MEMORY);
     };
@@ -5018,7 +5018,7 @@ fn create_process_suspended(
     };
     if let Err(error) = add_thread(&process, start, share::Priority::Normal) {
         cleanup_process_resources(slot);
-        let removed = PROCESSES.lock().remove(slot);
+        let removed = PROCESSES.remove(slot);
         drop(removed);
         return Err(error);
     }
@@ -5054,7 +5054,7 @@ fn create_process_in(
         drop(handles);
         if let Err(error) = added {
             cleanup_process_resources(slot);
-            let removed = PROCESSES.lock().remove(slot);
+            let removed = PROCESSES.remove(slot);
             drop(removed);
             return Err(error);
         }
@@ -5102,7 +5102,7 @@ fn spawn_kernel_process(
     if with_log {
         if let Err(error) = create_log_channel(&process) {
             cleanup_process_resources(key);
-            let removed = PROCESSES.lock().remove(key);
+            let removed = PROCESSES.remove(key);
             drop(removed);
             return Err(error);
         }
@@ -5112,17 +5112,12 @@ fn spawn_kernel_process(
 }
 
 fn create_log_channel(process: &ProcessObject) -> Result<u64, i64> {
-    let Some(sink_slot) = CHANNELS
-        .lock()
-        .insert(Arc::new(ChannelEndpointObject::log_sink()))
-    else {
+    let Some(sink_slot) = CHANNELS.insert(Arc::new(ChannelEndpointObject::log_sink())) else {
         return Err(ERR_NO_MEMORY);
     };
-    let Some(user_slot) = CHANNELS
-        .lock()
-        .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
+    let Some(user_slot) = CHANNELS.insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
     else {
-        let removed = CHANNELS.lock().remove(sink_slot);
+        let removed = CHANNELS.remove(sink_slot);
         drop(removed);
         return Err(ERR_NO_MEMORY);
     };
@@ -5138,15 +5133,15 @@ fn create_log_channel(process: &ProcessObject) -> Result<u64, i64> {
     match insert_handle_for(process, user_key, rights, false) {
         Ok(handle) => Ok(handle),
         Err(error) => {
-            let _ = CHANNELS.lock().remove(sink_slot);
-            let _ = CHANNELS.lock().remove(user_slot);
+            let _ = CHANNELS.remove(sink_slot);
+            let _ = CHANNELS.remove(user_slot);
             Err(error)
         }
     }
 }
 
 fn create_initramfs_handle(process: &ProcessObject, bytes: &'static [u8]) -> Result<u64, i64> {
-    let Some(slot) = INITRAMFS.lock().insert(Arc::new(InitramfsObject {
+    let Some(slot) = INITRAMFS.insert(Arc::new(InitramfsObject {
         bytes,
         refs: AtomicU32::new(1),
     })) else {
@@ -5156,7 +5151,7 @@ fn create_initramfs_handle(process: &ProcessObject, bytes: &'static [u8]) -> Res
     match insert_handle_for(process, object, INITRAMFS_ALLOWED_RIGHTS, false) {
         Ok(handle) => Ok(handle),
         Err(error) => {
-            let removed = INITRAMFS.lock().remove(slot);
+            let removed = INITRAMFS.remove(slot);
             drop(removed);
             Err(error)
         }
@@ -5169,14 +5164,12 @@ fn create_server_channel(
     process: &ProcessObject,
     server: ChannelEndpointObject,
 ) -> Result<(u64, ObjectKey), i64> {
-    let Some(client_slot) = CHANNELS
-        .lock()
-        .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
+    let Some(client_slot) = CHANNELS.insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
     else {
         return Err(ERR_NO_MEMORY);
     };
-    let Some(server_slot) = CHANNELS.lock().insert(Arc::new(server)) else {
-        let removed = CHANNELS.lock().remove(client_slot);
+    let Some(server_slot) = CHANNELS.insert(Arc::new(server)) else {
+        let removed = CHANNELS.remove(client_slot);
         drop(removed);
         return Err(ERR_NO_MEMORY);
     };
@@ -5192,8 +5185,8 @@ fn create_server_channel(
     match insert_handle_for(process, client_key, rights, false) {
         Ok(handle) => Ok((handle, client_key)),
         Err(error) => {
-            let _ = CHANNELS.lock().remove(client_slot);
-            let _ = CHANNELS.lock().remove(server_slot);
+            let _ = CHANNELS.remove(client_slot);
+            let _ = CHANNELS.remove(server_slot);
             Err(error)
         }
     }
@@ -5236,10 +5229,7 @@ pub fn push_typed(mut bytes: &[u8]) {
 }
 
 fn create_input_channel(process: &ProcessObject) -> Result<u64, i64> {
-    let Some(slot) = CHANNELS
-        .lock()
-        .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
-    else {
+    let Some(slot) = CHANNELS.insert(Arc::new(ChannelEndpointObject::new(Charge::none()))) else {
         return Err(ERR_NO_MEMORY);
     };
     let key = ObjectKey::new(ObjectKind::Channel, slot);
@@ -5247,7 +5237,7 @@ fn create_input_channel(process: &ProcessObject) -> Result<u64, i64> {
     let handle = match insert_handle_for(process, key, rights, false) {
         Ok(handle) => handle,
         Err(error) => {
-            let removed = CHANNELS.lock().remove(slot);
+            let removed = CHANNELS.remove(slot);
             drop(removed);
             return Err(error);
         }
@@ -5601,7 +5591,7 @@ fn syscall_spawn(process: &ProcessObject, args: [usize; 6]) -> DispatchOutcome {
         Ok(handle) => handle,
         Err(error) => {
             cleanup_process_resources(child.slot);
-            let removed = PROCESSES.lock().remove(child.slot);
+            let removed = PROCESSES.remove(child.slot);
             drop(removed);
             return DispatchOutcome::Return(SyscallReturn::error(error));
         }
@@ -6014,9 +6004,7 @@ pub fn warm_up() {
     }
     let process_keys = (0..PROGRAMS)
         .filter_map(|_| {
-            PROCESSES
-                .lock()
-                .insert(Arc::new(ProcessObject::new(0, None, false, Charge::none())))
+            PROCESSES.insert(Arc::new(ProcessObject::new(0, None, false, Charge::none())))
         })
         .collect::<Vec<_>>();
     let nobody = Arc::new(ProcessObject::new(0, None, false, Charge::none()));
@@ -6028,13 +6016,13 @@ pub fn warm_up() {
                 share::Priority::Normal,
                 Charge::none(),
             );
-            THREADS.lock().insert(Arc::new(thread))
+            THREADS.insert(Arc::new(thread))
         })
         .collect::<Vec<_>>();
     let space_keys = (0..PROGRAMS)
         .filter_map(|_| {
             let space = UserSpace::new().ok()?;
-            SPACES.lock().insert(Arc::new(AddressSpaceObject {
+            SPACES.insert(Arc::new(AddressSpaceObject {
                 inner: SpinLock::new(AddressSpaceInner {
                     space,
                     _owned: Vec::new(),
@@ -6047,44 +6035,36 @@ pub fn warm_up() {
         .collect::<Vec<_>>();
     let memory_keys = (0..OTHER_OBJECTS)
         .filter_map(|_| {
-            MEMORIES.lock().insert(Arc::new(MemoryObject::new(
+            MEMORIES.insert(Arc::new(MemoryObject::new(
                 MemoryBacking::Static(&[]),
                 Charge::none(),
             )))
         })
         .collect::<Vec<_>>();
     let channel_keys = (0..CHANNELS_IN_USE)
-        .filter_map(|_| {
-            CHANNELS
-                .lock()
-                .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))
-        })
+        .filter_map(|_| CHANNELS.insert(Arc::new(ChannelEndpointObject::new(Charge::none()))))
         .collect::<Vec<_>>();
     let event_keys = (0..OTHER_OBJECTS)
-        .filter_map(|_| {
-            EVENTS
-                .lock()
-                .insert(Arc::new(EventObject::new(Charge::none())))
-        })
+        .filter_map(|_| EVENTS.insert(Arc::new(EventObject::new(Charge::none()))))
         .collect::<Vec<_>>();
     loans::warm_up(OTHER_OBJECTS);
     watches::warm_up(PROGRAMS);
     addresses::warm_up(32);
     let initramfs_keys = (0..4)
         .filter_map(|_| {
-            INITRAMFS.lock().insert(Arc::new(InitramfsObject {
+            INITRAMFS.insert(Arc::new(InitramfsObject {
                 bytes: &[],
                 refs: AtomicU32::new(1),
             }))
         })
         .collect::<Vec<_>>();
     let group_keys = (0..OTHER_OBJECTS)
-        .filter_map(|_| GROUPS.lock().insert(GroupObject::new(None).ok()?))
+        .filter_map(|_| GROUPS.insert(GroupObject::new(None).ok()?))
         .collect::<Vec<_>>();
     let block_keys = (0..4)
         .filter_map(|_| {
             let (_, partition) = disks::partition(0)?;
-            BLOCKS.lock().insert(Arc::new(BlockObject {
+            BLOCKS.insert(Arc::new(BlockObject {
                 through: None,
                 range: partition.range,
                 refs: AtomicU32::new(1),
@@ -6093,36 +6073,36 @@ pub fn warm_up() {
         })
         .collect::<Vec<_>>();
     for key in process_keys {
-        let removed = PROCESSES.lock().remove(key);
+        let removed = PROCESSES.remove(key);
         drop(removed);
     }
     for key in thread_keys {
-        let removed = THREADS.lock().remove(key);
+        let removed = THREADS.remove(key);
         drop(removed);
     }
     for key in space_keys {
-        let removed = SPACES.lock().remove(key);
+        let removed = SPACES.remove(key);
         drop(removed);
     }
     for key in memory_keys {
-        let removed = MEMORIES.lock().remove(key);
+        let removed = MEMORIES.remove(key);
         drop(removed);
     }
     for key in channel_keys {
-        let _ = CHANNELS.lock().remove(key);
+        let _ = CHANNELS.remove(key);
     }
     for key in event_keys {
-        let _ = EVENTS.lock().remove(key);
+        let _ = EVENTS.remove(key);
     }
     for key in initramfs_keys {
-        let _ = INITRAMFS.lock().remove(key);
+        let _ = INITRAMFS.remove(key);
     }
     for key in group_keys {
-        let removed = GROUPS.lock().remove(key);
+        let removed = GROUPS.remove(key);
         drop(removed);
     }
     for key in block_keys {
-        let removed = BLOCKS.lock().remove(key);
+        let removed = BLOCKS.remove(key);
         drop(removed);
     }
 }
@@ -6176,7 +6156,7 @@ fn start_init_image(
     })();
     if let Err(error) = setup {
         cleanup_process_resources(slot);
-        let removed = PROCESSES.lock().remove(slot);
+        let removed = PROCESSES.remove(slot);
         drop(removed);
         return Err(InitLoadError::Process(error));
     }
@@ -6392,9 +6372,7 @@ pub struct InputSelftest {
 }
 
 fn make_input_endpoint() -> Option<(SlabKey, ObjectKey)> {
-    let slot = CHANNELS
-        .lock()
-        .insert(Arc::new(ChannelEndpointObject::new(Charge::none())))?;
+    let slot = CHANNELS.insert(Arc::new(ChannelEndpointObject::new(Charge::none())))?;
     Some((slot, ObjectKey::new(ObjectKind::Channel, slot)))
 }
 
@@ -6445,7 +6423,7 @@ pub fn selftest_input_queue() -> InputSelftest {
             }
         }
     }
-    let removed = CHANNELS.lock().remove(slot);
+    let removed = CHANNELS.remove(slot);
     drop(removed);
     let fake = ProcessObject::new(0, None, false, Charge::none());
     let handle = initial_handle(0);
@@ -6597,7 +6575,7 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
     };
     let memory = MemoryObject::new(MemoryBacking::Frames(Arc::new(span)), Charge::none());
     memory.refs.store(2, Ordering::Relaxed);
-    let Some(slot) = MEMORIES.lock().insert(Arc::new(memory)) else {
+    let Some(slot) = MEMORIES.insert(Arc::new(memory)) else {
         return report;
     };
     let object = ObjectKey::new(ObjectKind::Memory, slot);
@@ -6623,7 +6601,7 @@ pub fn run_unmap_shared_scenario(child_image: &'static [u8]) -> UnmapReport {
             .flatten()
             {
                 cleanup_process_resources(key);
-                let removed = PROCESSES.lock().remove(key);
+                let removed = PROCESSES.remove(key);
                 drop(removed);
             }
             for _ in inserted..2 {
@@ -6689,7 +6667,7 @@ pub fn selftest_waiters() -> bool {
 }
 
 pub fn run_exit_during_reads_scenario(child_image: &'static [u8]) -> bool {
-    let events = EVENTS.lock().len();
+    let events = EVENTS.len();
     let boot = cpu::current_id();
     let other = cpu::count() - 1;
     let passed = (0..100).all(|round| {
@@ -6700,17 +6678,17 @@ pub fn run_exit_during_reads_scenario(child_image: &'static [u8]) -> bool {
         };
         time_pair(child_image, [(16, cpus[0]), (17, cpus[1])]).is_some()
     });
-    passed && EVENTS.lock().len() == events
+    passed && EVENTS.len() == events
 }
 
 /// Programs on every CPU that use the disks at the same time, some of which end while a disk
 /// still writes to their memory. Nothing of them may stay behind.
 #[cfg(feature = "selftest")]
 pub fn run_disk_scenario(child_image: &'static [u8]) -> bool {
-    let before = (MEMORIES.lock().len(), BLOCKS.lock().len());
+    let before = (MEMORIES.len(), BLOCKS.len());
     let free = framework::mm::frame::GLOBAL.stats().free;
     let pass = run_on_disks(child_image, 21..29, Some(29), None);
-    pass && (MEMORIES.lock().len(), BLOCKS.lock().len()) == before
+    pass && (MEMORIES.len(), BLOCKS.len()) == before
         && run_until(Duration::from_secs(10), transfers::all_ended)
         // The heap may have grown, but by less than the memory of a single program.
         && framework::mm::frame::GLOBAL.stats().free + 128 > free
@@ -6728,8 +6706,8 @@ pub fn run_journal_scenario(child_image: &'static [u8]) -> bool {
 #[cfg(feature = "selftest")]
 pub fn run_file_scenario(child_image: &'static [u8], root: Root) -> bool {
     let objects = || {
-        let nodes = NODES.lock().len();
-        (MEMORIES.lock().len(), BLOCKS.lock().len(), nodes)
+        let nodes = NODES.len();
+        (MEMORIES.len(), BLOCKS.len(), nodes)
     };
     let before = objects();
     let free = framework::mm::frame::GLOBAL.stats().free;
@@ -6753,7 +6731,7 @@ fn image_root(root: Root) -> [u8; IMAGE_ROOT_SIZE] {
 #[cfg(feature = "selftest")]
 fn program_image(image: &'static [u8]) -> Option<HandleEntry> {
     let object = MemoryObject::new(MemoryBacking::Static(image), Charge::none());
-    let slot = MEMORIES.lock().insert(Arc::new(object))?;
+    let slot = MEMORIES.insert(Arc::new(object))?;
     Some(HandleEntry {
         object: ObjectKey::new(ObjectKind::Memory, slot),
         rights: MEMORY_ALLOWED_RIGHTS,
@@ -6765,7 +6743,7 @@ fn memory_with(data: &[u8]) -> Option<HandleEntry> {
     let span = FrameSpan::allocate(data.len().div_ceil(PAGE_SIZE))?;
     span.write_shared(0, data);
     let object = MemoryObject::new(MemoryBacking::Frames(Arc::new(span)), Charge::none());
-    let slot = MEMORIES.lock().insert(Arc::new(object))?;
+    let slot = MEMORIES.insert(Arc::new(object))?;
     Some(HandleEntry {
         object: ObjectKey::new(ObjectKind::Memory, slot),
         rights: RIGHT_READ | RIGHT_MAP,
@@ -7145,17 +7123,17 @@ fn run_with_handles(
 ) -> (i64, bool) {
     let count = || {
         (
-            PROCESSES.lock().len(),
-            THREADS.lock().len(),
-            GROUPS.lock().len(),
-            CHANNELS.lock().len(),
-            EVENTS.lock().len(),
+            PROCESSES.len(),
+            THREADS.len(),
+            GROUPS.len(),
+            CHANNELS.len(),
+            EVENTS.len(),
             loans::count(),
             watches::count(),
         )
     };
     let before = count();
-    let Some(image) = MEMORIES.lock().insert(Arc::new(MemoryObject::new(
+    let Some(image) = MEMORIES.insert(Arc::new(MemoryObject::new(
         MemoryBacking::Static(child_image),
         Charge::none(),
     ))) else {

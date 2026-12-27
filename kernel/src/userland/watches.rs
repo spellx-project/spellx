@@ -36,7 +36,7 @@ impl Drop for Watch {
     }
 }
 
-static WATCHES: SpinLock<Slab<Arc<Watch>>> = SpinLock::new(Slab::new());
+static WATCHES: Slab<Watch> = Slab::new();
 
 /// Lets the list of watches grow once, so that tests can compare the memory.
 pub fn warm_up(count: usize) {
@@ -52,25 +52,25 @@ pub fn warm_up(count: usize) {
         _charge: Charge::none(),
     };
     let keys: Vec<_> = (0..count)
-        .filter_map(|_| WATCHES.lock().insert(Arc::new(empty())))
+        .filter_map(|_| WATCHES.insert(Arc::new(empty())))
         .collect();
     for key in keys {
-        let removed = WATCHES.lock().remove(key);
+        let removed = WATCHES.remove(key);
         drop(removed);
     }
 }
 
 fn get(key: SlabKey) -> Option<Arc<Watch>> {
-    WATCHES.lock().get(key).cloned()
+    WATCHES.get(key)
 }
 
 pub fn exists(key: SlabKey) -> bool {
-    WATCHES.lock().contains(key)
+    WATCHES.contains(key)
 }
 
 #[cfg(feature = "selftest")]
 pub fn count() -> usize {
-    WATCHES.lock().len()
+    WATCHES.len()
 }
 
 pub fn add_ref(key: SlabKey) {
@@ -82,7 +82,7 @@ pub fn add_ref(key: SlabKey) {
 pub fn release(key: SlabKey) {
     let last = get(key).filter(|watch| decrement(&watch.refs) == Some(1));
     if let Some(watch) = last {
-        let removed = WATCHES.lock().remove(key);
+        let removed = WATCHES.remove(key);
         drop(removed);
         end(&watch);
     }
@@ -94,7 +94,7 @@ pub fn through(key: SlabKey) -> Option<ObjectKey> {
 
 /// Ends the watches of handles for processes whose loan is over.
 pub fn end_revoked() {
-    let keys = WATCHES.lock().keys();
+    let keys = WATCHES.keys();
     for watch in keys.into_iter().filter_map(get) {
         if loans::is_over(watch.through.as_ref().map(Through::object)) {
             end(&watch);
@@ -183,7 +183,7 @@ pub fn create(process: &ProcessObject, args: [usize; 6]) -> Result<u64, i64> {
     if event.object.kind != ObjectKind::Event {
         return Err(ERR_BAD_HANDLE);
     }
-    let slot = WATCHES.lock().insert(watch).ok_or(ERR_NO_MEMORY)?;
+    let slot = WATCHES.insert(watch).ok_or(ERR_NO_MEMORY)?;
     let object = ObjectKey::new(ObjectKind::Watch, slot);
     let taken = {
         let mut state = watched.state.lock();

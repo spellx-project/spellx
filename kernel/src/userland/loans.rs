@@ -41,19 +41,19 @@ impl Loan {
     }
 }
 
-static LOANS: SpinLock<Slab<Arc<Loan>>> = SpinLock::new(Slab::new());
+static LOANS: Slab<Loan> = Slab::new();
 
 pub fn get(key: SlabKey) -> Option<Arc<Loan>> {
-    LOANS.lock().get(key).cloned()
+    LOANS.get(key)
 }
 
 pub fn exists(key: SlabKey) -> bool {
-    LOANS.lock().contains(key)
+    LOANS.contains(key)
 }
 
 #[cfg(feature = "selftest")]
 pub fn count() -> usize {
-    LOANS.lock().len()
+    LOANS.len()
 }
 
 /// Lets the list of loans grow once, so that tests can compare the memory.
@@ -61,11 +61,11 @@ pub fn warm_up(count: usize) {
     let keys: Vec<_> = (0..count)
         .filter_map(|_| {
             let loan = Loan::new(DISKS, 1, Charge::none());
-            LOANS.lock().insert(Arc::new(loan))
+            LOANS.insert(Arc::new(loan))
         })
         .collect();
     for key in keys {
-        let removed = LOANS.lock().remove(key);
+        let removed = LOANS.remove(key);
         drop(removed);
     }
 }
@@ -88,7 +88,7 @@ pub fn release(object: ObjectKey, orphaned: &mut Vec<ObjectKey>) {
         orphaned.extend(end(&loan));
     }
     if decrement(&loan.refs) == Some(1) {
-        let removed = LOANS.lock().remove(object.slot);
+        let removed = LOANS.remove(object.slot);
         drop(removed);
     }
 }
@@ -221,7 +221,7 @@ fn end(loan: &Loan) -> Option<ObjectKey> {
 /// Takes away all memory that was mapped through loans that are over.
 fn unmap_ended() {
     let mut taken = Vec::new();
-    let spaces = SPACES.lock().keys();
+    let spaces = SPACES.keys();
     for key in spaces {
         let Some(space) = get_space(key) else {
             continue;
@@ -294,7 +294,7 @@ fn create(process: &ProcessObject, entry: &Access, rights: usize) -> Result<Slab
     }
     let charge = process.charge(object_cost::<Loan>())?;
     let loan = Loan::new(entry.named, depth, charge);
-    LOANS.lock().insert(Arc::new(loan)).ok_or(ERR_NO_MEMORY)
+    LOANS.insert(Arc::new(loan)).ok_or(ERR_NO_MEMORY)
 }
 
 /// Ends the loan at once, whoever else can still end it.

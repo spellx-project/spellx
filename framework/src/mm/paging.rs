@@ -128,6 +128,8 @@ pub trait PageTableArch {
     /// A leaf for all addresses below one entry of a higher level, where the hardware
     /// allows that.
     fn block_descriptor(pa: usize, mapping: Mapping, level: usize) -> Option<u64>;
+    /// The address and the permissions of a block, if the entry is one.
+    fn block_parts(entry: u64) -> Option<(usize, Mapping)>;
     fn table_address(entry: u64) -> Option<usize>;
     fn leaf_address(entry: u64) -> Option<usize>;
     fn decode_mapping(entry: u64) -> Option<Mapping>;
@@ -213,6 +215,11 @@ impl PageTableArch for AArch64 {
     fn block_descriptor(pa: usize, mapping: Mapping, level: usize) -> Option<u64> {
         // Bit 1 tells a table or page from a block.
         matches!(level, 1 | 2).then(|| Self::leaf_descriptor(pa, mapping) & !0b10)
+    }
+
+    fn block_parts(entry: u64) -> Option<(usize, Mapping)> {
+        let leaf = (entry & 0b11 == 0b01).then_some(entry | 0b10)?;
+        Some((Self::leaf_address(leaf)?, Self::decode_mapping(leaf)?))
     }
 
     fn table_address(entry: u64) -> Option<usize> {
@@ -338,6 +345,10 @@ impl<const SVPBMT: bool> PageTableArch for RiscV<SVPBMT> {
 
     fn block_descriptor(pa: usize, mapping: Mapping, level: usize) -> Option<u64> {
         (level <= Self::ROOT_LEVEL).then(|| Self::leaf_descriptor(pa, mapping))
+    }
+
+    fn block_parts(entry: u64) -> Option<(usize, Mapping)> {
+        Some((Self::leaf_address(entry)?, Self::decode_mapping(entry)?))
     }
 
     fn table_address(entry: u64) -> Option<usize> {
@@ -583,8 +594,8 @@ impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
         Ok(())
     }
 
-    /// Maps a range with the largest blocks that fit. Such a mapping is meant to stay: the
-    /// other functions do not split a block and fail when they meet one.
+    /// Maps a range with the largest blocks that fit. Such a mapping is meant to stay: only
+    /// `protect_page` splits a block, and the other functions fail when they meet one.
     pub fn map_range_in_blocks(
         &mut self,
         va: usize,
@@ -627,6 +638,134 @@ impl<A: PageTableArch, S: TableStorage> PageTable<A, S> {
             };
             self.write_leaf(va, level, leaf)?;
             done += size;
+        }
+        Ok(())
+    }
+
+    /// Changes what a mapped page allows. If the page is part of a block, tables with
+    /// smaller entries take its place, so this must not happen to a block that is in use.
+    pub fn protect_page(&mut self, va: usize, mapping: Mapping) -> Result<(), PageTableError> {
+        if !va.is_multiple_of(PAGE_SIZE) {
+            return Err(PageTableError::InvalidAlignment);
+        }
+        if !A::valid_va(va) {
+            return Err(PageTableError::AddressOutOfRange);
+        }
+        let mut table = self.root;
+        let mut level = A::ROOT_LEVEL;
+        loop {
+            let index = A::index(va, level).ok_or(PageTableError::InvalidDescriptor)?;
+            let entry = self.storage.read_entry(table, index);
+            if entry == 0 {
+                return Err(PageTableError::NotMapped);
+            }
+            if level == A::LEAF_LEVEL {
+                let address = A::leaf_address(entry).ok_or(PageTableError::InvalidDescriptor)?;
+                let leaf = A::leaf_descriptor(address, mapping);
+                self.storage.write_entry(table, index, leaf);
+                return Ok(());
+            }
+            let child = A::child_level(level).ok_or(PageTableError::InvalidDescriptor)?;
+            table = match A::block_parts(entry) {
+                Some((address, all)) => {
+                    let smaller = self.split_block(address, all, child)?;
+                    self.storage
+                        .write_entry(table, index, A::table_descriptor(smaller));
+                    smaller
+                }
+                None => A::table_address(entry).ok_or(PageTableError::InvalidDescriptor)?,
+            };
+            level = child;
+        }
+    }
+
+    /// A table with entries of `level` that together map the same as one block above it.
+    fn split_block(
+        &mut self,
+        address: usize,
+        mapping: Mapping,
+        level: usize,
+    ) -> Result<usize, PageTableError> {
+        let table = self
+            .storage
+            .alloc_table()
+            .ok_or(PageTableError::OutOfMemory)?;
+        let mut size = PAGE_SIZE;
+        for _ in 0..level.abs_diff(A::LEAF_LEVEL) {
+            size *= A::ENTRY_COUNT;
+        }
+        for index in 0..A::ENTRY_COUNT {
+            let address = address + index * size;
+            let entry = if level == A::LEAF_LEVEL {
+                A::leaf_descriptor(address, mapping)
+            } else {
+                A::block_descriptor(address, mapping, level)
+                    .ok_or(PageTableError::InvalidDescriptor)?
+            };
+            self.storage.write_entry(table, index, entry);
+        }
+        Ok(table)
+    }
+
+    /// Creates the first table on the way to an address, so that later mappings near it
+    /// leave the root alone.
+    pub fn reserve(&mut self, va: usize) -> Result<(), PageTableError> {
+        let index = A::index(va, A::ROOT_LEVEL).ok_or(PageTableError::AddressOutOfRange)?;
+        if self.storage.read_entry(self.root, index) == 0 {
+            let table = self
+                .storage
+                .alloc_table()
+                .ok_or(PageTableError::OutOfMemory)?;
+            self.storage
+                .write_entry(self.root, index, A::table_descriptor(table));
+        }
+        Ok(())
+    }
+
+    /// What the page or block at an address allows.
+    pub fn mapping_at(&self, va: usize) -> Option<Mapping> {
+        let mut table = self.root;
+        let mut level = A::ROOT_LEVEL;
+        loop {
+            let entry = self.storage.read_entry(table, A::index(va, level)?);
+            if level == A::LEAF_LEVEL {
+                return A::decode_mapping(entry);
+            }
+            if let Some((_, mapping)) = A::block_parts(entry) {
+                return Some(mapping);
+            }
+            table = A::table_address(entry)?;
+            level = A::child_level(level)?;
+        }
+    }
+
+    /// Calls `visit` with the address of every table except those below the root entry for
+    /// `skip`. The function may split blocks, and may not see the tables that this adds.
+    pub fn visit_tables(
+        &mut self,
+        skip: usize,
+        visit: &mut impl FnMut(&mut Self, usize) -> Result<(), PageTableError>,
+    ) -> Result<(), PageTableError> {
+        let skip = A::index(skip, A::ROOT_LEVEL);
+        self.visit_below(self.root, A::ROOT_LEVEL, skip, visit)
+    }
+
+    fn visit_below(
+        &mut self,
+        table: usize,
+        level: usize,
+        skip: Option<usize>,
+        visit: &mut impl FnMut(&mut Self, usize) -> Result<(), PageTableError>,
+    ) -> Result<(), PageTableError> {
+        visit(self, table)?;
+        let Some(child) = A::child_level(level) else {
+            return Ok(());
+        };
+        for index in (0..A::ENTRY_COUNT).filter(|index| Some(*index) != skip) {
+            let entry = self.storage.read_entry(table, index);
+            if let Some(next) = A::table_address(entry) {
+                self.visit_below(next, child, None, visit)?;
+            }
         }
         Ok(())
     }
@@ -943,6 +1082,88 @@ mod tests {
         let block = AArch64::block_descriptor(0x4000_0000, Mapping::ReadWrite, 1);
         assert_eq!(block.map(|entry| entry & 0b11), Some(0b01));
         assert_eq!(AArch64::block_descriptor(0, Mapping::ReadWrite, 0), None);
+    }
+
+    /// One page in the middle of a block changes, and every other one stays as it was.
+    fn a_page_of_a_block_is_protected<A: PageTableArch>(page: usize) {
+        const MIB: usize = 1 << 20;
+        const GIB: usize = 1 << 30;
+        let va = !((8 << 30) - 1);
+        let mut table = PageTable::<A, _>::new(MemoryStorage::new(8)).expect("table");
+        table
+            .map_range_in_blocks(va, GIB, GIB, Mapping::ReadWrite)
+            .expect("map");
+        let chosen = 6 * MIB + 5 * PAGE_SIZE;
+        table
+            .protect_page(va + chosen, Mapping::ReadOnly)
+            .expect("protect");
+        let tables = table.storage().tables.len();
+        for offset in (0..GIB).step_by(MIB).chain([
+            chosen - PAGE_SIZE,
+            chosen,
+            chosen + PAGE_SIZE,
+            GIB - PAGE_SIZE,
+        ]) {
+            let expected = if offset == chosen {
+                Mapping::ReadOnly
+            } else {
+                Mapping::ReadWrite
+            };
+            assert_eq!(table.mapping_at(va + offset), Some(expected));
+            let (level, entry) = walk(&table, va + offset).expect("mapped");
+            if level == page {
+                assert_eq!(A::leaf_address(entry), Some(GIB + offset));
+            } else {
+                let (address, _) = A::block_parts(entry).expect("block");
+                assert_eq!(address, GIB + offset / (2 * MIB) * (2 * MIB));
+            }
+        }
+        // The second change of the same page needs no table.
+        table
+            .protect_page(va + chosen, Mapping::ReadWrite)
+            .expect("protect");
+        assert_eq!(table.storage().tables.len(), tables);
+        assert_eq!(table.mapping_at(va + chosen), Some(Mapping::ReadWrite));
+        assert_eq!(
+            table.protect_page(va + GIB, Mapping::ReadOnly),
+            Err(PageTableError::NotMapped)
+        );
+        assert_eq!(table.mapping_at(va + GIB), None);
+    }
+
+    #[test]
+    fn blocks_are_split_to_protect_a_page() {
+        a_page_of_a_block_is_protected::<AArch64>(3);
+        a_page_of_a_block_is_protected::<RiscV<true>>(0);
+        a_page_of_a_block_is_protected::<RiscV<false>>(0);
+    }
+
+    #[test]
+    fn a_visit_reaches_all_tables_but_the_reserved_part() {
+        const GIB: usize = 1 << 30;
+        let base = !((8 << 30) - 1);
+        let mut table = PageTable::<RiscV<false>, _>::new(MemoryStorage::new(16)).expect("table");
+        table
+            .map_page(base, 0, Mapping::ReadWrite)
+            .and_then(|()| table.map_range_in_blocks(base + GIB, GIB, GIB, Mapping::ReadWrite))
+            .and_then(|()| table.reserve(base + 2 * GIB))
+            .expect("map");
+        let root = table.storage.read_entry(table.root(), 511 - 5);
+        // A reserved part gets its mappings without a change of the root.
+        table
+            .map_page(base + 2 * GIB, 0, Mapping::ReadWrite)
+            .expect("map");
+        assert_eq!(table.storage.read_entry(table.root(), 511 - 5), root);
+        let mut seen = Vec::new();
+        table
+            .visit_tables(base + 2 * GIB, &mut |_, address| {
+                seen.push(address);
+                Ok(())
+            })
+            .expect("visit");
+        // The root and two tables for the first page, but none for a block.
+        assert_eq!(seen.len(), 3);
+        assert_eq!(table.storage().tables.len(), 5);
     }
 
     #[test]

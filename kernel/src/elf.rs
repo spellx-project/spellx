@@ -10,6 +10,9 @@ use framework::user_abi::{USER_STACK_PAGES, USER_STACK_TOP};
 
 const ELF_HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
+/// Linkers write about ten. Every one is compared with the ones before it, so a file
+/// that claims 65535 would keep a CPU busy for long.
+const MAX_PROGRAM_HEADERS: usize = 64;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -108,7 +111,10 @@ pub fn load_image(
         .ok_or(ElfError::InvalidProgramHeader)?;
     let phentsize = usize::from(read_u16(image, 54).ok_or(ElfError::InvalidHeader)?);
     let phnum = usize::from(read_u16(image, 56).ok_or(ElfError::InvalidHeader)?);
-    if phentsize < PROGRAM_HEADER_SIZE || phnum == 0 || image.len() < ELF_HEADER_SIZE {
+    if phentsize < PROGRAM_HEADER_SIZE
+        || !(1..=MAX_PROGRAM_HEADERS).contains(&phnum)
+        || image.len() < ELF_HEADER_SIZE
+    {
         return Err(ElfError::InvalidProgramHeader);
     }
 

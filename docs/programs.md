@@ -215,5 +215,6 @@ signature, so it is trusted as much as the kernel image.
 | `0x000f_0000` to `0x0010_0000` | the stack, 64 KiB |
 | from `0x1000_0000` | mappings, each at the lowest free place |
 
-The kernel accepts static ELF files for its own architecture. Segments start at a page boundary, lie
-below the stack, do not overlap, can be read and are not both writable and executable.
+The kernel accepts static ELF files for its own architecture with up to 64 program headers. Segments
+start at a page boundary, lie below the stack, do not overlap, can be read and are not both writable and
+executable.

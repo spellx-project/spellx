@@ -38,6 +38,7 @@ mod lock_order;
 #[cfg(not(all(debug_assertions, any(target_os = "none", test))))]
 #[path = "lock_order_off.rs"]
 mod lock_order;
+mod lock_queue;
 pub mod log;
 pub mod mm;
 pub mod mmio;

@@ -303,6 +303,11 @@ lock that an interrupt handler takes must be one. Otherwise the handler could wa
 that belongs to the code that it interrupted. A kernel thread never loses the CPU while it holds a
 lock.
 
+CPUs that wait for a lock stand in a queue, and each looks at a place of its own in memory, so a release disturbs
+only the next one (`framework/src/lock_queue.rs`). A CPU that has just come may still take a free lock first.
+When the first one in the queue has waited for some time, it forbids this. So a slow CPU cannot lose against a fast
+one for ever.
+
 Locks are taken in this order:
 
 1. A table of objects, only to look something up, to add or to remove it. It is unlocked before the

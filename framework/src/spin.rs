@@ -4,17 +4,18 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::lock_order::{self, Class};
+use crate::lock_queue::QueuedLock;
 
-/// A lock that waits in a loop, for data that is only held for a short time.
+/// A lock that waits in a loop, for data that is only held for a short time. CPUs that wait stand
+/// in a queue.
 ///
 /// Builds with debug assertions check the order in which locks are taken and panic if two
 /// CPUs could wait for each other.
 pub struct SpinLock<T> {
     class: Class,
-    locked: AtomicBool,
+    queue: QueuedLock,
     value: UnsafeCell<T>,
 }
 
@@ -27,7 +28,7 @@ impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
             class: Class::new(),
-            locked: AtomicBool::new(false),
+            queue: QueuedLock::new(),
             value: UnsafeCell::new(value),
         }
     }
@@ -37,32 +38,19 @@ impl<T> SpinLock<T> {
         // A kernel thread must not lose the CPU from here until the release.
         crate::cpu::lock_taken();
         lock_order::before_lock(&self.class, true);
-        loop {
-            if self
-                .locked
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return SpinLockGuard {
-                    lock: self,
-                    _not_send: PhantomData,
-                };
-            }
-            while self.locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
-            }
+        self.queue.acquire();
+        SpinLockGuard {
+            lock: self,
+            _not_send: PhantomData,
         }
     }
 
+    /// Fails if another CPU has the lock or has waited long for it.
     #[track_caller]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         crate::cpu::lock_taken();
         lock_order::before_lock(&self.class, false);
-        if self
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if !self.queue.try_acquire() {
             lock_order::after_unlock(&self.class);
             crate::cpu::lock_released();
             return None;
@@ -103,7 +91,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
+        self.lock.queue.release();
         lock_order::after_unlock(&self.lock.class);
         crate::cpu::lock_released();
     }

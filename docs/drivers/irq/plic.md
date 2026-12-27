@@ -22,8 +22,9 @@ The interrupt controller of RISC-V boards. The code is in `drivers/irq/plic/`.
 ## Behaviour worth knowing
 
 - A context is a CPU in one of its modes. The driver uses the supervisor mode of the CPU that has booted,
-  which is context `2 * hart + 1` on all boards with two modes for each CPU. All interrupts of devices
-  arrive there.
+  and all interrupts of devices arrive there. Its number is the place of the entry with this CPU and
+  interrupt 9 in `interrupts-extended`. It is `2 * hart + 1` if all CPUs have both modes, but chips with a
+  small first CPU that has only machine mode, like the JH7110, start one earlier.
 - The controller ignores the completion of a source that is disabled. The kernel disables a source
   before it completes it, so the driver enables the source for the time of the write.
 - An interrupt in the devicetree is one number from 1 to 1023.

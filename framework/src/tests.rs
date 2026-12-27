@@ -1011,3 +1011,13 @@ fn the_string_of_extensions_has_several_forms() {
         assert_eq!(crate::isa::is_usable(node), float, "{isa}");
     }
 }
+
+#[test]
+fn the_output_to_a_cpu_depends_on_the_ones_before_it() {
+    let dtb = jh7110_dtb(false);
+    let fdt = Fdt::parse(&dtb).unwrap();
+    for (hart, output) in [(0, None), (1, Some(2)), (2, Some(4)), (3, None)] {
+        assert_eq!(crate::irq::output_to_hart(&fdt, 0xc00_0000, hart), output);
+    }
+    assert_eq!(crate::irq::output_to_hart(&fdt, 0, 1), None);
+}

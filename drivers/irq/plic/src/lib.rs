@@ -23,20 +23,21 @@ pub struct Plic {
 impl Plic {
     pub fn probe(resources: Resources) -> Result<Self, DriverError> {
         let mmio = resources.mmio.ok_or(DriverError::MissingMmio)?;
-        let context = Self::boot_context();
+        let context = framework::irq::output_to_boot_cpu(&mmio).unwrap_or_else(Self::usual_context);
         let threshold = Self::context_register(context, 0)?;
         let claim = threshold.checked_add(4).ok_or(DriverError::MissingMmio)?;
         let required = claim.checked_add(4).ok_or(DriverError::MissingMmio)?;
         if mmio.len() < required {
             return Err(DriverError::Mmio(MmioError::OutOfBounds));
         }
-        // The QEMU virt PLIC exposes two contexts per hart (M and S); use the
-        // boot hart's S-mode context and accept every priority level.
+        // Let every priority through.
         mmio.write32(threshold, 0)?;
         Ok(Self { mmio, context })
     }
 
-    fn boot_context() -> usize {
+    /// For a devicetree that does not say it: each CPU has one for the firmware and one for
+    /// the kernel.
+    fn usual_context() -> usize {
         let hart = framework::cpu::hardware_id(framework::cpu::boot());
         let hart = if hart == usize::MAX { 0 } else { hart };
         hart.saturating_mul(CONTEXTS_PER_HART).saturating_add(1)

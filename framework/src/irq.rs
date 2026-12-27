@@ -12,6 +12,9 @@ use core::time::Duration;
 pub use class_irq::ControllerInfo;
 use class_irq::{InterruptSpecifier, IrqController, IrqError};
 
+use crate::cpu;
+use crate::fdt::Fdt;
+use crate::mmio::MmioRegion;
 use crate::spin::{IrqSpinLock, SpinLock};
 use crate::timer::{Sleep, Timer};
 
@@ -20,6 +23,38 @@ const MAX_CLAIMS_PER_TRAP: usize = 64;
 /// Interrupts without a reason in a row that a line may have before it has to pause.
 const USELESS_LIMIT: u32 = 100;
 const LONGEST_PAUSE: Duration = Duration::from_millis(100);
+
+/// The place of the boot CPU among the outputs of a RISC-V interrupt controller, for interrupts
+/// that the kernel takes. The controller is found by its registers.
+pub fn output_to_boot_cpu(controller: &MmioRegion) -> Option<usize> {
+    let mut fdt = Fdt::empty();
+    fdt.parse_into(crate::boot::current_dtb()?).ok()?;
+    output_to_hart(&fdt, controller.base(), cpu::hardware_id(cpu::boot()))
+}
+
+pub(crate) fn output_to_hart(fdt: &Fdt<'_>, controller: usize, hart: usize) -> Option<usize> {
+    const EXTERNAL_TO_SUPERVISOR: u32 = 9;
+    let node = fdt.nodes().find(|node| {
+        let base = node.regions().next().map(|region| region.base);
+        base == Some(controller) && node.property("interrupts-extended").is_some()
+    })?;
+    // One entry for each output: a CPU and which of its interrupts.
+    let mut cells = node.property("interrupts-extended")?.as_chunks::<4>().0;
+    let mut output = 0;
+    while let [cpu_controller, interrupt, rest @ ..] = cells {
+        let cpu = fdt
+            .node_by_phandle(u32::from_be_bytes(*cpu_controller))
+            .and_then(|node| fdt.node(node.parent_index()?))?;
+        if cpu::node_hardware_id(cpu) == Some(hart)
+            && u32::from_be_bytes(*interrupt) == EXTERNAL_TO_SUPERVISOR
+        {
+            return Some(output);
+        }
+        output += 1;
+        cells = rest;
+    }
+    None
+}
 
 struct ControllerHolder(Box<dyn IrqController>);
 

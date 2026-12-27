@@ -287,10 +287,12 @@ pub fn init(context: &BootContext) -> Result<MemoryInfo, MmError> {
     for region in context.memory_map.regions() {
         let reachable = DIRECT_MAP_LEN.saturating_sub(region.base).min(region.len);
         if reachable < region.len {
-            crate::log::global().error(format_args!(
-                "memory 0x{:x}+0x{:x}: the kernel cannot reach all of it",
-                region.base, region.len
-            ));
+            crate::warning!(
+                "memory",
+                "0x{:x}+0x{:x}: the kernel cannot reach all of it",
+                region.base,
+                region.len
+            );
         }
         if reachable != 0 {
             let _ = memory.push(MemoryRegion {
@@ -550,11 +552,12 @@ fn map_devices<A: PageTableArch, S: TableStorage>(
                 continue;
             }
             if region.base > DEVICE_MAP_LEN - MAX_DEVICE_PAGES_BYTES {
-                crate::log::global().error(format_args!(
+                crate::warning!(
+                    "memory",
                     "{}: the kernel cannot reach registers at 0x{:x}",
                     node.name(),
                     region.base
-                ));
+                );
                 continue;
             }
             let start = align_down(region.base);
@@ -616,7 +619,7 @@ fn protect_fixed_memory<A: PageTableArch, S: TableStorage>(
         let end = align_down(initramfs.base.saturating_add(initramfs.len));
         for page in (align_up(initramfs.base)?..end).step_by(FRAME_SIZE) {
             if let Err(error) = table.protect_page(DIRECT_MAP_BASE + page, Mapping::ReadOnly) {
-                crate::log::global().error(format_args!("initramfs: stays writable: {error}"));
+                crate::warning!("initramfs", "stays writable: {error}");
                 break;
             }
         }

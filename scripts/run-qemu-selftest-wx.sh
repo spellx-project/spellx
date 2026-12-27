@@ -61,7 +61,7 @@ check_write() {
         -display none \
         -monitor none \
         -serial stdio \
-        -append "write=$option" \
+        -append "write=$option log=error" \
         -kernel "$kernel" >"$log" 2>&1
     status=$?
     set -e
@@ -82,6 +82,13 @@ check_write() {
     fault_lines="$(grep -c "$fault_pattern" "$log" || true)"
     if [[ "$fault_lines" -ne 1 ]]; then
         echo "error: expected exactly one permission fault report line, found $fault_lines" >&2
+        exit 1
+    fi
+
+    # The command line hides this message, so it shows only after the report.
+    if ! sed '1,/^messages that the console has not shown:/d' "$log" | grep -qF "] memory: total=" ||
+        [[ "$(grep -cF "] memory: total=" "$log")" -ne 1 ]]; then
+        echo "error: the hidden messages are not where they should be" >&2
         exit 1
     fi
 

@@ -347,6 +347,21 @@ The kernel does not start from a disk yet. RFC 0006 has the plan.
 
 ## When something goes wrong
 
+**The log.** Each message of the kernel has a time, an area and a level: error, warning, info or debug.
+
+```text
+[    0.411706] disk: 0: 32 MiB, block size 512, partitions: 2
+[    1.093581] warning: irq: 48: 100 in a row without a reason, slowed down
+```
+
+The time is that since the start of the machine, and zero until the kernel knows its timer. The console
+shows everything but debug. `log=` on the command line changes that, for all areas or for single ones:
+with `log=warning,disk=debug` it shows errors and warnings, and everything about disks. The latest 4 KiB
+of what it does not show stay in memory, and follow the report if the kernel fails.
+
+In the code, `framework::warning!("disk", "...")` writes a warning. A message never holds what a person
+types or what a program keeps for itself.
+
 **A program does something forbidden.** The kernel ends it, prints one line and goes on.
 
 **The kernel itself faults or panics.** It prints the reason, the registers and the calls that led
@@ -388,8 +403,7 @@ calls. Nothing is stopped or reset.
 ## What is missing
 
 Writable file systems, networking, USB, PCI, graphics beyond a framebuffer, clocks, regulators and
-other power management, demand paging, priorities and deadlines for
-programs, and running Linux programs.
+other power management, demand paging, priorities and deadlines for programs, and running Linux programs.
 
 Interfaces inside the kernel, system calls and the IDL may change before 1.0. A change that breaks
 users needs an [RFC](rfc/README.md), and its commit names the number.

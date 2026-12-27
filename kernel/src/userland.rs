@@ -4661,7 +4661,7 @@ pub fn release_display_owner(pid: u64) {
         }
     };
     if cleared {
-        framework::console::write(format!("display: owner released pid={pid}\n").as_bytes());
+        framework::info!("display", "owner released pid={pid}");
     }
 }
 
@@ -4704,12 +4704,13 @@ fn present_source(
         && damage.width == info.width
         && damage.height == info.height;
     let area = if full { "full" } else { "damage" };
-    let line = format!(
-        "display: present area={area} width={} height={} us={elapsed} pid={pid}\n",
-        damage.width, damage.height
-    );
     drop(state);
-    framework::console::write(line.as_bytes());
+    framework::debug!(
+        "display",
+        "present area={area} width={} height={} us={elapsed} pid={pid}",
+        damage.width,
+        damage.height
+    );
     Ok(crate::ipc::display::PresentResult {
         elapsed_us: elapsed,
     })
@@ -5172,11 +5173,11 @@ pub fn run_programs() -> ! {
 /// Creates the task threads of this CPU. Without them the CPU still runs programs.
 pub fn start_tasks() {
     if !tasks::init_cpu() {
-        framework::console::write(b"tasks: no memory for the kernel threads\n");
+        framework::error!("tasks", "no memory for the kernel threads");
     }
     let cpu = cpu::current_id();
     if framework::task::spawn(cpu, Priority::Urgent, alarms::serve()).is_err() {
-        framework::console::write(b"tasks: programs have no timers on this cpu\n");
+        framework::error!("tasks", "programs have no timers on cpu {cpu}");
     }
     // Nothing is lost without them but the report about a CPU that is stuck.
     let _ = framework::task::spawn(cpu, Priority::Urgent, stuck::answer(cpu));

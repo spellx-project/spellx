@@ -230,8 +230,20 @@ fn console_write(bytes: &[u8]) {
     }
 }
 
+#[cfg(any(
+    feature = "auto-reboot",
+    feature = "a30s-probe",
+    feature = "selftest",
+    feature = "selftest-wx"
+))]
 struct ConsoleWriter;
 
+#[cfg(any(
+    feature = "auto-reboot",
+    feature = "a30s-probe",
+    feature = "selftest",
+    feature = "selftest-wx"
+))]
 impl fmt::Write for ConsoleWriter {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         framework::console::write(text.as_bytes());
@@ -239,6 +251,13 @@ impl fmt::Write for ConsoleWriter {
     }
 }
 
+/// For what tests and probes report: scripts look for lines that begin with exactly this.
+#[cfg(any(
+    feature = "auto-reboot",
+    feature = "a30s-probe",
+    feature = "selftest",
+    feature = "selftest-wx"
+))]
 fn print_args(args: fmt::Arguments<'_>) {
     let mut writer = ConsoleWriter;
     let _ = writer.write_fmt(args);
@@ -253,27 +272,32 @@ fn on_off(value: bool) -> &'static str {
 }
 
 fn print_platform(memory: &framework::mm::MemoryInfo) {
-    print_args(format_args!("boot: mode={}\n", arch::mode_name()));
-    print_args(format_args!(
-        "memory: total={} free={} reserved={}\n",
-        memory.stats.total, memory.stats.free, memory.stats.reserved
-    ));
+    framework::info!("boot", "mode={}", arch::mode_name());
+    framework::info!(
+        "memory",
+        "total={} free={} reserved={}",
+        memory.stats.total,
+        memory.stats.free,
+        memory.stats.reserved
+    );
     #[cfg(target_arch = "aarch64")]
-    print_args(format_args!(
-        "protections: wxn={} uxn={} pxn={} pan={}\n",
+    framework::info!(
+        "protections",
+        "wxn={} uxn={} pxn={} pan={}",
         on_off(memory.protections.wxn),
         on_off(memory.protections.uxn),
         on_off(memory.protections.pxn),
         on_off(memory.protections.pan)
-    ));
+    );
     #[cfg(target_arch = "riscv64")]
-    print_args(format_args!(
-        "protections: wx={} sum={} mxr={} svpbmt={}\n",
+    framework::info!(
+        "protections",
+        "wx={} sum={} mxr={} svpbmt={}",
         on_off(memory.protections.wxn),
         on_off(!memory.protections.sum_clear),
         on_off(!memory.protections.mxr_clear),
         on_off(memory.protections.svpbmt)
-    ));
+    );
 }
 
 #[cfg(all(feature = "auto-reboot", not(feature = "a30s-probe")))]
@@ -298,11 +322,12 @@ fn collect_noise() -> bool {
     let refused = framework::random::fill(&mut [0; 8]).is_err();
     let ready = executor::block_on(framework::random::collect(LIMIT));
     let elapsed = Timer::now().saturating_sub(start);
-    print_args(format_args!(
-        "random: ready={ready} bits={} after_ms={}\n",
+    framework::info!(
+        "random",
+        "ready={ready} bits={} after_ms={}",
         framework::random::collected(),
         elapsed.as_millis()
-    ));
+    );
     ready && refused != ready_at_once
 }
 
@@ -331,11 +356,11 @@ fn run_console_shell(context: &framework::BootContext) -> bool {
     #[cfg(feature = "galaxy-a30s")]
     let mut keys = match a30s_keys::Keys::probe(context.devicetree(), board::DEVICETREE) {
         Ok(keys) => {
-            print_args(format_args!("console: keys=ready\n"));
+            framework::info!("console", "keys=ready");
             Some(keys)
         }
         Err(error) => {
-            print_args(format_args!("console: keys=unavailable: {error}\n"));
+            framework::error!("console", "keys=unavailable: {error}");
             None
         }
     };
@@ -347,18 +372,18 @@ fn run_console_shell(context: &framework::BootContext) -> bool {
         if !matches!(error, userland::InitLoadError::Missing) {
             return Err(error);
         }
-        framework::console::write(b"console: no initramfs from firmware, using the built-in one\n");
+        framework::warning!("initramfs", "none from firmware, using the built-in one");
         userland::start_init_embedded(0)
     });
     let init = match init {
         Ok(key) => key,
         Err(error) => {
             if matches!(error, userland::InitLoadError::Missing) {
-                framework::console::write(b"no init found\n");
+                framework::error!("init", "no init found");
             } else {
-                print_args(format_args!("console: init failed: {error}\n"));
+                framework::error!("init", "{error}");
             }
-            print_args(format_args!("console: shell pass=false\n"));
+            framework::info!("console", "shell pass=false");
             return false;
         }
     };
@@ -391,12 +416,12 @@ fn run_console_shell(context: &framework::BootContext) -> bool {
                 }
             },
         );
-        print_args(format_args!("console: shell pass={ok}\n"));
+        framework::info!("console", "shell pass={ok}");
         ok
     }
     #[cfg(not(feature = "galaxy-a30s"))]
     {
-        print_args(format_args!("console: keys=simulated\n"));
+        framework::info!("console", "keys=simulated");
         const SCRIPT: [(u32, bool); 18] = [
             (3, true),
             (3, false),
@@ -447,7 +472,7 @@ fn run_console_shell(context: &framework::BootContext) -> bool {
             },
             || {},
         );
-        print_args(format_args!("console: shell pass={ok}\n"));
+        framework::info!("console", "shell pass={ok}");
         ok
     }
 }
@@ -469,16 +494,16 @@ fn ticks_per_second(frequency: u64) -> u64 {
 )))]
 fn run_plain_init(context: &framework::BootContext) -> bool {
     if context.initramfs.is_none() {
-        framework::console::write(b"no init found\n");
+        framework::error!("init", "no init found");
         return false;
     }
     let init = match userland::start_init_from_boot(context, 0) {
         Ok(key) => key,
         Err(error) => {
             if matches!(error, userland::InitLoadError::Missing) {
-                framework::console::write(b"no init found\n");
+                framework::error!("init", "no init found");
             } else {
-                print_args(format_args!("init: {error}\n"));
+                framework::error!("init", "{error}");
             }
             return false;
         }
@@ -1064,28 +1089,25 @@ fn probe_checkpoint(context: &framework::BootContext, label: &[u8]) {
     let _ = a30s_recovery::write_twrp_pmsg(bytes, label);
 }
 
-fn kmain(context: framework::BootContext) -> ! {
-    let log = framework::log::global();
+/// For a failure without which the kernel cannot start. There may be no console yet, but a
+/// recovery image can read the record.
+fn give_up(reason: fmt::Arguments<'_>) -> ! {
+    framework::error!("boot", "{reason}");
+    let mut record = framework::log::Text::<256>::new();
+    let _ = record.write_fmt(format_args!("{reason}\n"));
+    let _ = framework::pstore::write_error_record(record.as_bytes());
+    arch::halt()
+}
 
+fn kmain(context: framework::BootContext) -> ! {
+    framework::log::set_filter(context.command_line);
     let memory = match framework::mm::kernel::init(&context) {
         Ok(memory) => memory,
-        Err(error) => {
-            log.error(format_args!("memory init failed: {error}"));
-            let bytes = log.as_bytes();
-            framework::console::write(bytes);
-            let _ = framework::pstore::write_error_record(bytes);
-            arch::halt();
-        }
+        Err(error) => give_up(format_args!("memory init failed: {error}")),
     };
     let cpu_report = match framework::cpu::init(context.devicetree()) {
         Ok(report) => report,
-        Err(error) => {
-            log.error(format_args!("cpu init failed: {error}"));
-            let bytes = log.as_bytes();
-            framework::console::write(bytes);
-            let _ = framework::pstore::write_error_record(bytes);
-            arch::halt();
-        }
+        Err(error) => give_up(format_args!("cpu init failed: {error}")),
     };
 
     #[cfg(all(feature = "galaxy-a30s", feature = "selftest"))]
@@ -1112,22 +1134,20 @@ fn kmain(context: framework::BootContext) -> ! {
         #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
         probe_checkpoint(&context, b"\ncheckpoint: prepare_start\n");
         match a30s_recovery::set_recovery_reason(context.devicetree()) {
-            Ok(()) => log.error(format_args!("a30s recovery: reason set")),
-            Err(error) => log.error(format_args!("a30s recovery reason failed: {error}")),
+            Ok(()) => framework::info!("a30s", "recovery reason set"),
+            Err(error) => framework::error!("a30s", "recovery reason failed: {error}"),
         }
         #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
         probe_checkpoint(&context, b"\ncheckpoint: reason_done\n");
         match a30s_recovery::arm_watchdog(context.devicetree()) {
             Ok(timeout_sec) => {
-                log.error(format_args!(
-                    "a30s recovery: watchdog armed timeout_sec={timeout_sec}"
-                ));
+                framework::info!("a30s", "watchdog armed timeout_sec={timeout_sec}");
                 #[cfg(feature = "selftest")]
                 {
                     watchdog_timeout = Some(timeout_sec);
                 }
             }
-            Err(error) => log.error(format_args!("a30s watchdog setup failed: {error}")),
+            Err(error) => framework::error!("a30s", "watchdog setup failed: {error}"),
         }
         #[cfg(any(feature = "a30s-probe", feature = "selftest"))]
         probe_checkpoint(&context, b"\ncheckpoint: watchdog_done\n");
@@ -1146,6 +1166,7 @@ fn kmain(context: framework::BootContext) -> ! {
     if let Some(info) = framebuffer_info {
         if let Ok(mut console) = TextConsole::open(info) {
             if console.clear().is_ok() {
+                let _ = console.write_bytes(framework::console::early_log());
                 *FRAMEBUFFER.lock() = Some(console);
                 framework::console::set_writer(console_write);
             }
@@ -1160,60 +1181,59 @@ fn kmain(context: framework::BootContext) -> ! {
     ))]
     probe_checkpoint(&context, b"\ncheckpoint: framebuffer_ready\n");
 
-    let (mut board, required_failure) = board::probe(context.devicetree(), log);
+    let (mut board, required_failure) = board::probe(context.devicetree());
     let watchdog_bound = board.watchdog.is_some();
     let has_serial = board.serial.is_some();
     #[cfg(not(feature = "selftest"))]
     let _ = has_serial;
-    if let Some(device) = board.serial.take() {
+    if let Some(mut device) = board.serial.take() {
+        let _ = executor::block_on(device.write(framework::console::early_log()));
         *CONSOLE.lock() = Some(device);
         framework::console::set_writer(console_write);
     }
     if watchdog_bound {
         // Leave the S-Boot watchdog active: a hang still resets and ramoops survives.
-        print_args(format_args!("watchdog: bound\n"));
+        framework::info!("watchdog", "bound");
     }
 
-    if required_failure.is_some() {
-        let bytes = log.as_bytes();
-        if !bytes.is_empty() {
-            framework::console::write(bytes);
-        }
-        let _ = framework::pstore::write_error_record(bytes);
-        arch::halt();
+    if let Some(failure) = required_failure {
+        give_up(format_args!(
+            "{}: the board needs this device",
+            failure.path
+        ));
     }
 
-    let bytes = log.as_bytes();
-    if !bytes.is_empty() {
-        framework::console::write(bytes);
-    }
     framework::console::write(b"SpellX\n");
     match framework::psci::init_from_dtb(context.devicetree()) {
-        Ok(conduit) => print_args(format_args!("psci: conduit={conduit:?}\n")),
-        Err(error) => print_args(format_args!("psci: {error}\n")),
+        Ok(conduit) => framework::info!("psci", "conduit={conduit:?}"),
+        Err(error) => framework::warning!("psci", "{error}"),
     }
     print_platform(&memory);
     match context.initramfs {
-        Some(region) => print_args(format_args!(
-            "initramfs: base=0x{:x} len={}\n",
-            region.base, region.len
-        )),
-        None => print_args(format_args!("initramfs: none\n")),
+        Some(region) => {
+            framework::info!("initramfs", "base=0x{:x} len={}", region.base, region.len)
+        }
+        None => framework::info!("initramfs", "none"),
     }
-    print_args(format_args!(
-        "cpu: count={} boot={} clusters={} capacity_property={}\n",
-        cpu_report.count, cpu_report.boot, cpu_report.clusters, cpu_report.with_capacity_property
-    ));
+    framework::info!(
+        "cpu",
+        "count={} boot={} clusters={} capacity_property={}",
+        cpu_report.count,
+        cpu_report.boot,
+        cpu_report.clusters,
+        cpu_report.with_capacity_property
+    );
     for id in 0..framework::cpu::count() {
-        print_args(format_args!(
-            "cpu: id={} hardware_id=0x{:x} cluster={} kind={:?} capacity={} source={}\n",
+        framework::info!(
+            "cpu",
+            "id={} hardware_id=0x{:x} cluster={} kind={:?} capacity={} source={}",
             id,
             framework::cpu::hardware_id(id),
             framework::cpu::cluster(id),
             framework::cpu::kind(id),
             framework::cpu::capacity(id),
             framework::cpu::capacity_source(id).name()
-        ));
+        );
     }
 
     #[cfg(feature = "a30s-probe")]
@@ -1224,9 +1244,10 @@ fn kmain(context: framework::BootContext) -> ! {
         #[cfg(feature = "selftest-wx")]
         {
             use framework::mm::ReadOnlyPlace::{PageTable, Sealed, Text};
-            let place = match context.command_line {
-                Some("write=page-table") => PageTable,
-                Some("write=sealed") => Sealed,
+            let words = context.command_line.unwrap_or("").split_ascii_whitespace();
+            let place = match words.filter_map(|word| word.strip_prefix("write=")).next() {
+                Some("page-table") => PageTable,
+                Some("sealed") => Sealed,
                 _ => Text,
             };
             print_args(format_args!("selftest: writing {place:?}\n"));
@@ -1240,13 +1261,13 @@ fn kmain(context: framework::BootContext) -> ! {
             let timer_ready = match timer_result {
                 Ok(()) => true,
                 Err(error) => {
-                    print_args(format_args!("timer: init failed: {error}\n"));
+                    framework::error!("timer", "init failed: {error}");
                     false
                 }
             };
             #[cfg(not(feature = "selftest"))]
             if let Err(error) = timer_result {
-                print_args(format_args!("timer: init failed: {error}\n"));
+                framework::error!("timer", "init failed: {error}");
             }
 
             framework::timer::init_cpu();
@@ -1261,26 +1282,27 @@ fn kmain(context: framework::BootContext) -> ! {
             framework::random::start(context.devicetree());
             // The last moment for it: the next CPUs come with TLBs of their own.
             if !framework::mm::seal() {
-                print_args(format_args!("memory: some constants stay writable\n"));
+                framework::warning!("memory", "some constants stay writable");
             }
             arch::enable_interrupts();
             let smp_result = framework::smp::start_all();
             #[cfg(not(feature = "selftest"))]
             match smp_result {
                 Ok(report) => {
-                    print_args(format_args!(
-                        "smp: cpus={} online={} started={} already_online={} failed={}\n",
+                    framework::info!(
+                        "smp",
+                        "cpus={} online={} started={} already_online={} failed={}",
                         report.cpus,
                         report.online,
                         report.started,
                         report.already_online,
                         report.failed
-                    ));
+                    );
                     if let Some(error) = report.last_error {
-                        print_args(format_args!("smp: last_error={error}\n"));
+                        framework::error!("smp", "last_error={error}");
                     }
                 }
-                Err(error) => print_args(format_args!("smp: {error}\n")),
+                Err(error) => framework::error!("smp", "{error}"),
             }
 
             disks::start(core::mem::take(&mut board.disks));
@@ -1525,7 +1547,7 @@ fn kmain(context: framework::BootContext) -> ! {
                 #[cfg(not(all(feature = "galaxy-a30s", feature = "selftest")))]
                 if !has_serial {
                     if let Err(error) = framework::psci::system_reset() {
-                        print_args(format_args!("psci: system reset failed: {error}\n"));
+                        framework::error!("psci", "system reset failed: {error}");
                         let _ = framework::pstore::write_error_record(marker);
                     }
                 }
@@ -1547,23 +1569,21 @@ fn kmain(context: framework::BootContext) -> ! {
                         if let Err(error) =
                             framework::pstore::write_record(marker, framework::console::early_log())
                         {
-                            print_args(format_args!("console: pstore record failed: {error}\n"));
+                            framework::error!("console", "pstore record failed: {error}");
                         }
                         if let Err(error) = a30s_recovery::set_recovery_reason(context.devicetree())
                         {
-                            print_args(format_args!("console: recovery reason failed: {error}\n"));
+                            framework::error!("console", "recovery reason failed: {error}");
                         }
-                        print_args(format_args!("console: resetting through PMU SWRESET\n"));
+                        framework::info!("console", "resetting through PMU SWRESET");
                         if let Err(error) = a30s_recovery::software_reset(context.devicetree()) {
-                            print_args(format_args!(
-                                "console: PMU software reset failed: {error}\n"
-                            ));
+                            framework::error!("console", "PMU software reset failed: {error}");
                             let _ = framework::pstore::write_record(
                                 b"console: PMU reset failed, requesting PSCI reset\n",
                                 framework::console::early_log(),
                             );
                             if let Err(error) = framework::psci::system_reset() {
-                                print_args(format_args!("console: PSCI reset failed: {error}\n"));
+                                framework::error!("console", "PSCI reset failed: {error}");
                             }
                         }
                         arch::halt();

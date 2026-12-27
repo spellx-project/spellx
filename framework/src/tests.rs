@@ -6,7 +6,6 @@ use core::task::{Context, Poll};
 
 use crate::executor::{block_on, yield_now};
 use crate::fdt::{Fdt, FdtError};
-use crate::log::Buffer;
 use crate::mmio::{MmioError, Register32, Register8};
 use crate::probe::{self, DriverEntry, ProbeOrder};
 use crate::resources::{DriverError, Resources};
@@ -383,42 +382,6 @@ fn executor_yields_and_completes() {
 }
 
 #[test]
-fn log_buffer_appends_display_errors() {
-    let buffer = Buffer::new();
-    assert!(buffer.as_bytes().is_empty());
-    buffer.error(DriverError::MissingMmio);
-    buffer.error(format_args!("value {}", 5));
-    let text = core::str::from_utf8(buffer.as_bytes()).unwrap();
-    assert_eq!(text, "missing MMIO resource\nvalue 5\n");
-}
-
-#[test]
-fn log_buffer_truncates_at_capacity() {
-    let buffer = Buffer::new();
-    let long = "x".repeat(2000);
-    buffer.error(&long);
-    assert_eq!(buffer.as_bytes().len(), 1024);
-}
-
-#[test]
-fn log_buffer_accepts_writers_on_several_threads() {
-    let buffer = Buffer::new();
-    std::thread::scope(|scope| {
-        for name in ["a", "b", "c", "d"] {
-            let buffer = &buffer;
-            scope.spawn(move || {
-                for _ in 0..200 {
-                    buffer.error(name);
-                    let text = buffer.as_bytes();
-                    assert!(text.iter().all(|byte| b"abcd\n".contains(byte)));
-                }
-            });
-        }
-    });
-    assert_eq!(buffer.as_bytes().len(), 1024);
-}
-
-#[test]
 fn spin_lock_guards_mutation_and_try_lock_reports_contention() {
     let lock = SpinLock::new(7u32);
     {
@@ -468,7 +431,6 @@ fn probe_runs_matches_and_logs_failures() {
             probe: probe_fail,
         },
     ];
-    let log = Buffer::new();
     let mut seen = Vec::new();
     let order = [
         ProbeOrder {
@@ -484,14 +446,14 @@ fn probe_runs_matches_and_logs_failures() {
             required: false,
         },
     ];
-    let failure = probe::run(&dtb, &order, &table, &log, |driver| seen.push(driver));
+    let failure = probe::run(&dtb, &order, &table, |driver| seen.push(driver));
     assert_eq!(failure, None);
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].base, 0x0900_0000);
     assert_eq!(seen[0].irq, 33);
-    let text = core::str::from_utf8(log.as_bytes()).unwrap();
-    assert!(text.contains("missing IRQ resource"));
-    assert!(text.contains("node not found"));
+    let text = core::str::from_utf8(crate::console::early_log()).unwrap();
+    assert!(text.contains("/serial@10000000: missing IRQ resource"));
+    assert!(text.contains("/missing: node not found"));
 }
 
 #[test]
@@ -507,7 +469,6 @@ fn probe_returns_required_failures_and_keeps_probing() {
             probe: probe_fail,
         },
     ];
-    let log = Buffer::new();
     let mut seen = Vec::new();
     let order = [
         ProbeOrder {
@@ -523,16 +484,16 @@ fn probe_returns_required_failures_and_keeps_probing() {
             required: false,
         },
     ];
-    let failure = probe::run(&dtb, &order, &table, &log, |driver| seen.push(driver));
+    let failure = probe::run(&dtb, &order, &table, |driver| seen.push(driver));
     assert_eq!(
         failure,
         Some(probe::RequiredDeviceFailure { path: "/missing" })
     );
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].base, 0x0900_0000);
-    let text = core::str::from_utf8(log.as_bytes()).unwrap();
-    assert!(text.contains("node not found"));
-    assert!(text.contains("missing IRQ resource"));
+    let text = core::str::from_utf8(crate::console::early_log()).unwrap();
+    assert!(text.contains("/missing: node not found"));
+    assert!(text.contains("/serial@10000000: missing IRQ resource"));
 }
 
 #[test]
@@ -542,12 +503,11 @@ fn probe_required_probe_error_returns_path() {
         compatible: "ns16550a",
         probe: probe_fail,
     }];
-    let log = Buffer::new();
     let order = [ProbeOrder {
         path: "/serial@10000000",
         required: true,
     }];
-    let failure = probe::run(&dtb, &order, &table, &log, |_| {});
+    let failure = probe::run(&dtb, &order, &table, |_| {});
     assert_eq!(
         failure,
         Some(probe::RequiredDeviceFailure {
@@ -563,12 +523,11 @@ fn required_console_failure_writes_probe_error_to_ramoops_record() {
         compatible: "arm,pl011",
         probe: probe_fail,
     }];
-    let log = Buffer::new();
     let order = [ProbeOrder {
         path: "/uart@9000000",
         required: true,
     }];
-    let failure = probe::run(&dtb, &order, &table, &log, |_| {});
+    let failure = probe::run(&dtb, &order, &table, |_| {});
     assert_eq!(
         failure,
         Some(probe::RequiredDeviceFailure {
@@ -576,18 +535,18 @@ fn required_console_failure_writes_probe_error_to_ramoops_record() {
         })
     );
 
-    let text = core::str::from_utf8(log.as_bytes()).expect("utf8 log");
-    assert!(text.contains("probe /uart@9000000: missing IRQ resource"));
+    let text = core::str::from_utf8(crate::console::early_log()).expect("utf8 log");
+    assert!(text.contains("error: probe: /uart@9000000: missing IRQ resource\n"));
 
     let board = crate::pstore::RamoopsRegion::new(0x8400_0000, 0x1_0000, 0x4000, 0x4000);
     let region =
         crate::pstore::select_ramoops(Some(&dtb), Some(board)).expect("board fallback ramoops");
     assert_eq!(region, board);
 
+    let message = b"probe: /uart@9000000: missing IRQ resource\n";
     let mut record = vec![0u8; region.record_size];
-    let payload_len =
-        crate::pstore::encode_record(&mut record, region.record_size, log.as_bytes(), &[])
-            .expect("encoded probe failure");
+    let payload_len = crate::pstore::encode_record(&mut record, region.record_size, message, &[])
+        .expect("encoded probe failure");
 
     let header = record.get(..12).expect("record header");
     assert_eq!(
@@ -613,7 +572,7 @@ fn required_console_failure_writes_probe_error_to_ramoops_record() {
     let payload = record.get(12..12 + payload_len).expect("record payload");
     let (prefix, stored) = payload.split_at(crate::pstore::RECORD_HEADER.len());
     assert_eq!(prefix, crate::pstore::RECORD_HEADER);
-    assert_eq!(stored, log.as_bytes());
+    assert_eq!(stored, message);
 }
 
 #[test]
@@ -623,7 +582,6 @@ fn probe_optional_failures_return_none() {
         compatible: "ns16550a",
         probe: probe_fail,
     }];
-    let log = Buffer::new();
     let order = [
         ProbeOrder {
             path: "/missing",
@@ -638,7 +596,7 @@ fn probe_optional_failures_return_none() {
             required: false,
         },
     ];
-    let failure = probe::run(&dtb, &order, &table, &log, |_| {});
+    let failure = probe::run(&dtb, &order, &table, |_| {});
     assert_eq!(failure, None);
 }
 

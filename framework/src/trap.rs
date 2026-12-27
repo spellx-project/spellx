@@ -306,6 +306,15 @@ fn dispatch_user_trap(frame: &mut TrapFrame, event: UserEvent) {
 
 type FaultBuffer = Text<4096>;
 
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+fn warn_about_program(report: &FaultBuffer) {
+    let text = core::str::from_utf8(report.as_bytes()).unwrap_or("fault");
+    crate::warning!("program", "{text}");
+}
+
 /// Installs the trap vectors on the current CPU, which must be bound to its
 /// per-CPU record.
 pub fn init() {
@@ -362,7 +371,7 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame, kind: usize) {
                 frame.pc
             ),
         );
-        crate::console::write(report.as_bytes());
+        warn_about_program(&report);
         dispatch_user_trap(frame, UserEvent::Fault);
         return;
     }
@@ -413,7 +422,7 @@ extern "C" fn spellx_exception_entry(frame: *mut TrapFrame) {
         }
         let mut report = FaultBuffer::new();
         write_riscv_user_fault(&mut report, code, riscv64::read_stval(), frame.pc);
-        crate::console::write(report.as_bytes());
+        warn_about_program(&report);
         dispatch_user_trap(frame, UserEvent::Fault);
         return;
     }
@@ -490,7 +499,7 @@ fn handle_aarch64_lower_sync(frame: &mut TrapFrame) {
             ),
         ),
     }
-    crate::console::write(report.as_bytes());
+    warn_about_program(&report);
     dispatch_user_trap(frame, UserEvent::Fault);
 }
 

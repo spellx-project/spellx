@@ -14,7 +14,7 @@ use framework::task::{spawn, Priority};
 use storage::gpt::{self, Partition, Table, TableError};
 use storage::Range;
 
-use crate::{files, print_args, transfers, userland};
+use crate::{files, transfers, userland};
 
 #[cfg(feature = "selftest")]
 pub use selftest::{
@@ -58,12 +58,12 @@ pub fn start(disks: Vec<Disk>) {
             })
         });
         if let Err(error) = started {
-            print_args(format_args!("disk {number}: {error}\n"));
+            framework::error!("disk", "{number}: {error}");
         }
     }
     if count != 0 {
         if let Err(error) = transfers::start().and_then(|()| files::start()) {
-            print_args(format_args!("programs may not reach the disks: {error}\n"));
+            framework::error!("disk", "programs may not reach them: {error}");
         }
         userland::run_until(SCAN_LIMIT, || scanned.load(Ordering::Acquire) == count);
     }
@@ -84,17 +84,19 @@ async fn scan(number: usize, disk: Range) {
             } else {
                 ""
             };
-            print_args(format_args!(
-                "disk {number}: {size} MiB, block size {}, partitions: {}{access}{copy}\n",
+            framework::info!(
+                "disk",
+                "{number}: {size} MiB, block size {}, partitions: {}{access}{copy}",
                 disk.block_size(),
                 table.partitions.len()
-            ));
+            );
         }
-        Err(TableError::Missing) => print_args(format_args!(
-            "disk {number}: {size} MiB, block size {}, no partition table{access}\n",
+        Err(TableError::Missing) => framework::info!(
+            "disk",
+            "{number}: {size} MiB, block size {}, no partition table{access}",
             disk.block_size()
-        )),
-        Err(error) => print_args(format_args!("disk {number}: {size} MiB, {error}{access}\n")),
+        ),
+        Err(error) => framework::error!("disk", "{number}: {size} MiB, {error}{access}"),
     }
     DISKS.lock().push((number, table.ok()));
 }

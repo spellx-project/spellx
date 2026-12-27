@@ -29,7 +29,7 @@ pub(crate) fn stop(mut report: Report, write_calls: impl FnOnce(&mut Report)) ->
     if detail == Detail::Full {
         write_calls(&mut report);
         write_out(report.as_bytes(), reason);
-        console::write(crate::log::global().as_bytes());
+        crate::log::write_hidden();
     }
     crate::arch::halt()
 }
@@ -37,13 +37,7 @@ pub(crate) fn stop(mut report: Report, write_calls: impl FnOnce(&mut Report)) ->
 /// The record has room for one report, so it always holds all of it. The console gets the part
 /// after `written`.
 fn write_out(report: &[u8], written: usize) {
-    let early = console::early_log();
-    let log = if early.is_empty() {
-        crate::log::global().as_bytes()
-    } else {
-        early
-    };
-    let _ = crate::pstore::write_record(report, log);
+    let _ = crate::pstore::write_record(report, console::early_log());
     let rest = report.get(written..).unwrap_or(&[]);
     console::write(rest);
     if !console::has_writer() {

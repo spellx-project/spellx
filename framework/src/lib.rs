@@ -81,6 +81,5 @@ pub use boot::start as __entry_start;
 pub use boot::{BoardDescription, BootContext, BootSource, DtbSource, MemoryMap, MemoryRegion};
 pub use dma::{Dma, DmaBuffer, DmaError, SharedArea};
 pub use irq::Irq;
-pub use log::Buffer;
 pub use mmio::{MmioError, MmioRegion, Register32, Register8};
 pub use resources::{DriverError, Resources};

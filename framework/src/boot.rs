@@ -295,10 +295,7 @@ impl BootContext {
                     continue;
                 }
                 if checked_end(memory).is_none() {
-                    crate::log::global().error(format_args!(
-                        "memory {}: address range overflows",
-                        node.name()
-                    ));
+                    crate::warning!("memory", "{}: address range overflows", node.name());
                     continue;
                 }
                 if context
@@ -307,18 +304,16 @@ impl BootContext {
                     .iter()
                     .any(|existing| overlaps(*existing, memory))
                 {
-                    crate::log::global().error(format_args!(
-                        "memory {}: region 0x{:x}+0x{:x} overlaps another memory node",
+                    crate::warning!(
+                        "memory",
+                        "{}: region 0x{:x}+0x{:x} overlaps another memory node",
                         node.name(),
                         memory.base,
                         memory.len
-                    ));
+                    );
                 }
                 if context.memory_map.push(memory).is_err() {
-                    crate::log::global().error(format_args!(
-                        "memory {}: too many memory regions",
-                        node.name()
-                    ));
+                    crate::warning!("memory", "{}: too many memory regions", node.name());
                 }
             }
         }
@@ -339,10 +334,11 @@ impl BootContext {
                     continue;
                 }
                 if checked_end(reserved).is_none() {
-                    crate::log::global().error(format_args!(
-                        "reserved-memory {}: address range overflows",
+                    crate::warning!(
+                        "reserved-memory",
+                        "{}: address range overflows",
                         node.name()
-                    ));
+                    );
                     continue;
                 }
                 if context
@@ -351,18 +347,20 @@ impl BootContext {
                     .iter()
                     .any(|existing| overlaps(*existing, reserved))
                 {
-                    crate::log::global().error(format_args!(
-                        "reserved-memory {}: region 0x{:x}+0x{:x} overlaps another reservation",
+                    crate::warning!(
+                        "reserved-memory",
+                        "{}: region 0x{:x}+0x{:x} overlaps another reservation",
                         node.name(),
                         reserved.base,
                         reserved.len
-                    ));
+                    );
                 }
                 if context.reserved_memory.push(reserved).is_err() {
-                    crate::log::global().error(format_args!(
-                        "reserved-memory {}: too many reserved memory regions",
+                    crate::warning!(
+                        "reserved-memory",
+                        "{}: too many reserved memory regions",
                         node.name()
-                    ));
+                    );
                 }
             }
         }
@@ -395,9 +393,10 @@ impl BootContext {
                         len: end - start,
                     });
                 } else {
-                    crate::log::global().error(format_args!(
-                        "initramfs: range 0x{start:x}..0x{end:x} is not inside memory, ignored"
-                    ));
+                    crate::warning!(
+                        "initramfs",
+                        "range 0x{start:x}..0x{end:x} is not inside memory, ignored"
+                    );
                 }
             }
         }
@@ -455,17 +454,14 @@ pub fn start(
         match copy_firmware_dtb(dtb_bytes) {
             Ok(copied) => dtb_bytes = copied,
             Err(error) => {
-                crate::log::global()
-                    .error(format_args!("firmware devicetree copy failed: {error}"));
+                crate::warning!("boot", "firmware devicetree copy failed: {error}");
                 dtb = DtbSource::Embedded;
                 dtb_bytes = embedded_dtb;
             }
         }
     }
     if matches!(dtb, DtbSource::Firmware(_)) && !valid_fdt(dtb_bytes) {
-        crate::log::global().error(format_args!(
-            "firmware devicetree rejected: invalid structure"
-        ));
+        crate::warning!("boot", "firmware devicetree rejected: invalid structure");
         dtb = DtbSource::Embedded;
         dtb_bytes = embedded_dtb;
     }
@@ -504,7 +500,7 @@ fn select_dtb_with_policy(
     match try_select_dtb(pointer, embedded) {
         Ok(selection) => selection,
         Err(error) => {
-            crate::log::global().error(format_args!("firmware devicetree rejected: {error}"));
+            crate::warning!("boot", "firmware devicetree rejected: {error}");
             (DtbSource::Embedded, embedded)
         }
     }

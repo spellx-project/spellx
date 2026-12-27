@@ -86,10 +86,11 @@ impl Irq {
         let useless = slot.useless.load(Ordering::Relaxed).saturating_add(1);
         slot.useless.store(useless, Ordering::Relaxed);
         if useless == USELESS_LIMIT {
-            crate::log::global().error(format_args!(
-                "interrupt {}: {USELESS_LIMIT} in a row without a reason, slowed down",
+            crate::warning!(
+                "irq",
+                "{}: {USELESS_LIMIT} in a row without a reason, slowed down",
                 self.number
-            ));
+            );
         }
     }
 

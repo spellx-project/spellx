@@ -2,7 +2,6 @@
 
 use crate::dma::Dma;
 use crate::fdt::{Fdt, Node};
-use crate::log::Buffer;
 use crate::resources::{DriverError, Resources};
 
 pub struct DriverEntry<D> {
@@ -33,12 +32,11 @@ pub fn run<D>(
     dtb: &[u8],
     order: &[ProbeOrder],
     table: &[DriverEntry<D>],
-    log: &Buffer,
     mut sink: impl FnMut(D),
 ) -> Option<RequiredDeviceFailure> {
     let mut fdt = Fdt::empty();
     if let Err(error) = fdt.parse_into(dtb) {
-        log.error(format_args!("fdt parse failed: {error}"));
+        crate::error!("probe", "fdt parse failed: {error}");
         return None;
     }
 
@@ -54,7 +52,7 @@ pub fn run<D>(
         let node = match find_node(&fdt, path, table) {
             Some(node) => node,
             None => {
-                log.error(format_args!("probe {path}: node not found"));
+                crate::warning!("probe", "{path}: node not found");
                 record_failure(&mut first_required_failure);
                 continue;
             }
@@ -68,17 +66,20 @@ pub fn run<D>(
             }
         }
         let Some(driver) = driver else {
-            log.error(format_args!("probe {path}: no matching driver"));
+            crate::warning!("probe", "{path}: no matching driver");
             record_failure(&mut first_required_failure);
             continue;
         };
 
         match (driver.probe)(resources(&fdt, node)) {
-            Ok(driver) => sink(driver),
+            Ok(driver) => {
+                crate::debug!("probe", "{path}: found");
+                sink(driver);
+            }
             Err(error) => {
                 // An empty slot is worth a message only when something should be there.
                 if entry.required || error != DriverError::NotPresent {
-                    log.error(format_args!("probe {path}: {error}"));
+                    crate::error!("probe", "{path}: {error}");
                 }
                 record_failure(&mut first_required_failure);
             }

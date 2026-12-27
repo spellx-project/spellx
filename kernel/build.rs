@@ -1143,7 +1143,6 @@ fn generate_board(
     out.push_str("    #[allow(dead_code)]\n    pub disks: alloc::vec::Vec<block::Disk>,\n}\n\n");
     out.push_str("pub fn probe(\n");
     out.push_str("    dtb: &[u8],\n");
-    out.push_str("    log: &framework::log::Buffer,\n");
     out.push_str(") -> (Board, Option<framework::probe::RequiredDeviceFailure>) {\n");
     out.push_str(
         "    let mut board = Board {\n        serial: None,\n        watchdog: None,\n        disks: alloc::vec::Vec::new(),\n    };\n",
@@ -1152,7 +1151,6 @@ fn generate_board(
     out.push_str("        dtb,\n");
     out.push_str("        PROBE_ORDER,\n");
     out.push_str("        DRIVER_TABLE,\n");
-    out.push_str("        log,\n");
     out.push_str("        &mut |device| {\n");
     out.push_str("            match device {\n");
     for driver in &drivers {
@@ -1174,7 +1172,7 @@ fn generate_board(
             // `Disk::new` refuses a device that describes itself in a way that makes no
             // sense.
             out.push_str(&format!(
-                "                Device::{variant}(driver) => {{\n                    match block::Disk::new(alloc::boxed::Box::new(driver)) {{\n                        Some(disk) => board.disks.push(disk),\n                        None => log.error(format_args!(\"{driver}: impossible geometry\")),\n                    }}\n                }}\n"
+                "                Device::{variant}(driver) => {{\n                    match block::Disk::new(alloc::boxed::Box::new(driver)) {{\n                        Some(disk) => board.disks.push(disk),\n                        None => framework::error!(\"disk\", \"{driver}: impossible geometry\"),\n                    }}\n                }}\n"
             ));
         } else {
             out.push_str(&format!(

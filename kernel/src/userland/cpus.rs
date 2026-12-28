@@ -168,30 +168,68 @@ pub async fn serve() {
         });
         let id = missing.await;
         if let Err(error) = switch_on(id).await {
-            framework::error!("smp", "cpu {id} stays off: {error}");
+            log_failure(id, &error);
             keep(id, false);
             empty_queue(id);
         }
     }
 }
 
-async fn switch_on(id: usize) -> Result<(), smp::SmpError> {
+enum SwitchError {
+    OffTimeout,
+    OnTimeout,
+    Start(smp::SmpError),
+}
+
+impl core::fmt::Display for SwitchError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OffTimeout => f.write_str("the secondary CPU did not switch off"),
+            Self::OnTimeout => f.write_str("the secondary CPU did not come back online"),
+            Self::Start(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+fn log_failure(id: usize, error: &SwitchError) {
+    let stage = smp::stage(id);
+    #[cfg(target_arch = "aarch64")]
+    match framework::psci::affinity_info_raw(cpu::hardware_id(id) as u64, 0) {
+        Ok(raw) => {
+            framework::error!(
+                "smp",
+                "cpu {id} stays off: {error}; affinity={raw} stage={stage}"
+            )
+        }
+        Err(reason) => framework::error!(
+            "smp",
+            "cpu {id} stays off: {error}; affinity={reason} stage={stage}"
+        ),
+    }
+    #[cfg(target_arch = "riscv64")]
+    framework::error!("smp", "cpu {id} stays off: {error}; stage={stage}");
+}
+
+async fn switch_on(id: usize) -> Result<(), SwitchError> {
     let is_there = || !CpuSet(LEFT.load(Ordering::SeqCst)).contains(id) && cpu::is_online(id);
     // It can still be on its way out, or the firmware does not let it go.
-    let ready = until(LIMIT, || is_there() || smp::is_off(id)).await;
+    let ready = until(LIMIT, || {
+        is_there() || smp::off_state(id) == smp::OffState::Off
+    })
+    .await;
     if is_there() {
         return Ok(());
     }
     if !ready {
-        return Err(smp::SmpError::Timeout);
+        return Err(SwitchError::OffTimeout);
     }
     // It can come and leave again before anybody has looked.
     let arrivals = || ARRIVALS.get(id).map(|it| it.load(Ordering::SeqCst));
     let before = arrivals();
-    smp::start(id)?;
+    smp::start(id).map_err(SwitchError::Start)?;
     match until(LIMIT, || arrivals() != before).await {
         true => Ok(()),
-        false => Err(smp::SmpError::Timeout),
+        false => Err(SwitchError::OnTimeout),
     }
 }
 

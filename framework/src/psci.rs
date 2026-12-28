@@ -99,7 +99,12 @@ pub fn installed_conduit() -> Option<Conduit> {
 }
 
 pub fn psci_version() -> Result<u32, PsciError> {
-    invoke(PSCI_VERSION, 0, 0, 0).map(|version| version as u32)
+    decode_result(psci_version_raw()?).map(|version| version as u32)
+}
+
+/// The value that firmware returned for `PSCI_VERSION`, including a negative error code.
+pub fn psci_version_raw() -> Result<i64, PsciError> {
+    invoke_raw(PSCI_VERSION, 0, 0, 0)
 }
 
 pub fn cpu_off() -> Result<(), PsciError> {
@@ -112,7 +117,12 @@ pub fn cpu_on(affinity: u64, entry: u64, context: u64) -> Result<(), PsciError> 
 }
 
 pub fn affinity_info(affinity: u64, level: u64) -> Result<u32, PsciError> {
-    invoke(PSCI_AFFINITY_INFO_64, affinity, level, 0).map(|value| value as u32)
+    decode_result(affinity_info_raw(affinity, level)?).map(|value| value as u32)
+}
+
+/// The value that firmware returned for `AFFINITY_INFO`, including a negative error code.
+pub fn affinity_info_raw(affinity: u64, level: u64) -> Result<i64, PsciError> {
+    invoke_raw(PSCI_AFFINITY_INFO_64, affinity, level, 0)
 }
 
 pub fn system_reset() -> Result<(), PsciError> {
@@ -126,14 +136,18 @@ pub fn system_off() -> Result<(), PsciError> {
 }
 
 fn invoke(function: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<u64, PsciError> {
+    decode_result(invoke_raw(function, arg0, arg1, arg2)?)
+}
+
+/// Calls firmware without decoding its answer. An error means that there is no way to call it.
+fn invoke_raw(function: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<i64, PsciError> {
     let conduit = installed_conduit().ok_or(PsciError::NoConduit)?;
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     {
         // SAFETY: the smc/hvc instruction transfers control to firmware using
         // the SMCCC register convention; the call site supplies x0..x3 and
         // treats the remaining caller-saved registers as clobbered.
-        let result = unsafe { call_conduit(conduit, function, arg0, arg1, arg2) };
-        decode_result(result)
+        Ok(unsafe { call_conduit(conduit, function, arg0, arg1, arg2) })
     }
     #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
     {
@@ -142,7 +156,6 @@ fn invoke(function: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<u64, PsciErr
     }
 }
 
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 fn decode_result(result: i64) -> Result<u64, PsciError> {
     if result >= 0 {
         return Ok(result as u64);

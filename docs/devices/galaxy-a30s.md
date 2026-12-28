@@ -145,6 +145,12 @@ Only BOOT is ever written, so Download mode and TWRP stay as they were.
 result there before they restart. The kernel also has a larger area of its own at `0xba400000`, which a
 Linux with the same settings can read.
 
+At boot, before it starts the other CPUs, the kernel logs the raw number that firmware returns for
+`PSCI_VERSION` and for `AFFINITY_INFO` of one secondary CPU, in the line `psci: version=`. The
+devicetree of this phone names PSCI as `arm,psci`, which does not define `AFFINITY_INFO`; that line
+says what the firmware itself answers. If a CPU cannot be switched back on, the error names the step
+that timed out and gives the raw affinity answer and `smp::stage` of the CPU.
+
 **Restarting into TWRP.** The kernel writes the reason for the restart into registers of the power
 management unit, where the bootloader looks for it, and then resets the chip there. If that fails, it
 asks the firmware through PSCI. The reason is written early, so a restart by the watchdog leads to TWRP

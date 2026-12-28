@@ -55,6 +55,16 @@ pub struct SmpReport {
     pub last_error: Option<SmpError>,
 }
 
+/// What firmware says about a CPU that is not running programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffState {
+    Off,
+    On,
+    OnPending,
+    NotSupported,
+    Failed(crate::psci::PsciError),
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct SecondaryParams {
@@ -218,14 +228,31 @@ pub fn start(id: usize) -> Result<(), SmpError> {
 
 /// Whether the firmware has switched the CPU off. Its stacks are free only then.
 pub fn is_off(id: usize) -> bool {
+    off_state(id) == OffState::Off
+}
+
+/// Asks firmware whether the CPU is off, keeping its raw refusal.
+pub fn off_state(id: usize) -> OffState {
     let hardware_id = cpu::hardware_id(id);
     #[cfg(target_arch = "aarch64")]
     {
-        const OFF: u32 = 1;
-        crate::psci::affinity_info(hardware_id as u64, 0) == Ok(OFF)
+        match crate::psci::affinity_info_raw(hardware_id as u64, 0) {
+            Ok(0) => OffState::On,
+            Ok(1) => OffState::Off,
+            Ok(2) => OffState::OnPending,
+            Ok(-1) => OffState::NotSupported,
+            Ok(other) => OffState::Failed(crate::psci::PsciError::Unknown(other)),
+            Err(error) => OffState::Failed(error),
+        }
     }
     #[cfg(target_arch = "riscv64")]
-    crate::sbi::hart_is_stopped(hardware_id as u64)
+    {
+        if crate::sbi::hart_is_stopped(hardware_id as u64) {
+            OffState::Off
+        } else {
+            OffState::On
+        }
+    }
 }
 
 /// Switches the calling CPU off. Its tasks go on on the first one, and so do interrupts of
@@ -244,6 +271,9 @@ pub fn stop() -> SmpError {
         crate::error!("smp", "interrupts of cpu {id} are lost: {error}");
     }
     cpu::mark_online(id, false);
+    // A CPU that is asked to leave has stopped reporting a stage of its own.
+    // If it never enters again, this remains in the record for a report.
+    set_stage(id, 8);
     crate::task::hand_over();
     #[cfg(target_arch = "aarch64")]
     let error = match crate::psci::cpu_off() {
@@ -257,6 +287,7 @@ pub fn stop() -> SmpError {
     };
     crate::task::take_back();
     cpu::mark_online(id, true);
+    set_stage(id, 7);
     crate::arch::restore_interrupts(interrupts);
     error
 }

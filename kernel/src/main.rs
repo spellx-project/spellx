@@ -298,6 +298,38 @@ fn print_platform(memory: &framework::mm::MemoryInfo) {
     );
 }
 
+/// Records the raw firmware answers before the kernel starts any other CPU. The secondaries do
+/// not run yet, so one of them is off and its affinity answer says whether the firmware knows
+/// the call at all.
+#[cfg(target_arch = "aarch64")]
+fn log_psci_answers() {
+    let version = framework::psci::psci_version_raw();
+    let target = (0..framework::cpu::count()).find(|id| {
+        *id != framework::cpu::boot() && framework::cpu::hardware_id(*id) != usize::MAX
+    });
+    match (version, target) {
+        (Ok(version), Some(id)) => {
+            let hardware_id = framework::cpu::hardware_id(id);
+            match framework::psci::affinity_info_raw(hardware_id as u64, 0) {
+                Ok(raw) => {
+                    framework::info!(
+                        "psci",
+                        "version={version} affinity_id={id} affinity={raw}"
+                    )
+                }
+                Err(error) => framework::info!(
+                    "psci",
+                    "version={version} affinity_id={id} affinity={error}"
+                ),
+            }
+        }
+        (Ok(version), None) => {
+            framework::info!("psci", "version={version} affinity=none")
+        }
+        (Err(error), _) => framework::info!("psci", "version={error}"),
+    }
+}
+
 #[cfg(all(feature = "auto-reboot", not(feature = "a30s-probe")))]
 fn auto_reboot(prefix: &str) -> ! {
     let seconds = board::AUTO_REBOOT_SECONDS;
@@ -1260,6 +1292,8 @@ fn kmain(context: framework::BootContext) -> ! {
             framework::cpu::capacity_source(id).name()
         );
     }
+    #[cfg(target_arch = "aarch64")]
+    log_psci_answers();
 
     #[cfg(feature = "a30s-probe")]
     run_probe(&context);

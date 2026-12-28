@@ -236,7 +236,7 @@ async fn switch_on(id: usize) -> Result<(), SwitchError> {
         // on its stack, so keep asking until firmware lets the CPU go, within the same limit.
         let deadline = Timer::now() + LIMIT;
         loop {
-            if arrivals() != before {
+            if is_there() || arrivals() != before {
                 return Ok(());
             }
             match smp::start(id) {
@@ -252,7 +252,7 @@ async fn switch_on(id: usize) -> Result<(), SwitchError> {
             Timer::sleep(STEP).await;
         }
         loop {
-            if arrivals() != before {
+            if is_there() || arrivals() != before {
                 return Ok(());
             }
             if Timer::now() > deadline {

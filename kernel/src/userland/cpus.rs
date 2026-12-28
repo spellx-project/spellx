@@ -232,6 +232,8 @@ async fn switch_on(id: usize) -> Result<(), SwitchError> {
     let arrivals = || ARRIVALS.get(id).map(|it| it.load(Ordering::SeqCst));
     let before = arrivals();
     if state == smp::OffState::NotSupported {
+        #[cfg(feature = "selftest-no-affinity-info")]
+        arm_already_on_once();
         // PSCI 0.1 has no AFFINITY_INFO. CPU_ON answers ALREADY_ON while the old CPU is still
         // on its stack, so keep asking until firmware lets the CPU go, within the same limit.
         let deadline = Timer::now() + LIMIT;
@@ -265,6 +267,14 @@ async fn switch_on(id: usize) -> Result<(), SwitchError> {
     match until(LIMIT, || arrivals() != before).await {
         true => Ok(()),
         false => Err(SwitchError::OnTimeout),
+    }
+}
+
+#[cfg(feature = "selftest-no-affinity-info")]
+fn arm_already_on_once() {
+    static ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !ARMED.swap(true, Ordering::AcqRel) {
+        framework::psci::simulate_already_on(3);
     }
 }
 

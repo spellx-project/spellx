@@ -52,6 +52,9 @@ fi
 if [[ "${SELFTEST_NO_AFFINITY_INFO:-0}" == "1" ]]; then
     features="$features,selftest-no-affinity-info"
 fi
+if [[ "${SELFTEST_ALREADY_ON_FOREVER:-0}" == "1" ]]; then
+    features="$features,selftest-already-on-forever"
+fi
 
 if ! command -v "$qemu_bin" >/dev/null 2>&1; then
     echo "error: $qemu_bin not found" >&2

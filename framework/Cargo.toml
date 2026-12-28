@@ -16,6 +16,8 @@ test-support = []
 faults = []
 # Test builds can make affinity queries answer NOT_SUPPORTED as PSCI 0.1 firmware does.
 simulate-psci-0-1 = []
+# Test builds can also make CPU_ON answer ALREADY_ON for a while.
+simulate-already-on-forever = ["simulate-psci-0-1"]
 
 # Workspace lints forbid unsafe; this crate is the single documented exception.
 [lints.rust]

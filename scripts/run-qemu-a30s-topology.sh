@@ -29,6 +29,9 @@ features="spellx-kernel/qemu-virt-aarch64-gic-v2,spellx-kernel/selftest,spellx-k
 if [[ "${SELFTEST_NO_AFFINITY_INFO:-0}" == "1" ]]; then
     features="$features,spellx-kernel/selftest-no-affinity-info"
 fi
+if [[ "${SELFTEST_ALREADY_ON_FOREVER:-0}" == "1" ]]; then
+    features="$features,spellx-kernel/selftest-already-on-forever"
+fi
 cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" \
     --package spellx-kernel --target aarch64-unknown-none --bin spellx \
     --features "$features"

@@ -22,6 +22,10 @@ const CONDUIT_HVC: u8 = 2;
 
 #[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static CONDUIT: AtomicU8 = AtomicU8::new(CONDUIT_NONE);
+#[cfg(feature = "simulate-psci-0-1")]
+static ALREADY_ON_LEFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "simulate-psci-0-1")]
+static ALREADY_ON_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conduit {
@@ -125,6 +129,13 @@ pub fn affinity_info_raw(affinity: u64, level: u64) -> Result<i64, PsciError> {
     invoke_raw(PSCI_AFFINITY_INFO_64, affinity, level, 0)
 }
 
+/// Test builds answer `ALREADY_ON` to the next `count` calls of `CPU_ON`.
+#[cfg(feature = "simulate-psci-0-1")]
+pub fn simulate_already_on(count: u32) {
+    ALREADY_ON_SEEN.store(0, Ordering::Release);
+    ALREADY_ON_LEFT.store(count, Ordering::Release);
+}
+
 pub fn system_reset() -> Result<(), PsciError> {
     let _ = invoke(PSCI_SYSTEM_RESET, 0, 0, 0)?;
     Err(PsciError::ResetReturned)
@@ -148,6 +159,10 @@ fn invoke_raw(function: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<i64, Psc
         if function == PSCI_AFFINITY_INFO_64 {
             return Ok(-1);
         }
+        #[cfg(feature = "simulate-psci-0-1")]
+        if function == PSCI_CPU_ON_64 && simulated_already_on(arg0) {
+            return Ok(-4);
+        }
         // SAFETY: the smc/hvc instruction transfers control to firmware using
         // the SMCCC register convention; the call site supplies x0..x3 and
         // treats the remaining caller-saved registers as clobbered.
@@ -158,6 +173,25 @@ fn invoke_raw(function: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<i64, Psc
         let _ = (conduit, function, arg0, arg1, arg2);
         Err(PsciError::NotSupported)
     }
+}
+
+#[cfg(feature = "simulate-psci-0-1")]
+fn simulated_already_on(affinity: u64) -> bool {
+    let left = ALREADY_ON_LEFT.load(Ordering::Acquire);
+    if left == 0 {
+        return false;
+    }
+    if !cfg!(feature = "simulate-already-on-forever") {
+        ALREADY_ON_LEFT.store(left - 1, Ordering::Release);
+    }
+    let seen = ALREADY_ON_SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 3 {
+        crate::info!(
+            "psci",
+            "simulated ALREADY_ON for affinity={affinity} left={left}"
+        );
+    }
+    true
 }
 
 fn decode_result(result: i64) -> Result<u64, PsciError> {

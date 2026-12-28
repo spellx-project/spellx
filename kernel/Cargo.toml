@@ -49,6 +49,7 @@ auto-reboot = []
 console-shell = []
 selftest-light-load = []
 selftest-no-affinity-info = ["framework/simulate-psci-0-1"]
+selftest-already-on-forever = ["selftest-no-affinity-info", "framework/simulate-already-on-forever"]
 
 [build-dependencies]
 framework = { path = "../framework" }

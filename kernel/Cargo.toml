@@ -48,6 +48,7 @@ a30s-probe = []
 auto-reboot = []
 console-shell = []
 selftest-light-load = []
+selftest-no-affinity-info = ["framework/simulate-psci-0-1"]
 
 [build-dependencies]
 framework = { path = "../framework" }

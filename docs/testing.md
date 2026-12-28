@@ -68,6 +68,7 @@ These variables change a run:
 | `SELFTEST_CPU=u74` | RISC-V with the extensions of the VisionFive 2: no Sstc, no Svpbmt, and a first CPU that no kernel can use |
 | `SELFTEST_GIC=2` | the interrupt controller of the Galaxy A30s in place of a GICv3 |
 | `SELFTEST_MEMORY=6G` | more memory than the usual 256 MiB |
+| `SELFTEST_NO_AFFINITY_INFO=1` | test builds answer `NOT_SUPPORTED` to PSCI `AFFINITY_INFO`, as PSCI 0.1 firmware does |
 
 ## The selftest
 

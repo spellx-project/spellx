@@ -144,6 +144,10 @@ fn invoke_raw(function: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<i64, Psc
     let conduit = installed_conduit().ok_or(PsciError::NoConduit)?;
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     {
+        #[cfg(feature = "simulate-psci-0-1")]
+        if function == PSCI_AFFINITY_INFO_64 {
+            return Ok(-1);
+        }
         // SAFETY: the smc/hvc instruction transfers control to firmware using
         // the SMCCC register convention; the call site supplies x0..x3 and
         // treats the remaining caller-saved registers as clobbered.

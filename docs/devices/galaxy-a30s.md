@@ -149,7 +149,9 @@ At boot, before it starts the other CPUs, the kernel logs the raw number that fi
 `PSCI_VERSION` and for `AFFINITY_INFO` of one secondary CPU, in the line `psci: version=`. The
 devicetree of this phone names PSCI as `arm,psci`, which does not define `AFFINITY_INFO`; that line
 says what the firmware itself answers. If a CPU cannot be switched back on, the error names the step
-that timed out and gives the raw affinity answer and `smp::stage` of the CPU.
+that timed out and gives the raw affinity answer and `smp::stage` of the CPU. If firmware answers
+that `AFFINITY_INFO` is not supported, the kernel calls `CPU_ON` again while it answers `ALREADY_ON`,
+within the same five seconds. This does not say what the firmware of this phone does.
 
 **Restarting into TWRP.** The kernel writes the reason for the restart into registers of the power
 management unit, where the bootloader looks for it, and then resets the chip there. If that fails, it

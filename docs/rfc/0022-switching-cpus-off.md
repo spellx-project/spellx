@@ -62,8 +62,11 @@ notice either, and there is nothing to move back later.
 ### How a CPU comes back
 
 A task on the first CPU waits until the firmware says that the CPU is off, and starts it like at boot. The CPU then
-finds its old queues and stacks and takes its tasks back. If it does not come within five seconds, it counts as not
-chosen, and an error says so.
+finds its old queues and stacks and takes its tasks back. If the firmware does not support `AFFINITY_INFO`, as
+PSCI 0.1 does not, the task asks `CPU_ON` instead and repeats it while firmware answers `ALREADY_ON`, within the
+same five seconds. It does not write the parameter record again while the old CPU may still be on its stack.
+If the CPU does not come within five seconds, it counts as not chosen, and an error says so. The error names
+the step that timed out and gives the raw affinity answer and the stage of the CPU.
 
 A task can be woken on its own CPU while the first one is still in the middle of it. The slot of the task remembers
 this, and it runs once more.

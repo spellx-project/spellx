@@ -25,9 +25,13 @@ source "$repo_root/scripts/selftest-lib.sh"
 # A build without the selftest would put a smaller archive into the usual place.
 initrd="$repo_root/target/qemu-a30s-topology.cpio"
 export SPELLX_INITRAMFS_OUT="$initrd"
+features="spellx-kernel/qemu-virt-aarch64-gic-v2,spellx-kernel/selftest,spellx-kernel/selftest-light-load"
+if [[ "${SELFTEST_NO_AFFINITY_INFO:-0}" == "1" ]]; then
+    features="$features,spellx-kernel/selftest-no-affinity-info"
+fi
 cargo --config "$repo_root/.cargo/config.toml" build --manifest-path "$repo_root/Cargo.toml" \
     --package spellx-kernel --target aarch64-unknown-none --bin spellx \
-    --features spellx-kernel/qemu-virt-aarch64-gic-v2,spellx-kernel/selftest,spellx-kernel/selftest-light-load
+    --features "$features"
 
 kernel="$repo_root/target/aarch64-unknown-none/debug/spellx"
 raw="$repo_root/target/qemu-a30s-topology.bin"

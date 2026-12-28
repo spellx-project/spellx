@@ -4,6 +4,7 @@
 
 use core::fmt;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use crate::boot_value::BootValue;
@@ -100,6 +101,9 @@ const _: () = assert!(size_of::<SecondaryParams>() == 64);
 #[cfg_attr(target_os = "none", unsafe(link_section = ".sealed"))]
 static SECONDARY_HOOK: BootValue<fn(usize) -> !> = BootValue::new();
 static STARTING: SpinLock<()> = SpinLock::new(());
+/// CPUs whose parameter record is filled and flushed. The values never change once the
+/// kernel is sealed, and a retry must not write the record of a CPU that is still on its stack.
+static PREPARED: [AtomicBool; cpu::MAX_CPUS] = [const { AtomicBool::new(false) }; cpu::MAX_CPUS];
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 extern "C" {
@@ -321,7 +325,15 @@ fn launch(id: usize) -> Result<(), SmpError> {
         cpu_id: id,
         stage: 0,
     };
-    write_params(id, params).ok_or(SmpError::MissingStacks)?;
+    let prepared = PREPARED
+        .get(id)
+        .is_some_and(|prepared| prepared.load(Ordering::Acquire));
+    if !prepared {
+        write_params(id, params).ok_or(SmpError::MissingStacks)?;
+        if let Some(prepared) = PREPARED.get(id) {
+            prepared.store(true, Ordering::Release);
+        }
+    }
     let hardware_id = cpu::hardware_id(id);
     if hardware_id == usize::MAX {
         return Err(SmpError::DeviceTree);

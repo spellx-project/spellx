@@ -8,6 +8,7 @@
 use core::future::poll_fn;
 use core::task::{Poll, Waker};
 
+use framework::psci::PsciError;
 use framework::smp;
 
 use super::*;
@@ -213,19 +214,53 @@ fn log_failure(id: usize, error: &SwitchError) {
 async fn switch_on(id: usize) -> Result<(), SwitchError> {
     let is_there = || !CpuSet(LEFT.load(Ordering::SeqCst)).contains(id) && cpu::is_online(id);
     // It can still be on its way out, or the firmware does not let it go.
-    let ready = until(LIMIT, || {
-        is_there() || smp::off_state(id) == smp::OffState::Off
-    })
-    .await;
-    if is_there() {
-        return Ok(());
-    }
-    if !ready {
-        return Err(SwitchError::OffTimeout);
-    }
+    let deadline = Timer::now() + LIMIT;
+    let state = loop {
+        if is_there() {
+            return Ok(());
+        }
+        let state = smp::off_state(id);
+        if matches!(state, smp::OffState::Off | smp::OffState::NotSupported) {
+            break state;
+        }
+        if Timer::now() > deadline {
+            return Err(SwitchError::OffTimeout);
+        }
+        Timer::sleep(STEP).await;
+    };
     // It can come and leave again before anybody has looked.
     let arrivals = || ARRIVALS.get(id).map(|it| it.load(Ordering::SeqCst));
     let before = arrivals();
+    if state == smp::OffState::NotSupported {
+        // PSCI 0.1 has no AFFINITY_INFO. CPU_ON answers ALREADY_ON while the old CPU is still
+        // on its stack, so keep asking until firmware lets the CPU go, within the same limit.
+        let deadline = Timer::now() + LIMIT;
+        loop {
+            if arrivals() != before {
+                return Ok(());
+            }
+            match smp::start(id) {
+                Ok(()) => break,
+                Err(smp::SmpError::AlreadyOnline) => {}
+                Err(smp::SmpError::Psci(PsciError::AlreadyOn))
+                | Err(smp::SmpError::Psci(PsciError::OnPending)) => {}
+                Err(error) => return Err(SwitchError::Start(error)),
+            }
+            if Timer::now() > deadline {
+                return Err(SwitchError::OnTimeout);
+            }
+            Timer::sleep(STEP).await;
+        }
+        loop {
+            if arrivals() != before {
+                return Ok(());
+            }
+            if Timer::now() > deadline {
+                return Err(SwitchError::OnTimeout);
+            }
+            Timer::sleep(STEP).await;
+        }
+    }
     smp::start(id).map_err(SwitchError::Start)?;
     match until(LIMIT, || arrivals() != before).await {
         true => Ok(()),
@@ -303,7 +338,13 @@ pub mod selftest {
             if chosen.contains(id) {
                 cpu::is_online(id) && !left
             } else {
-                !cpu::is_online(id) && left && smp::is_off(id)
+                let off = match smp::off_state(id) {
+                    smp::OffState::Off => true,
+                    // Without AFFINITY_INFO, left and not online are all the kernel can know.
+                    smp::OffState::NotSupported => true,
+                    _ => false,
+                };
+                !cpu::is_online(id) && left && off
             }
         })
     }

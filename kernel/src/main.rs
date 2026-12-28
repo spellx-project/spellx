@@ -304,18 +304,14 @@ fn print_platform(memory: &framework::mm::MemoryInfo) {
 #[cfg(target_arch = "aarch64")]
 fn log_psci_answers() {
     let version = framework::psci::psci_version_raw();
-    let target = (0..framework::cpu::count()).find(|id| {
-        *id != framework::cpu::boot() && framework::cpu::hardware_id(*id) != usize::MAX
-    });
+    let target = (0..framework::cpu::count())
+        .find(|id| *id != framework::cpu::boot() && framework::cpu::hardware_id(*id) != usize::MAX);
     match (version, target) {
         (Ok(version), Some(id)) => {
             let hardware_id = framework::cpu::hardware_id(id);
             match framework::psci::affinity_info_raw(hardware_id as u64, 0) {
                 Ok(raw) => {
-                    framework::info!(
-                        "psci",
-                        "version={version} affinity_id={id} affinity={raw}"
-                    )
+                    framework::info!("psci", "version={version} affinity_id={id} affinity={raw}")
                 }
                 Err(error) => framework::info!(
                     "psci",
